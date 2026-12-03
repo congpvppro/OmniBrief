@@ -174,6 +174,7 @@ class ArticleSummaryResponse(BaseModel):
     importance_score: int
     signal_heat_count: int
     related_sources: list[RelatedSourceResponse] = Field(default_factory=list)
+    metadata: dict[str, object] = Field(default_factory=dict)
     published_at: datetime
     fetched_at: datetime
 
@@ -192,6 +193,7 @@ class ArticleSummaryResponse(BaseModel):
             importance_score=record.importance_score,
             signal_heat_count=record.signal_heat_count,
             related_sources=_map_related_sources(record.related_sources_json),
+            metadata=dict(record.metadata_json),
             published_at=record.published_at,
             fetched_at=record.fetched_at,
         )
@@ -217,6 +219,7 @@ class ArticleDetailResponse(ArticleSummaryResponse):
             importance_score=record.importance_score,
             signal_heat_count=record.signal_heat_count,
             related_sources=_map_related_sources(record.related_sources_json),
+            metadata=dict(record.metadata_json),
             published_at=record.published_at,
             fetched_at=record.fetched_at,
             raw_content=record.raw_content,

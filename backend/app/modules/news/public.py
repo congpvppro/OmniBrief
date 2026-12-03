@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
@@ -27,6 +27,7 @@ class NewsArticleSummary:
     importance_score: int
     signal_heat_count: int
     published_at: datetime
+    metadata: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class NewsArticleDetail:
     importance_score: int
     signal_heat_count: int
     published_at: datetime
+    metadata: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,11 @@ class TrendingRepoSummary:
     tags: tuple[str, ...]
     importance_score: int
     published_at: datetime
+    repo_full_name: str | None = None
+    language: str | None = None
+    stars: int | None = None
+    stars_today: int | None = None
+    forks: int | None = None
 
 
 class NewsFacade(Protocol):
@@ -76,6 +83,19 @@ class NewsFacade(Protocol):
     ) -> list[TrendingRepoSummary]: ...
 
 
+def _opt_str(value: object) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+    return None
+
+
+def _opt_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
 def _to_summary_dto(article: ArticleRecord) -> NewsArticleSummary:
     return NewsArticleSummary(
         id=article.id,
@@ -88,6 +108,7 @@ def _to_summary_dto(article: ArticleRecord) -> NewsArticleSummary:
         importance_score=article.importance_score,
         signal_heat_count=article.signal_heat_count,
         published_at=article.published_at,
+        metadata=dict(article.metadata_json),
     )
 
 
@@ -123,6 +144,7 @@ class NewsPublicFacade:
             importance_score=article.importance_score,
             signal_heat_count=article.signal_heat_count,
             published_at=article.published_at,
+            metadata=dict(article.metadata_json),
         )
 
     async def list_trending_repos(
@@ -138,6 +160,11 @@ class NewsPublicFacade:
                 tags=item.tags,
                 importance_score=item.importance_score,
                 published_at=item.published_at,
+                repo_full_name=_opt_str(item.metadata_json.get("repo_full_name")) or item.title,
+                language=_opt_str(item.metadata_json.get("language")),
+                stars=_opt_int(item.metadata_json.get("stars")),
+                stars_today=_opt_int(item.metadata_json.get("stars_today")),
+                forks=_opt_int(item.metadata_json.get("forks")),
             )
             for item in records
         ]

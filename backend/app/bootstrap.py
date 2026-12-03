@@ -18,6 +18,9 @@ from app.modules.news.embeddings import (
     NewsArticleEmbedder,
     OpenAICompatibleEmbeddingClient,
 )
+from app.modules.news.fetchers.github_trending import GithubTrendingSourceFetcher
+from app.modules.news.fetchers.hacker_news import HackerNewsSourceFetcher
+from app.modules.news.fetchers.hf_papers import HfPapersSourceFetcher
 from app.modules.news.fetchers.rss import RssSourceFetcher
 from app.modules.news.ports import (
     ArticleCurator,
@@ -97,7 +100,23 @@ def build_container(
             "rss": RssSourceFetcher(
                 http_client=http_client,
                 timeout_seconds=settings.news_fetch_timeout_seconds,
-            )
+            ),
+            "hf_papers": HfPapersSourceFetcher(
+                http_client=http_client,
+                timeout_seconds=settings.news_fetch_timeout_seconds,
+                min_upvotes=settings.news_hf_min_upvotes,
+            ),
+            "hacker_news": HackerNewsSourceFetcher(
+                http_client=http_client,
+                timeout_seconds=settings.news_fetch_timeout_seconds,
+                min_points=settings.news_hn_min_points,
+                min_comments=settings.news_hn_min_comments,
+            ),
+            "github_trending": GithubTrendingSourceFetcher(
+                http_client=http_client,
+                timeout_seconds=settings.news_fetch_timeout_seconds,
+                min_stars=settings.news_github_min_stars,
+            ),
         }
 
     resolved_curator: ArticleCurator

@@ -16,10 +16,14 @@ from fastapi import APIRouter, Query
 from app.main import create_app
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
+    DEFAULT_NEWS_SOURCES,
     canonicalize_url,
     compute_simhash,
     compute_url_hash,
 )
+from app.modules.news.fetchers.github_trending import GithubTrendingSourceFetcher
+from app.modules.news.fetchers.hacker_news import HackerNewsSourceFetcher
+from app.modules.news.fetchers.hf_papers import HfPapersSourceFetcher
 from app.modules.news.ports import (
     ArticleRecord,
     CurationInput,
@@ -139,6 +143,34 @@ class _DeterministicE2ECurator:
     """Returns predictable Vietnamese curation summaries without calling live LLM APIs."""
 
     async def curate(self, candidate: CurationInput) -> CurationResult:
+        if "Sparse Routing Transformers" in candidate.title:
+            return CurationResult(
+                is_ai_related=True,
+                importance_score=9,
+                tags=("transformers", "paper"),
+                summary=(
+                    "Bài báo trên HF Papers đề xuất cơ chế định tuyến thưa giảm chi phí suy luận."
+                ),
+                long_summary=(
+                    "- Giảm 40% FLOPs trên chuỗi dài.\n- Đã kiểm chứng trên benchmark chuẩn."
+                ),
+            )
+        if "Zero-Copy KV Cache Engine" in candidate.title:
+            return CurationResult(
+                is_ai_related=True,
+                importance_score=8,
+                tags=("kv-cache", "inference"),
+                summary="Cộng đồng Hacker News thảo luận engine KV cache zero-copy cho LLM.",
+                long_summary="- Tối ưu bộ nhớ GPU khi phục vụ đồng thời nhiều phiên.",
+            )
+        if candidate.title == "acme-ai/kv-engine":
+            return CurationResult(
+                is_ai_related=True,
+                importance_score=8,
+                tags=("open-source", "python"),
+                summary="Repo Python trending triển khai KV cache hiệu năng cao cho mô hình lớn.",
+                long_summary="- Hỗ trợ CUDA và tích hợp trực tiếp với vLLM.",
+            )
         if "Custom RSS" in candidate.title:
             return CurationResult(
                 is_ai_related=True,
@@ -208,24 +240,181 @@ async def _e2e_dns_resolver(hostname: str) -> list[str]:
     return ["93.184.216.34"]
 
 
+def _e2e_multi_source_transport(request: httpx.Request) -> httpx.Response:
+    url = str(request.url)
+    now = datetime.now(UTC)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    now_ts = int(now.timestamp())
+
+    if url == "https://huggingface.co/api/daily_papers":
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "paper": {
+                        "id": "2612.04242",
+                        "title": "Sparse Routing Transformers",
+                        "summary": (
+                            "Efficient sparse routing reduces inference latency across "
+                            "long sequences."
+                        ),
+                        "publishedAt": now_iso,
+                        "upvotes": 94,
+                        "authors": [{"name": "Alice"}, {"name": "Bob"}],
+                    },
+                    "numComments": 14,
+                },
+                {
+                    "paper": {
+                        "id": "2612.00002",
+                        "title": "Low Upvote Paper Filtered Out",
+                        "summary": "Below minimum upvotes threshold.",
+                        "publishedAt": now_iso,
+                        "upvotes": 1,
+                    },
+                    "numComments": 0,
+                },
+            ],
+        )
+
+    if url == "https://hacker-news.firebaseio.com/v0/topstories.json":
+        return httpx.Response(200, json=[99001, 99002])
+    if url == "https://hacker-news.firebaseio.com/v0/item/99001.json":
+        return httpx.Response(
+            200,
+            json={
+                "id": 99001,
+                "type": "story",
+                "title": "Show HN: Zero-Copy KV Cache Engine",
+                "url": "https://example.com/zero-copy-kv",
+                "score": 215,
+                "descendants": 64,
+                "by": "builder",
+                "time": now_ts,
+                "kids": [99101],
+            },
+        )
+    if url == "https://hacker-news.firebaseio.com/v0/item/99002.json":
+        return httpx.Response(
+            200,
+            json={
+                "id": 99002,
+                "type": "story",
+                "title": "Low-Signal HN Post Filtered Out",
+                "url": "https://example.com/low-signal-hn",
+                "score": 12,
+                "descendants": 2,
+                "by": "noise",
+                "time": now_ts,
+            },
+        )
+    if url == "https://hacker-news.firebaseio.com/v0/item/99101.json":
+        return httpx.Response(
+            200,
+            json={
+                "id": 99101,
+                "type": "comment",
+                "by": "syseng",
+                "text": "<p>Solid latency reduction under concurrent load.</p>",
+            },
+        )
+    if url == "https://example.com/zero-copy-kv":
+        return httpx.Response(
+            200,
+            text=(
+                "<html><body><article><p>Technical walkthrough of zero-copy KV cache "
+                "paging.</p></article></body></html>"
+            ),
+            headers={"Content-Type": "text/html"},
+        )
+
+    if url == "https://github.com/trending?since=daily":
+        return httpx.Response(
+            200,
+            text="""
+            <html><body>
+              <article class="Box-row">
+                <h2><a href="/acme-ai/kv-engine">acme-ai / kv-engine</a></h2>
+                <p>High-throughput zero-copy KV cache engine for LLM serving.</p>
+                <span itemprop="programmingLanguage">Python</span>
+                <a href="/acme-ai/kv-engine/stargazers">8,420</a>
+                <a href="/acme-ai/kv-engine/forks">610</a>
+                <span class="d-inline-block float-sm-right">510 stars today</span>
+              </article>
+            </body></html>
+            """,
+        )
+    if url == "https://raw.githubusercontent.com/acme-ai/kv-engine/HEAD/README.md":
+        return httpx.Response(
+            200,
+            text="# KV Engine\n\nZero-copy CUDA KV cache library for vLLM and custom runtimes.",
+        )
+
+    return httpx.Response(404)
+
+
+class _ScenarioMultiSourceFetcher:
+    """Delegate to a real multi-source fetcher only when `scenario == 'multi_source'`."""
+
+    def __init__(self, state: dict[str, str], inner: object) -> None:
+        self._state = state
+        self._inner = inner
+
+    async def fetch(self, source: SourceRecord, *, max_candidates: int) -> list[FetchedCandidate]:
+        if self._state.get("scenario") != "multi_source":
+            return []
+        return await self._inner.fetch(source, max_candidates=max_candidates)  # type: ignore[attr-defined, no-any-return]
+
+
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
     state = {"scenario": "baseline"}
     asyncio.run(repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES))
     probe_client = httpx.AsyncClient(transport=httpx.MockTransport(_e2e_mock_transport))
+    multi_source_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_e2e_multi_source_transport)
+    )
     url_validator = OutboundSourceUrlValidator(
         http_client=probe_client,
         host_resolver=_e2e_dns_resolver,
     )
+    settings = make_test_settings(env="development", dev_auto_login=False)
 
     app = create_app(
-        settings=make_test_settings(env="development", dev_auto_login=False),
+        settings=settings,
         llm_settings=make_test_llm_settings(),
         embedding_settings=make_test_embedding_settings(api_key=None),
         db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True),
         news_repository=repo,
-        news_fetchers={"rss": _DeterministicE2EFetcher(state)},
+        news_fetchers={
+            "rss": _DeterministicE2EFetcher(state),
+            "hf_papers": _ScenarioMultiSourceFetcher(
+                state,
+                HfPapersSourceFetcher(
+                    http_client=multi_source_client,
+                    min_upvotes=settings.news_hf_min_upvotes,
+                    host_resolver=_e2e_dns_resolver,
+                ),
+            ),
+            "hacker_news": _ScenarioMultiSourceFetcher(
+                state,
+                HackerNewsSourceFetcher(
+                    http_client=multi_source_client,
+                    min_points=settings.news_hn_min_points,
+                    min_comments=settings.news_hn_min_comments,
+                    host_resolver=_e2e_dns_resolver,
+                ),
+            ),
+            "github_trending": _ScenarioMultiSourceFetcher(
+                state,
+                GithubTrendingSourceFetcher(
+                    http_client=multi_source_client,
+                    min_stars=settings.news_github_min_stars,
+                    host_resolver=_e2e_dns_resolver,
+                ),
+            ),
+        },
         news_curator=_DeterministicE2ECurator(),
         news_embedder=_DeterministicE2EEmbedder(state),
         source_url_validator=url_validator,
@@ -240,7 +429,8 @@ def build_e2e_app() -> object:
         repo.embeddings.clear()
         repo.runs.clear()
         repo.sources.clear()
-        await repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES)
+        seeds = DEFAULT_NEWS_SOURCES if scenario == "multi_source" else DEFAULT_AI_RSS_SOURCES
+        await repo.seed_default_sources(seeds)
         return {"status": "reset", "scenario": scenario}
 
     @test_router.post("/seed-ticket-03")
@@ -258,9 +448,15 @@ def build_e2e_app() -> object:
         bair_src = by_name["BAIR Blog"]
 
         owner_tz = ZoneInfo("Asia/Ho_Chi_Minh")
-        today_local = datetime.now(UTC).astimezone(owner_tz).date()
+        now_utc = datetime.now(UTC)
+        today_local = now_utc.astimezone(owner_tz).date()
         yesterday_local = today_local - timedelta(days=1)
-        today_noon_utc = datetime.combine(today_local, time(12, 0), tzinfo=owner_tz).astimezone(UTC)
+        min_today_start = datetime.combine(today_local, time(0, 1), tzinfo=owner_tz).astimezone(UTC)
+        today_noon_utc = min(
+            datetime.combine(today_local, time(12, 0), tzinfo=owner_tz).astimezone(UTC),
+            now_utc,
+        )
+        today_second_utc = max(min_today_start, today_noon_utc - timedelta(hours=2))
         yesterday_noon_utc = datetime.combine(
             yesterday_local, time(12, 0), tzinfo=owner_tz
         ).astimezone(UTC)
@@ -321,7 +517,7 @@ def build_e2e_app() -> object:
                 signal_heat_count=1,
                 related_sources_json=(),
                 metadata_json={},
-                published_at=today_noon_utc - timedelta(hours=2),
+                published_at=today_second_utc,
                 fetched_at=today_noon_utc,
             ),
             ArticleRecord(

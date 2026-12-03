@@ -2,6 +2,7 @@ import { ChevronDown, ChevronUp, ExternalLink, Flame, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiProblemError } from "../../shared/api/client";
 import { fetchArticleDetail } from "./api";
+import { SourceSignalBadges } from "./SourceSignalBadges";
 import type { ArticleDetail, ArticleSummary } from "./types";
 
 interface ArticleReaderPaneProps {
@@ -116,6 +117,14 @@ export function ArticleReaderPane({
   }
 
   const safePrimaryUrl = article ? safeExternalUrl(article.canonical_url) : null;
+  const safeDiscussionUrl =
+    article?.source_type === "hacker_news" && article.metadata?.discussion_url
+      ? safeExternalUrl(article.metadata.discussion_url)
+      : null;
+  const safeArxivUrl =
+    article?.source_type === "hf_papers" && article.metadata?.arxiv_url
+      ? safeExternalUrl(article.metadata.arxiv_url)
+      : null;
   const effectiveRelatedSources =
     article === null
       ? []
@@ -194,6 +203,7 @@ export function ArticleReaderPane({
             )}
 
             <h2 className="text-[19px] font-semibold leading-snug m-0">{article.title}</h2>
+            <SourceSignalBadges article={article} showExtended />
           </div>
 
           {article.tags.length > 0 && (
@@ -380,17 +390,41 @@ export function ArticleReaderPane({
             </section>
           )}
 
-          {safePrimaryUrl && (
-            <div className="pt-2">
-              <a
-                href={safePrimaryUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="ob-btn ob-btn-secondary inline-flex"
-              >
-                <span>Read original source</span>
-                <ExternalLink size={14} aria-hidden="true" />
-              </a>
+          {(safePrimaryUrl || safeDiscussionUrl || safeArxivUrl) && (
+            <div className="pt-2 flex flex-wrap items-center gap-2.5">
+              {safePrimaryUrl && (
+                <a
+                  href={safePrimaryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ob-btn ob-btn-secondary inline-flex"
+                >
+                  <span>Read original source</span>
+                  <ExternalLink size={14} aria-hidden="true" />
+                </a>
+              )}
+              {safeDiscussionUrl && (
+                <a
+                  href={safeDiscussionUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ob-btn ob-btn-secondary inline-flex"
+                >
+                  <span>HN discussion</span>
+                  <ExternalLink size={14} aria-hidden="true" />
+                </a>
+              )}
+              {safeArxivUrl && (
+                <a
+                  href={safeArxivUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ob-btn ob-btn-secondary inline-flex"
+                >
+                  <span>View on arXiv</span>
+                  <ExternalLink size={14} aria-hidden="true" />
+                </a>
+              )}
             </div>
           )}
         </article>

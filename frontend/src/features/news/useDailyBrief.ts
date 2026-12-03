@@ -143,7 +143,7 @@ export function useDailyBrief() {
   }, []);
 
   const setSourceType = useCallback((sourceType: string | null) => {
-    setFilters((prev) => ({ ...prev, sourceType, offset: 0 }));
+    setFilters((prev) => ({ ...prev, sourceType, sourceId: null, offset: 0 }));
   }, []);
 
   const setSourceId = useCallback((sourceId: string | null) => {

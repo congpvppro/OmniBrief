@@ -17,11 +17,12 @@ interface BriefFilterBarProps {
   onResetFilters: () => void;
 }
 
-const SOURCE_TYPE_LABELS: Record<string, string> = {
-  hf_papers: "HF Papers",
-  hacker_news: "Hacker News",
-  github_trending: "GitHub Trending",
-};
+const SOURCE_TYPE_OPTIONS: ReadonlyArray<{ sourceType: string; label: string }> = [
+  { sourceType: "rss", label: "AI Labs & Blogs" },
+  { sourceType: "hf_papers", label: "HF Papers" },
+  { sourceType: "hacker_news", label: "Hacker News" },
+  { sourceType: "github_trending", label: "GitHub Trending" },
+];
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -85,7 +86,9 @@ export function BriefFilterBar({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  const extraSourceTypes = facets.source_types.filter((st) => st in SOURCE_TYPE_LABELS);
+  const visibleSourceTypes = SOURCE_TYPE_OPTIONS.filter((opt) =>
+    facets.source_types.includes(opt.sourceType),
+  );
   const isAllCategories = !filters.category && !filters.sourceType;
 
   return (
@@ -271,7 +274,7 @@ export function BriefFilterBar({
       </div>
 
       {/* Category & Source Type Pills */}
-      {(facets.categories.length > 0 || extraSourceTypes.length > 0) && (
+      {(facets.categories.length > 0 || visibleSourceTypes.length > 0) && (
         <div
           role="group"
           aria-label="Source categories"
@@ -294,6 +297,37 @@ export function BriefFilterBar({
             All
           </button>
 
+          {visibleSourceTypes.map(({ sourceType, label }) => {
+            const isSelected = filters.sourceType === sourceType;
+            return (
+              <button
+                key={sourceType}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => {
+                  onSelectCategory(null);
+                  onSelectSourceType(isSelected ? null : sourceType);
+                }}
+                className="min-h-[32px] px-2.5 rounded-md border text-[13px] transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: isSelected ? "var(--accent-soft)" : "transparent",
+                  borderColor: isSelected ? "var(--accent)" : "var(--border-hairline)",
+                  color: isSelected ? "var(--accent)" : "var(--ink-secondary)",
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+
+          {visibleSourceTypes.length > 0 && facets.categories.length > 0 && (
+            <span
+              aria-hidden="true"
+              className="w-px h-5 mx-1"
+              style={{ backgroundColor: "var(--border-hairline)" }}
+            />
+          )}
+
           {facets.categories.map((category) => {
             const isSelected = filters.category === category;
             return (
@@ -313,30 +347,6 @@ export function BriefFilterBar({
                 }}
               >
                 {category}
-              </button>
-            );
-          })}
-
-          {extraSourceTypes.map((sourceType) => {
-            const isSelected = filters.sourceType === sourceType;
-            const label = SOURCE_TYPE_LABELS[sourceType] ?? sourceType;
-            return (
-              <button
-                key={sourceType}
-                type="button"
-                aria-pressed={isSelected}
-                onClick={() => {
-                  onSelectCategory(null);
-                  onSelectSourceType(isSelected ? null : sourceType);
-                }}
-                className="min-h-[32px] px-2.5 rounded-md border text-[13px] transition-colors cursor-pointer"
-                style={{
-                  backgroundColor: isSelected ? "var(--accent-soft)" : "transparent",
-                  borderColor: isSelected ? "var(--accent)" : "var(--border-hairline)",
-                  color: isSelected ? "var(--accent)" : "var(--ink-secondary)",
-                }}
-              >
-                {label}
               </button>
             );
           })}

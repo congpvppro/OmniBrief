@@ -368,7 +368,7 @@ export function WorkspaceShell({
                   className="text-[14px] leading-relaxed mt-2 mb-0"
                   style={{ color: "var(--ink-muted)" }}
                 >
-                  Click Sync Now to fetch pre-seeded AI RSS sources, filter duplicates, and generate
+                  Click Sync Now to fetch pre-seeded AI sources, filter duplicates, and generate
                   ranked Vietnamese summaries.
                 </p>
               </div>

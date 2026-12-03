@@ -24,7 +24,7 @@ from app.infrastructure.http_safety import (
     validate_outbound_url,
 )
 from app.modules.news.domain import (
-    DEFAULT_AI_RSS_SOURCES,
+    DEFAULT_NEWS_SOURCES,
     canonicalize_url,
     hamming_distance,
     is_within_freshness_window,
@@ -133,8 +133,8 @@ class NewsService:
         )
 
     async def seed_default_sources(self) -> int:
-        """Populate pre-selected curated AI RSS sources idempotently."""
-        return await self._repository.seed_default_sources(DEFAULT_AI_RSS_SOURCES)
+        """Populate pre-selected curated AI news and multi-source feeds idempotently."""
+        return await self._repository.seed_default_sources(DEFAULT_NEWS_SOURCES)
 
     async def list_sources(self, *, actor: ActorContext) -> list[SourceRecord]:
         """List all configured AI News Sources."""
