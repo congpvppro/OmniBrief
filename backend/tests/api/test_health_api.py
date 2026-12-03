@@ -1,0 +1,89 @@
+"""HTTP API tests for liveness and readiness health endpoints."""
+
+from __future__ import annotations
+
+from httpx import ASGITransport, AsyncClient
+
+from app.main import create_app
+from tests.conftest import FakeDatabaseHealthChecker, make_test_settings
+
+
+async def test_health_live_returns_ok_and_trace_id() -> None:
+    app = create_app(
+        settings=make_test_settings(),
+        db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            response = await client.get("/api/v1/health/live")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "service": "omnibrief-api"}
+    assert response.headers.get("X-Trace-Id")
+
+
+async def test_health_ready_returns_200_when_database_and_pgvector_are_ready() -> None:
+    app = create_app(
+        settings=make_test_settings(),
+        db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            response = await client.get("/api/v1/health/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ready",
+        "database": "ok",
+        "pgvector": True,
+    }
+
+
+async def test_health_ready_returns_503_problem_details_when_database_fails() -> None:
+    app = create_app(
+        settings=make_test_settings(),
+        db_health=FakeDatabaseHealthChecker(
+            error=RuntimeError("secret-internal-dsn: postgresql://user:supersecret@db:5432/app")
+        ),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            response = await client.get("/api/v1/health/ready")
+
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("application/problem+json")
+    body = response.json()
+    assert body["status"] == 503
+    assert body["code"] == "DATABASE_UNAVAILABLE"
+    assert body["type"]
+    assert body["title"]
+    assert body["trace_id"]
+    assert "supersecret" not in response.text
+
+
+async def test_health_ready_returns_503_problem_details_when_pgvector_missing() -> None:
+    app = create_app(
+        settings=make_test_settings(),
+        db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=False),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            response = await client.get("/api/v1/health/ready")
+
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("application/problem+json")
+    body = response.json()
+    assert body["code"] == "DATABASE_UNAVAILABLE"
+    assert "pgvector" in body["detail"].lower()

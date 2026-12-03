@@ -1,0 +1,76 @@
+"""Centralized typed application configuration loaded at startup."""
+
+from __future__ import annotations
+
+from typing import Literal
+from uuid import UUID
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings bound strictly to `APP_*` environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="APP_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    env: Literal["development", "test", "production"] = "development"
+    host: str = "0.0.0.0"
+    port: int = Field(default=8000, ge=1, le=65535)
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    timezone: str = "Asia/Ho_Chi_Minh"
+
+    database_url: SecretStr
+    database_pool_size: int = Field(default=10, ge=1)
+    database_max_overflow: int = Field(default=5, ge=0)
+    database_health_timeout_seconds: float = Field(default=3.0, gt=0)
+
+    owner_id: UUID = UUID("00000000-0000-0000-0000-000000000001")
+    owner_email: str = "owner@omnibrief.local"
+    owner_password: SecretStr
+    secret_key: SecretStr
+
+    session_cookie_name: str = "omnibrief_session"
+    session_ttl_seconds: int = Field(default=604800, ge=300)
+    session_cookie_secure: bool | None = None
+    dev_auto_login: bool = False
+
+    @field_validator("session_cookie_secure", mode="before")
+    @classmethod
+    def _empty_string_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def validate_security_invariants(self) -> Settings:
+        secret = self.secret_key.get_secret_value()
+        if len(secret) < 16:
+            raise ValueError("APP_SECRET_KEY must be at least 16 characters")
+
+        if self.env == "production":
+            if self.dev_auto_login:
+                raise ValueError("APP_DEV_AUTO_LOGIN cannot be enabled in production")
+            if len(secret) < 32 or "replace-with" in secret:
+                raise ValueError("APP_SECRET_KEY must be a strong secret in production")
+            owner_password = self.owner_password.get_secret_value()
+            if len(owner_password) < 12 or "change-me" in owner_password:
+                raise ValueError(
+                    "APP_OWNER_PASSWORD must be changed from placeholder in production"
+                )
+        return self
+
+    @property
+    def effective_cookie_secure(self) -> bool:
+        if self.session_cookie_secure is not None:
+            return self.session_cookie_secure
+        return self.env == "production"
+
+    @property
+    def parsed_cors_origins(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Frontend dependencies & build
+node_modules/
+*.tsbuildinfo
+
+# Agent-generated docs, specs, and scratch files
+.scratch/
+docs/
+GLOSSARY.md
+AGENTS.md
+CODING_STANDARDS.md

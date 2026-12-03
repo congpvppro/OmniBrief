@@ -1,0 +1,1 @@
+"""Owner authentication HTTP module."""
