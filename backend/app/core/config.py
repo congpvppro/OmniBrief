@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     news_sync_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
     news_simhash_max_distance: int = Field(default=3, ge=0, le=16)
     news_fetch_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+    news_hn_min_points: int = Field(default=50, ge=0, le=10_000)
+    news_hn_min_comments: int = Field(default=15, ge=0, le=10_000)
+    news_hf_min_upvotes: int = Field(default=5, ge=0, le=10_000)
+    news_github_min_stars: int = Field(default=0, ge=0, le=1_000_000)
 
     @field_validator("timezone")
     @classmethod

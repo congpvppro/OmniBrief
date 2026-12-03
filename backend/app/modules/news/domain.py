@@ -97,6 +97,32 @@ DEFAULT_AI_RSS_SOURCES: tuple[DefaultSourceSeed, ...] = (
     ),
 )
 
+DEFAULT_MULTI_SOURCE_SEEDS: tuple[DefaultSourceSeed, ...] = (
+    DefaultSourceSeed(
+        "Hugging Face Daily Papers",
+        "https://huggingface.co/api/daily_papers",
+        "AI Research",
+        source_type="hf_papers",
+    ),
+    DefaultSourceSeed(
+        "Hacker News",
+        "https://hacker-news.firebaseio.com/v0/topstories.json",
+        "Community",
+        source_type="hacker_news",
+    ),
+    DefaultSourceSeed(
+        "GitHub Trending",
+        "https://github.com/trending?since=daily",
+        "Open Source",
+        source_type="github_trending",
+    ),
+)
+
+DEFAULT_NEWS_SOURCES: tuple[DefaultSourceSeed, ...] = (
+    *DEFAULT_AI_RSS_SOURCES,
+    *DEFAULT_MULTI_SOURCE_SEEDS,
+)
+
 
 def canonicalize_url(raw_url: str) -> str:
     """Normalize HTTP(S) URLs by stripping fragments, default ports, and tracking parameters."""

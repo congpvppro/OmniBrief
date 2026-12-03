@@ -28,6 +28,9 @@ from app.modules.news.embeddings import (
     NewsArticleEmbedder,
     OpenAICompatibleEmbeddingClient,
 )
+from app.modules.news.fetchers.github_trending import GithubTrendingSourceFetcher
+from app.modules.news.fetchers.hacker_news import HackerNewsSourceFetcher
+from app.modules.news.fetchers.hf_papers import HfPapersSourceFetcher
 from app.modules.news.fetchers.rss import RssSourceFetcher
 from app.modules.news.ports import FetchedCandidate, SourceRecord
 from app.modules.news.public import NewsPublicFacade
@@ -444,3 +447,180 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                 )
                 assert primary["signal_heat_count"] == 2
                 assert primary["related_sources"][0]["source_name"] == "Anthropic News"
+
+
+@pytest.mark.skipif(
+    not _TEST_DATABASE_URL,
+    reason="TEST_DATABASE_URL not set; requires PostgreSQL 16 + pgvector",
+)
+async def test_multi_source_engagement_gates_and_trending_repos_against_real_postgres() -> None:
+    async_url = _normalize_asyncpg_url(_TEST_DATABASE_URL)
+
+    alembic_cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+    alembic_cfg.set_main_option("sqlalchemy.url", async_url)
+    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+
+    engine = create_async_engine(async_url)
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("TRUNCATE TABLE news_articles, ingestion_runs CASCADE"))
+            await conn.commit()
+    finally:
+        await engine.dispose()
+
+    now = datetime.now(UTC)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    now_ts = int(now.timestamp())
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://huggingface.co/api/daily_papers":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "paper": {
+                            "id": "2612.09001",
+                            "title": "PG Multi-Source Paper",
+                            "summary": "Paper abstract for PostgreSQL multi-source test.",
+                            "publishedAt": now_iso,
+                            "upvotes": 45,
+                        },
+                        "numComments": 6,
+                    }
+                ],
+            )
+        if url == "https://hacker-news.firebaseio.com/v0/topstories.json":
+            return httpx.Response(200, json=[8801, 8802])
+        if url == "https://hacker-news.firebaseio.com/v0/item/8801.json":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 8801,
+                    "type": "story",
+                    "title": "PG High-Signal HN Story",
+                    "url": "https://example.com/pg-hn",
+                    "score": 120,
+                    "descendants": 30,
+                    "time": now_ts,
+                },
+            )
+        if url == "https://hacker-news.firebaseio.com/v0/item/8802.json":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 8802,
+                    "type": "story",
+                    "title": "PG Low-Signal HN Story",
+                    "url": "https://example.com/pg-hn-low",
+                    "score": 5,
+                    "descendants": 1,
+                    "time": now_ts,
+                },
+            )
+        if url == "https://example.com/pg-hn":
+            return httpx.Response(
+                200, text="<html><body><article><p>HN body</p></article></body></html>"
+            )
+        if url == "https://github.com/trending?since=daily":
+            return httpx.Response(
+                200,
+                text="""
+                <html><body>
+                  <article class="Box-row">
+                    <h2><a href="/acme-ai/pg-repo">acme-ai / pg-repo</a></h2>
+                    <p>Trending repo for real Postgres facade verification.</p>
+                    <span itemprop="programmingLanguage">Python</span>
+                    <a href="/acme-ai/pg-repo/stargazers">2,500</a>
+                    <a href="/acme-ai/pg-repo/forks">180</a>
+                    <span class="d-inline-block float-sm-right">250 stars today</span>
+                  </article>
+                </body></html>
+                """,
+            )
+        if url == "https://raw.githubusercontent.com/acme-ai/pg-repo/HEAD/README.md":
+            return httpx.Response(200, text="# PG Repo\nTrending repo README.")
+        if url.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            user_text = body["messages"][1]["content"]
+            payload = {
+                "is_ai_related": True,
+                "importance_score": 8,
+                "tags": ["multi-source"],
+                "summary": f"Tóm tắt: {user_text.splitlines()[2][:60]}",
+                "long_summary": "- Ý chính.",
+            }
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": json.dumps(payload)}}]}
+            )
+        return httpx.Response(404)
+
+    settings = make_test_settings(database_url=SecretStr(async_url))
+    llm_settings = LlmSettings(_env_file=None, api_key=SecretStr("gsk_pg_multi"))
+
+    async def _public_dns(_hostname: str) -> list[str]:
+        return ["93.184.216.34"]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)) as mock_http:
+        curator = NewsCurationWorkflow(
+            llm_client=OpenAICompatibleLlmClient(settings=llm_settings, http_client=mock_http)
+        )
+        app = create_app(
+            settings=settings,
+            llm_settings=llm_settings,
+            embedding_settings=EmbeddingSettings(_env_file=None, api_key=None),
+            news_fetchers={
+                "hf_papers": HfPapersSourceFetcher(
+                    http_client=mock_http,
+                    min_upvotes=settings.news_hf_min_upvotes,
+                    host_resolver=_public_dns,
+                ),
+                "hacker_news": HackerNewsSourceFetcher(
+                    http_client=mock_http,
+                    min_points=settings.news_hn_min_points,
+                    min_comments=settings.news_hn_min_comments,
+                    host_resolver=_public_dns,
+                ),
+                "github_trending": GithubTrendingSourceFetcher(
+                    http_client=mock_http,
+                    min_stars=settings.news_github_min_stars,
+                    host_resolver=_public_dns,
+                ),
+            },
+            news_curator=curator,
+        )
+
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost"
+            ) as cli:
+                login_resp = await cli.post(
+                    "/api/v1/auth/login",
+                    json={
+                        "email": "owner@omnibrief.local",
+                        "password": "correct-horse-battery-staple",
+                    },
+                )
+                assert login_resp.status_code == 200
+
+                sync_resp = await cli.post("/api/v1/news/sync")
+                assert sync_resp.status_code == 200
+                assert sync_resp.json()["run"]["curated_count"] == 3
+
+                hn_resp = await cli.get("/api/v1/news/brief", params={"source_type": "hacker_news"})
+                assert hn_resp.status_code == 200
+                assert hn_resp.json()["total"] == 1
+                assert hn_resp.json()["articles"][0]["metadata"]["points"] == 120
+
+                facade = NewsPublicFacade(app.state.container.news_service)
+                actor = ActorContext(
+                    user_id=DEFAULT_TEST_OWNER_ID,
+                    email="owner@omnibrief.local",
+                    auth_mode="cookie",
+                )
+                repos = await facade.list_trending_repos(actor=actor, limit=5)
+                assert len(repos) == 1
+                assert repos[0].repo_full_name == "acme-ai/pg-repo"
+                assert repos[0].stars == 2500
+                assert repos[0].language == "Python"

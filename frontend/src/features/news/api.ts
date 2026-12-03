@@ -1,6 +1,7 @@
 import { apiRequest } from "../../shared/api/client";
 import type {
   ArticleDetail,
+  ArticleMetadata,
   ArticleSummary,
   BriefDateBucket,
   BriefDatesResponse,
@@ -69,6 +70,40 @@ function parseRelatedSources(raw: unknown): RelatedSource[] {
   });
 }
 
+function parseArticleMetadata(raw: unknown): ArticleMetadata {
+  if (!isRecord(raw)) {
+    return {};
+  }
+  const metadata: ArticleMetadata = {};
+  if (typeof raw.points === "number" && Number.isFinite(raw.points)) metadata.points = raw.points;
+  if (typeof raw.comments === "number" && Number.isFinite(raw.comments)) {
+    metadata.comments = raw.comments;
+  }
+  if (typeof raw.upvotes === "number" && Number.isFinite(raw.upvotes)) {
+    metadata.upvotes = raw.upvotes;
+  }
+  if (typeof raw.stars === "number" && Number.isFinite(raw.stars)) metadata.stars = raw.stars;
+  if (typeof raw.stars_today === "number" && Number.isFinite(raw.stars_today)) {
+    metadata.stars_today = raw.stars_today;
+  }
+  if (typeof raw.forks === "number" && Number.isFinite(raw.forks)) metadata.forks = raw.forks;
+  if (typeof raw.language === "string" && raw.language.trim()) metadata.language = raw.language;
+  if (typeof raw.discussion_url === "string" && raw.discussion_url.trim()) {
+    metadata.discussion_url = raw.discussion_url;
+  }
+  if (typeof raw.paper_id === "string" && raw.paper_id.trim()) metadata.paper_id = raw.paper_id;
+  if (typeof raw.arxiv_url === "string" && raw.arxiv_url.trim()) {
+    metadata.arxiv_url = raw.arxiv_url;
+  }
+  if (typeof raw.repo_full_name === "string" && raw.repo_full_name.trim()) {
+    metadata.repo_full_name = raw.repo_full_name;
+  }
+  if (Array.isArray(raw.authors)) {
+    metadata.authors = raw.authors.filter((a): a is string => typeof a === "string");
+  }
+  return metadata;
+}
+
 function parseArticleSummary(raw: unknown): ArticleSummary {
   if (
     !isRecord(raw) ||
@@ -83,6 +118,7 @@ function parseArticleSummary(raw: unknown): ArticleSummary {
     ? raw.tags.filter((tag): tag is string => typeof tag === "string")
     : [];
   const related_sources = parseRelatedSources(raw.related_sources);
+  const metadata = parseArticleMetadata(raw.metadata);
 
   return {
     id: raw.id,
@@ -97,6 +133,7 @@ function parseArticleSummary(raw: unknown): ArticleSummary {
     importance_score: typeof raw.importance_score === "number" ? raw.importance_score : 0,
     signal_heat_count: typeof raw.signal_heat_count === "number" ? raw.signal_heat_count : 1,
     related_sources,
+    metadata,
     published_at: typeof raw.published_at === "string" ? raw.published_at : "",
     fetched_at: typeof raw.fetched_at === "string" ? raw.fetched_at : "",
   };

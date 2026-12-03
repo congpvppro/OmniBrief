@@ -1,5 +1,6 @@
 import { Flame } from "lucide-react";
 import type { KeyboardEvent } from "react";
+import { SourceSignalBadges } from "./SourceSignalBadges";
 import type { ArticleSummary } from "./types";
 
 interface ArticleListProps {
@@ -112,6 +113,8 @@ export function ArticleList({
               >
                 {article.summary}
               </p>
+
+              <SourceSignalBadges article={article} />
 
               {article.tags.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 mt-3">

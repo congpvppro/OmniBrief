@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from xml.etree import ElementTree as ET
 
 import defusedxml.ElementTree as SafeET
@@ -12,19 +11,19 @@ import httpx
 from defusedxml.common import DefusedXmlException
 
 from app.core.logging import log_event
-from app.infrastructure.http_safety import (
-    RETRYABLE_STATUS_CODES,
-    HostResolver,
-    UnsafeOutboundUrlError,
-    safe_http_get,
-    sleep_backoff,
-)
+from app.infrastructure.http_safety import HostResolver, UnsafeOutboundUrlError, safe_http_get
 from app.modules.news.domain import (
     canonicalize_url,
     compute_simhash,
     compute_url_hash,
     extract_readable_text,
     sanitize_html_to_text,
+)
+from app.modules.news.fetchers.common import (
+    USER_AGENT,
+    SourceFetchError,
+    http_get_with_retries,
+    parse_utc_timestamp,
 )
 from app.modules.news.ports import FetchedCandidate, SourceRecord
 
@@ -33,11 +32,9 @@ logger = logging.getLogger("omnibrief.news.rss")
 _ATOM_NS = "{http://www.w3.org/2005/Atom}"
 _CONTENT_NS = "{http://purl.org/rss/1.0/modules/content/}"
 _DC_NS = "{http://purl.org/dc/elements/1.1/}"
-_USER_AGENT = "OmniBrief/0.1 (+https://omnibrief.local)"
+_USER_AGENT = USER_AGENT
 
-
-class SourceFetchError(Exception):
-    """Raised when an upstream Source fails after bounded transient retries."""
+__all__ = ["RssSourceFetcher", "SourceFetchError"]
 
 
 class RssSourceFetcher:
@@ -132,32 +129,15 @@ class RssSourceFetcher:
             return ""
 
     async def _get_text_with_retries(self, url: str) -> str:
-        last_exc: Exception | None = None
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = await safe_http_get(
-                    self._client,
-                    url,
-                    timeout_seconds=self._timeout_seconds,
-                    headers={"User-Agent": _USER_AGENT},
-                    host_resolver=self._host_resolver,
-                )
-                if response.status_code in RETRYABLE_STATUS_CODES and attempt < self._max_retries:
-                    await sleep_backoff(attempt, response.headers.get("Retry-After"))
-                    continue
-                if response.status_code >= 400:
-                    raise SourceFetchError(f"Upstream Source returned HTTP {response.status_code}.")
-                return response.text
-            except UnsafeOutboundUrlError as exc:
-                raise SourceFetchError("Upstream Source URL failed outbound safety check.") from exc
-            except httpx.HTTPError as exc:
-                last_exc = exc
-                if attempt < self._max_retries:
-                    await sleep_backoff(attempt, None)
-                    continue
-                raise SourceFetchError("Failed to fetch upstream Source.") from exc
-
-        raise SourceFetchError("Failed to fetch upstream Source.") from last_exc
+        response = await http_get_with_retries(
+            self._client,
+            url,
+            timeout_seconds=self._timeout_seconds,
+            max_retries=self._max_retries,
+            headers={"User-Agent": _USER_AGENT},
+            host_resolver=self._host_resolver,
+        )
+        return response.text
 
     def _extract_entries(self, root: ET.Element) -> list[tuple[str, str, str, datetime]]:
         items = root.findall(".//item")
@@ -234,20 +214,4 @@ def _clean_child_text(element: ET.Element | None) -> str:
 
 
 def _parse_timestamp(raw: str) -> datetime:
-    if not raw:
-        return datetime.now(UTC)
-    try:
-        parsed = parsedate_to_datetime(raw)
-        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-    except (TypeError, ValueError):
-        pass
-    try:
-        normalized = raw.replace("Z", "+00:00") if raw.endswith("Z") else raw
-        parsed_iso = datetime.fromisoformat(normalized)
-        return (
-            parsed_iso.replace(tzinfo=UTC)
-            if parsed_iso.tzinfo is None
-            else parsed_iso.astimezone(UTC)
-        )
-    except ValueError:
-        return datetime.now(UTC)
+    return parse_utc_timestamp(raw)

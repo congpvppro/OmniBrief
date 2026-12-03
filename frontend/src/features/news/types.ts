@@ -20,6 +20,21 @@ export interface RelatedSource {
   title?: string;
 }
 
+export interface ArticleMetadata {
+  points?: number;
+  comments?: number;
+  upvotes?: number;
+  stars?: number;
+  stars_today?: number;
+  forks?: number;
+  language?: string;
+  discussion_url?: string;
+  paper_id?: string;
+  arxiv_url?: string;
+  repo_full_name?: string;
+  authors?: string[];
+}
+
 export interface ArticleSummary {
   id: string;
   source_id: string | null;
@@ -33,6 +48,7 @@ export interface ArticleSummary {
   importance_score: number;
   signal_heat_count: number;
   related_sources: RelatedSource[];
+  metadata?: ArticleMetadata;
   published_at: string;
   fetched_at: string;
 }
