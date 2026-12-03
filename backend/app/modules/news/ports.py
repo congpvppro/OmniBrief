@@ -1,0 +1,224 @@
+"""Typed domain DTOs and consumer-owned ports for the `news` module."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal, Protocol
+from uuid import UUID
+
+from app.modules.news.domain import DefaultSourceSeed
+
+SourceType = Literal["rss", "hf_papers", "hacker_news", "github_trending"]
+SyncTriggerType = Literal["manual", "scheduled"]
+SyncStatusType = Literal["running", "completed", "failed"]
+
+
+@dataclass(frozen=True)
+class SourceRecord:
+    """Configured upstream Source read from persistence."""
+
+    id: UUID
+    name: str
+    source_type: str
+    url: str
+    category: str
+    is_enabled: bool
+    config_json: dict[str, object]
+    last_fetched_at: datetime | None
+
+
+@dataclass(frozen=True)
+class FetchedCandidate:
+    """Normalized, HTML-sanitized candidate produced by a lightweight SourceFetcher."""
+
+    source_id: UUID
+    source_type: str
+    source_name: str
+    canonical_url: str
+    url_hash: str
+    title: str
+    raw_content: str
+    simhash: int
+    published_at: datetime
+    fetched_at: datetime
+    metadata_json: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RecentArticleFingerprint:
+    """Lightweight fingerprint used for pre-LLM Stage 1 deduplication."""
+
+    url_hash: str
+    simhash: int
+
+
+@dataclass(frozen=True)
+class CurationInput:
+    """Untrusted candidate payload passed into the AI curation boundary."""
+
+    title: str
+    source_name: str
+    published_at: datetime
+    raw_content: str
+
+
+@dataclass(frozen=True)
+class CurationResult:
+    """Validated structured output produced by the LLM curation workflow."""
+
+    is_ai_related: bool
+    importance_score: int
+    tags: tuple[str, ...]
+    summary: str
+    long_summary: str | None
+
+    @property
+    def should_persist(self) -> bool:
+        return self.is_ai_related and self.importance_score > 0 and bool(self.summary.strip())
+
+
+@dataclass(frozen=True)
+class NewArticleData:
+    """Validated curated Article ready for persistence."""
+
+    source_id: UUID
+    source_type: str
+    source_name: str
+    canonical_url: str
+    url_hash: str
+    simhash: int
+    title: str
+    raw_content: str
+    summary: str
+    long_summary: str | None
+    tags: tuple[str, ...]
+    importance_score: int
+    published_at: datetime
+    fetched_at: datetime
+    metadata_json: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ArticleRecord:
+    """Persisted curated Article record."""
+
+    id: UUID
+    source_id: UUID | None
+    source_type: str
+    source_name: str
+    canonical_url: str
+    url_hash: str
+    simhash: int
+    title: str
+    raw_content: str
+    summary: str
+    long_summary: str | None
+    tags: tuple[str, ...]
+    importance_score: int
+    signal_heat_count: int
+    related_sources_json: tuple[dict[str, str], ...]
+    metadata_json: dict[str, object]
+    published_at: datetime
+    fetched_at: datetime
+
+
+@dataclass(frozen=True)
+class IngestionRunRecord:
+    """Recorded scheduled or manual ingestion sync run."""
+
+    id: UUID
+    trigger_type: str
+    status: str
+    fetched_count: int
+    deduplicated_count: int
+    curated_count: int
+    dropped_count: int
+    failed_count: int
+    error_summary: str | None
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class SourceFetcher(Protocol):
+    """Port implemented by source-specific HTTP/API fetchers."""
+
+    async def fetch(
+        self,
+        source: SourceRecord,
+        *,
+        max_candidates: int,
+    ) -> list[FetchedCandidate]: ...
+
+
+class ArticleCurator(Protocol):
+    """Port for curating an untrusted candidate into structured Vietnamese summaries."""
+
+    async def curate(self, candidate: CurationInput) -> CurationResult: ...
+
+
+class NewsRepository(Protocol):
+    """Persistence port owned by `news` application services."""
+
+    async def seed_default_sources(self, seeds: Sequence[DefaultSourceSeed]) -> int: ...
+
+    async def list_enabled_sources(
+        self, *, source_types: Sequence[str] | None = None
+    ) -> list[SourceRecord]: ...
+
+    async def list_recent_fingerprints(
+        self, *, since_utc: datetime, limit: int = 5000
+    ) -> list[RecentArticleFingerprint]: ...
+
+    async def create_ingestion_run(
+        self, *, trigger_type: SyncTriggerType
+    ) -> IngestionRunRecord: ...
+
+    async def complete_ingestion_run(
+        self,
+        run_id: UUID,
+        *,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
+    ) -> IngestionRunRecord: ...
+
+    async def fail_ingestion_run(
+        self,
+        run_id: UUID,
+        *,
+        error_summary: str,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
+    ) -> IngestionRunRecord: ...
+
+    async def insert_articles_and_mark_sources(
+        self,
+        *,
+        articles: Sequence[NewArticleData],
+        touched_source_ids: Sequence[UUID],
+        fetched_at: datetime,
+    ) -> list[ArticleRecord]: ...
+
+    async def get_latest_ingestion_run(self) -> IngestionRunRecord | None: ...
+
+    async def list_articles_for_window(
+        self,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[ArticleRecord], int]: ...
+
+    async def get_article_by_id(self, article_id: UUID) -> ArticleRecord | None: ...
+
+    async def search_articles(self, *, query: str, limit: int) -> list[ArticleRecord]: ...
+
+    async def list_trending_repos(self, *, limit: int) -> list[ArticleRecord]: ...

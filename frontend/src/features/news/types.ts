@@ -1,0 +1,46 @@
+export interface SyncRun {
+  id: string;
+  trigger_type: string;
+  status: string;
+  fetched_count: number;
+  deduplicated_count: number;
+  curated_count: number;
+  dropped_count: number;
+  failed_count: number;
+  error_summary: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface ArticleSummary {
+  id: string;
+  source_id: string | null;
+  source_type: string;
+  source_name: string;
+  canonical_url: string;
+  title: string;
+  summary: string;
+  long_summary: string | null;
+  tags: string[];
+  importance_score: number;
+  signal_heat_count: number;
+  published_at: string;
+  fetched_at: string;
+}
+
+export interface DailyBriefResponse {
+  date: string;
+  timezone: string;
+  total: number;
+  limit: number;
+  offset: number;
+  articles: ArticleSummary[];
+}
+
+export interface SyncRunEnvelope {
+  run: SyncRun;
+}
+
+export interface LatestSyncEnvelope {
+  run: SyncRun | null;
+}

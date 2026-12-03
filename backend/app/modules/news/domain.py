@@ -1,0 +1,254 @@
+"""Framework-free News domain invariants: URL normalization, SimHash, sanitization, seeds."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+_TRACKING_PARAM_PREFIXES = ("utm_",)
+_TRACKING_PARAM_NAMES = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "ref",
+        "ref_src",
+        "source",
+        "igshid",
+        "si",
+    }
+)
+_WORD_RE = re.compile(r"[a-z0-9]+", re.ASCII)
+_WHITESPACE_RE = re.compile(r"\s+")
+_IGNORED_HTML_TAGS = frozenset(
+    {"script", "style", "iframe", "noscript", "svg", "object", "embed", "form", "template"}
+)
+_CHROME_HTML_TAGS = frozenset({"nav", "header", "footer", "aside"})
+_BLOCK_BREAK_TAGS = frozenset(
+    {"p", "div", "section", "article", "main", "li", "h1", "h2", "h3", "h4", "h5", "h6", "br"}
+)
+
+
+@dataclass(frozen=True)
+class DefaultSourceSeed:
+    """Immutable definition for a pre-seeded AI News Source."""
+
+    name: str
+    url: str
+    category: str
+    source_type: str = "rss"
+
+
+DEFAULT_AI_RSS_SOURCES: tuple[DefaultSourceSeed, ...] = (
+    DefaultSourceSeed("OpenAI News", "https://openai.com/news/rss.xml", "AI Labs"),
+    DefaultSourceSeed("Anthropic News", "https://www.anthropic.com/news/rss.xml", "AI Labs"),
+    DefaultSourceSeed("Google DeepMind Blog", "https://deepmind.google/blog/rss.xml", "AI Labs"),
+    DefaultSourceSeed("Google Research Blog", "https://research.google/blog/rss/", "AI Research"),
+    DefaultSourceSeed("Hugging Face Blog", "https://huggingface.co/blog/feed.xml", "AI Labs"),
+    DefaultSourceSeed(
+        "Meta Engineering AI",
+        "https://engineering.fb.com/category/ml-applications/feed/",
+        "AI Labs",
+    ),
+    DefaultSourceSeed(
+        "NVIDIA Technical Blog AI",
+        "https://developer.nvidia.com/blog/category/generative-ai/feed/",
+        "AI Labs",
+    ),
+    DefaultSourceSeed(
+        "Microsoft Research Blog", "https://www.microsoft.com/en-us/research/feed/", "AI Research"
+    ),
+    DefaultSourceSeed("BAIR Blog", "https://bair.berkeley.edu/blog/feed.xml", "AI Research"),
+    DefaultSourceSeed("Lil'Log", "https://lilianweng.github.io/index.xml", "Engineering Blogs"),
+    DefaultSourceSeed(
+        "Simon Willison's Weblog", "https://simonwillison.net/atom/everything/", "Engineering Blogs"
+    ),
+    DefaultSourceSeed(
+        "Ahead of AI", "https://magazine.sebastianraschka.com/feed", "Engineering Blogs"
+    ),
+    DefaultSourceSeed("Latent Space", "https://www.latent.space/feed", "Engineering Blogs"),
+    DefaultSourceSeed("Import AI", "https://importai.substack.com/feed", "Newsletters"),
+    DefaultSourceSeed(
+        "MIT Technology Review AI",
+        "https://www.technologyreview.com/topic/artificial-intelligence/feed",
+        "AI Media",
+    ),
+    DefaultSourceSeed(
+        "Ars Technica AI",
+        "https://arstechnica.com/tag/artificial-intelligence/feed/",
+        "AI Media",
+    ),
+)
+
+
+def canonicalize_url(raw_url: str) -> str:
+    """Normalize HTTP(S) URLs by stripping fragments, default ports, and tracking parameters."""
+    trimmed = raw_url.strip()
+    parsed = urlparse(trimmed)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("URL must use http or https scheme with a valid host")
+
+    hostname = (parsed.hostname or "").lower()
+    port = parsed.port
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    netloc = f"{hostname}:{port}" if port is not None else hostname
+
+    path = parsed.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+
+    filtered_params = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=False)
+        if not (
+            key.lower() in _TRACKING_PARAM_NAMES
+            or any(key.lower().startswith(prefix) for prefix in _TRACKING_PARAM_PREFIXES)
+        )
+    ]
+    filtered_params.sort()
+    query = urlencode(filtered_params, doseq=True)
+
+    return urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def compute_url_hash(canonical_url: str) -> str:
+    """Return lowercase SHA-256 hex digest of a canonical URL."""
+    return hashlib.sha256(canonical_url.encode("utf-8")).hexdigest()
+
+
+def compute_simhash(text: str) -> int:
+    """Compute a deterministic signed 64-bit SimHash suitable for PostgreSQL BIGINT storage."""
+    normalized = text.lower()
+    tokens = _WORD_RE.findall(normalized)
+    if len(tokens) >= 3:
+        features = [
+            f"{tokens[i]} {tokens[i + 1]} {tokens[i + 2]}" for i in range(len(tokens) - 2)
+        ] + tokens
+    elif tokens:
+        features = tokens
+    else:
+        features = [normalized[:64]] if normalized else [""]
+
+    bit_weights = [0] * 64
+    for feature in features:
+        digest = hashlib.sha256(feature.encode("utf-8")).digest()
+        feature_hash = int.from_bytes(digest[:8], byteorder="big", signed=False)
+        for bit_index in range(64):
+            if (feature_hash >> bit_index) & 1:
+                bit_weights[bit_index] += 1
+            else:
+                bit_weights[bit_index] -= 1
+
+    unsigned_simhash = 0
+    for bit_index, weight in enumerate(bit_weights):
+        if weight > 0:
+            unsigned_simhash |= 1 << bit_index
+
+    if unsigned_simhash >= (1 << 63):
+        return unsigned_simhash - (1 << 64)
+    return unsigned_simhash
+
+
+def hamming_distance(left: int, right: int) -> int:
+    """Count differing bits between two signed 64-bit SimHash fingerprints."""
+    mask = (1 << 64) - 1
+    return ((left ^ right) & mask).bit_count()
+
+
+class _SafeHtmlTextExtractor(HTMLParser):
+    """Extract readable plain text while discarding script/style/iframe/chrome tags."""
+
+    def __init__(self, *, skip_chrome: bool, main_only: bool) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_chrome = skip_chrome
+        self._main_only = main_only
+        self._ignored_depth = 0
+        self._main_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lowered = tag.lower()
+        if lowered in _IGNORED_HTML_TAGS or (self._skip_chrome and lowered in _CHROME_HTML_TAGS):
+            self._ignored_depth += 1
+            return
+        if self._main_only and lowered in {"article", "main"}:
+            self._main_depth += 1
+        if lowered in _BLOCK_BREAK_TAGS and self._ignored_depth == 0:
+            if not self._main_only or self._main_depth > 0:
+                self._chunks.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        lowered = tag.lower()
+        if lowered in _IGNORED_HTML_TAGS or (self._skip_chrome and lowered in _CHROME_HTML_TAGS):
+            if self._ignored_depth > 0:
+                self._ignored_depth -= 1
+            return
+        if self._main_only and lowered in {"article", "main"} and self._main_depth > 0:
+            self._main_depth -= 1
+        if lowered in _BLOCK_BREAK_TAGS and self._ignored_depth == 0:
+            if not self._main_only or self._main_depth > 0:
+                self._chunks.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._ignored_depth > 0:
+            return
+        if self._main_only and self._main_depth == 0:
+            return
+        self._chunks.append(data)
+
+    def get_text(self) -> str:
+        return _WHITESPACE_RE.sub(" ", "".join(self._chunks)).strip()
+
+
+def sanitize_html_to_text(raw_html: str, *, max_chars: int = 20_000) -> str:
+    """Strip HTML tags and executable elements, returning bounded clean plain text."""
+    if not raw_html:
+        return ""
+    parser = _SafeHtmlTextExtractor(skip_chrome=False, main_only=False)
+    parser.feed(raw_html)
+    parser.close()
+    text = parser.get_text()
+    return text[:max_chars].strip()
+
+
+def extract_readable_text(raw_html: str, *, max_chars: int = 20_000) -> str:
+    """Extract clean article text prioritizing `<article>`/`<main>` and removing chrome."""
+    if not raw_html:
+        return ""
+    focused_parser = _SafeHtmlTextExtractor(skip_chrome=True, main_only=True)
+    focused_parser.feed(raw_html)
+    focused_parser.close()
+    focused_text = focused_parser.get_text()
+    if len(focused_text) >= 40:
+        return focused_text[:max_chars].strip()
+
+    fallback_parser = _SafeHtmlTextExtractor(skip_chrome=True, main_only=False)
+    fallback_parser.feed(raw_html)
+    fallback_parser.close()
+    return fallback_parser.get_text()[:max_chars].strip()
+
+
+def is_within_freshness_window(
+    published_at: datetime,
+    *,
+    now: datetime,
+    freshness_hours: int,
+) -> bool:
+    """Verify whether a UTC timestamp falls inside the active freshness window."""
+    published_utc = (
+        published_at.replace(tzinfo=UTC)
+        if published_at.tzinfo is None
+        else published_at.astimezone(UTC)
+    )
+    now_utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+    cutoff = now_utc - timedelta(hours=freshness_hours)
+    return published_utc >= cutoff

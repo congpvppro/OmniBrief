@@ -1,13 +1,24 @@
-"""Shared pytest helpers and fakes for OmniBrief backend tests."""
+"""Shared pytest helpers and in-memory boundary fakes for OmniBrief backend tests."""
 
 from __future__ import annotations
 
-from uuid import UUID
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 from pydantic import SecretStr
 
-from app.core.config import Settings
+from app.core.config import LlmSettings, Settings
 from app.infrastructure.database.session import DatabaseHealthStatus
+from app.modules.news.domain import DefaultSourceSeed, canonicalize_url
+from app.modules.news.ports import (
+    ArticleRecord,
+    IngestionRunRecord,
+    NewArticleData,
+    RecentArticleFingerprint,
+    SourceRecord,
+    SyncTriggerType,
+)
 
 DEFAULT_TEST_OWNER_ID = UUID("00000000-0000-0000-0000-000000000001")
 
@@ -35,6 +46,18 @@ def make_test_settings(**overrides: object) -> Settings:
     return Settings(**defaults)  # type: ignore[arg-type]
 
 
+def make_test_llm_settings(**overrides: object) -> LlmSettings:
+    """Build deterministic LlmSettings without reading `.env`."""
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key": SecretStr("gsk_test_key"),
+        "model": "llama-3.3-70b-versatile",
+    }
+    defaults.update(overrides)
+    return LlmSettings(**defaults)  # type: ignore[arg-type]
+
+
 class FakeDatabaseHealthChecker:
     """Injectable fake at the DB health port to simulate live/unhealthy PostgreSQL states."""
 
@@ -53,3 +76,213 @@ class FakeDatabaseHealthChecker:
         if self._error is not None:
             raise self._error
         return DatabaseHealthStatus(ok=self._ok, pgvector_enabled=self._pgvector_enabled)
+
+
+class InMemoryNewsRepository:
+    """In-memory fake at the NewsRepository port preserving uniqueness and window invariants."""
+
+    def __init__(self, initial_sources: Sequence[SourceRecord] = ()) -> None:
+        self.sources: dict[UUID, SourceRecord] = {src.id: src for src in initial_sources}
+        self.articles: dict[UUID, ArticleRecord] = {}
+        self.runs: list[IngestionRunRecord] = []
+
+    async def seed_default_sources(self, seeds: Sequence[DefaultSourceSeed]) -> int:
+        existing_urls = {canonicalize_url(src.url) for src in self.sources.values()}
+        inserted = 0
+        for seed in seeds:
+            canonical = canonicalize_url(seed.url)
+            if canonical in existing_urls:
+                continue
+            existing_urls.add(canonical)
+            src = SourceRecord(
+                id=uuid4(),
+                name=seed.name,
+                source_type=seed.source_type,
+                url=canonical,
+                category=seed.category,
+                is_enabled=True,
+                config_json={},
+                last_fetched_at=None,
+            )
+            self.sources[src.id] = src
+            inserted += 1
+        return inserted
+
+    async def list_enabled_sources(
+        self, *, source_types: Sequence[str] | None = None
+    ) -> list[SourceRecord]:
+        items = [src for src in self.sources.values() if src.is_enabled]
+        if source_types is not None:
+            allowed = set(source_types)
+            items = [src for src in items if src.source_type in allowed]
+        return items
+
+    async def list_recent_fingerprints(
+        self, *, since_utc: datetime, limit: int = 5000
+    ) -> list[RecentArticleFingerprint]:
+        items = [
+            RecentArticleFingerprint(url_hash=art.url_hash, simhash=art.simhash)
+            for art in self.articles.values()
+            if art.fetched_at >= since_utc
+        ]
+        return items[:limit]
+
+    async def create_ingestion_run(self, *, trigger_type: SyncTriggerType) -> IngestionRunRecord:
+        run = IngestionRunRecord(
+            id=uuid4(),
+            trigger_type=trigger_type,
+            status="running",
+            fetched_count=0,
+            deduplicated_count=0,
+            curated_count=0,
+            dropped_count=0,
+            failed_count=0,
+            error_summary=None,
+            started_at=datetime.now(UTC),
+            finished_at=None,
+        )
+        self.runs.append(run)
+        return run
+
+    async def complete_ingestion_run(
+        self,
+        run_id: UUID,
+        *,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
+    ) -> IngestionRunRecord:
+        current = next(r for r in self.runs if r.id == run_id)
+        updated = IngestionRunRecord(
+            id=current.id,
+            trigger_type=current.trigger_type,
+            status="completed",
+            fetched_count=fetched_count,
+            deduplicated_count=deduplicated_count,
+            curated_count=curated_count,
+            dropped_count=dropped_count,
+            failed_count=failed_count,
+            error_summary=None,
+            started_at=current.started_at,
+            finished_at=datetime.now(UTC),
+        )
+        self.runs = [updated if r.id == run_id else r for r in self.runs]
+        return updated
+
+    async def fail_ingestion_run(
+        self,
+        run_id: UUID,
+        *,
+        error_summary: str,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
+    ) -> IngestionRunRecord:
+        current = next(r for r in self.runs if r.id == run_id)
+        updated = IngestionRunRecord(
+            id=current.id,
+            trigger_type=current.trigger_type,
+            status="failed",
+            fetched_count=fetched_count,
+            deduplicated_count=deduplicated_count,
+            curated_count=curated_count,
+            dropped_count=dropped_count,
+            failed_count=failed_count,
+            error_summary=error_summary,
+            started_at=current.started_at,
+            finished_at=datetime.now(UTC),
+        )
+        self.runs = [updated if r.id == run_id else r for r in self.runs]
+        return updated
+
+    async def insert_articles_and_mark_sources(
+        self,
+        *,
+        articles: Sequence[NewArticleData],
+        touched_source_ids: Sequence[UUID],
+        fetched_at: datetime,
+    ) -> list[ArticleRecord]:
+        existing_hashes = {art.url_hash for art in self.articles.values()}
+        inserted: list[ArticleRecord] = []
+        for item in articles:
+            if item.url_hash in existing_hashes:
+                continue
+            existing_hashes.add(item.url_hash)
+            record = ArticleRecord(
+                id=uuid4(),
+                source_id=item.source_id,
+                source_type=item.source_type,
+                source_name=item.source_name,
+                canonical_url=item.canonical_url,
+                url_hash=item.url_hash,
+                simhash=item.simhash,
+                title=item.title,
+                raw_content=item.raw_content,
+                summary=item.summary,
+                long_summary=item.long_summary,
+                tags=item.tags,
+                importance_score=item.importance_score,
+                signal_heat_count=1,
+                related_sources_json=(),
+                metadata_json=item.metadata_json,
+                published_at=item.published_at,
+                fetched_at=item.fetched_at,
+            )
+            self.articles[record.id] = record
+            inserted.append(record)
+
+        for src_id in touched_source_ids:
+            if src_id in self.sources:
+                src = self.sources[src_id]
+                self.sources[src_id] = SourceRecord(
+                    id=src.id,
+                    name=src.name,
+                    source_type=src.source_type,
+                    url=src.url,
+                    category=src.category,
+                    is_enabled=src.is_enabled,
+                    config_json=src.config_json,
+                    last_fetched_at=fetched_at,
+                )
+        return inserted
+
+    async def get_latest_ingestion_run(self) -> IngestionRunRecord | None:
+        return self.runs[-1] if self.runs else None
+
+    async def list_articles_for_window(
+        self,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[ArticleRecord], int]:
+        matching = [
+            art for art in self.articles.values() if start_utc <= art.published_at < end_utc
+        ]
+        matching.sort(key=lambda a: (a.importance_score, a.published_at), reverse=True)
+        return matching[offset : offset + limit], len(matching)
+
+    async def get_article_by_id(self, article_id: UUID) -> ArticleRecord | None:
+        return self.articles.get(article_id)
+
+    async def search_articles(self, *, query: str, limit: int) -> list[ArticleRecord]:
+        needle = query.strip().lower()
+        matching = [
+            art
+            for art in self.articles.values()
+            if needle in art.title.lower()
+            or needle in art.summary.lower()
+            or any(needle in tag.lower() for tag in art.tags)
+        ]
+        matching.sort(key=lambda a: (a.importance_score, a.published_at), reverse=True)
+        return matching[:limit]
+
+    async def list_trending_repos(self, *, limit: int) -> list[ArticleRecord]:
+        repos = [a for a in self.articles.values() if a.source_type == "github_trending"]
+        repos.sort(key=lambda a: (a.importance_score, a.published_at), reverse=True)
+        return repos[:limit]

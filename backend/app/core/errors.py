@@ -80,6 +80,24 @@ class DatabaseUnavailableError(AppError):
     problem_type = "https://omnibrief.local/problems/database-unavailable"
 
 
+class LlmNotConfiguredError(AppError):
+    """Raised when AI curation runs without an LLM API key configured."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    title = "LLM provider not configured"
+    code = "LLM_NOT_CONFIGURED"
+    problem_type = "https://omnibrief.local/problems/llm-not-configured"
+
+
+class LlmUpstreamError(AppError):
+    """Raised when the configured LLM provider fails or returns invalid structured output."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    title = "LLM upstream failure"
+    code = "LLM_UPSTREAM_ERROR"
+    problem_type = "https://omnibrief.local/problems/llm-upstream-error"
+
+
 def get_trace_id(request: Request) -> str:
     """Return the request correlation ID, generating one if missing."""
     trace_id = getattr(request.state, "trace_id", None)

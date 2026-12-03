@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from app.main import create_app
-from tests.conftest import FakeDatabaseHealthChecker, make_test_settings
+from tests.conftest import (
+    FakeDatabaseHealthChecker,
+    InMemoryNewsRepository,
+    make_test_llm_settings,
+    make_test_settings,
+)
+
+
+def _health_app(checker: FakeDatabaseHealthChecker) -> FastAPI:
+    return create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=checker,
+        news_repository=InMemoryNewsRepository(),
+        news_fetchers={},
+    )
 
 
 async def test_health_live_returns_ok_and_trace_id() -> None:
-    app = create_app(
-        settings=make_test_settings(),
-        db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True),
-    )
+    app = _health_app(FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True))
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(
@@ -26,10 +39,7 @@ async def test_health_live_returns_ok_and_trace_id() -> None:
 
 
 async def test_health_ready_returns_200_when_database_and_pgvector_are_ready() -> None:
-    app = create_app(
-        settings=make_test_settings(),
-        db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True),
-    )
+    app = _health_app(FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True))
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(
@@ -46,11 +56,10 @@ async def test_health_ready_returns_200_when_database_and_pgvector_are_ready() -
 
 
 async def test_health_ready_returns_503_problem_details_when_database_fails() -> None:
-    app = create_app(
-        settings=make_test_settings(),
-        db_health=FakeDatabaseHealthChecker(
+    app = _health_app(
+        FakeDatabaseHealthChecker(
             error=RuntimeError("secret-internal-dsn: postgresql://user:supersecret@db:5432/app")
-        ),
+        )
     )
 
     async with app.router.lifespan_context(app):
@@ -71,10 +80,7 @@ async def test_health_ready_returns_503_problem_details_when_database_fails() ->
 
 
 async def test_health_ready_returns_503_problem_details_when_pgvector_missing() -> None:
-    app = create_app(
-        settings=make_test_settings(),
-        db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=False),
-    )
+    app = _health_app(FakeDatabaseHealthChecker(ok=True, pgvector_enabled=False))
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(

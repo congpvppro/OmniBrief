@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import Settings
 from app.infrastructure.database.base import Base
+from app.modules.news import models as news_models  # noqa: F401
 
 config = context.config
 

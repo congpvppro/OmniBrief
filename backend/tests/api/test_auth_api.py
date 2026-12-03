@@ -6,15 +6,29 @@ from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
+from app.core.config import Settings
 from app.main import create_app
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
     FakeDatabaseHealthChecker,
+    InMemoryNewsRepository,
+    make_test_llm_settings,
     make_test_settings,
 )
+
+
+def _auth_app(settings: Settings | None = None) -> FastAPI:
+    return create_app(
+        settings=settings if settings is not None else make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        news_fetchers={},
+    )
 
 
 def _build_client(app: object) -> AsyncClient:
@@ -25,10 +39,7 @@ def _build_client(app: object) -> AsyncClient:
 
 
 async def test_protected_me_requires_authentication_and_returns_problem_details() -> None:
-    app = create_app(
-        settings=make_test_settings(dev_auto_login=False),
-        db_health=FakeDatabaseHealthChecker(),
-    )
+    app = _auth_app(make_test_settings(dev_auto_login=False))
 
     async with app.router.lifespan_context(app):
         async with _build_client(app) as client:
@@ -43,10 +54,7 @@ async def test_protected_me_requires_authentication_and_returns_problem_details(
 
 
 async def test_owner_login_rejects_invalid_credentials_without_setting_cookie() -> None:
-    app = create_app(
-        settings=make_test_settings(),
-        db_health=FakeDatabaseHealthChecker(),
-    )
+    app = _auth_app()
 
     async with app.router.lifespan_context(app):
         async with _build_client(app) as client:
@@ -67,10 +75,7 @@ async def test_owner_login_rejects_invalid_credentials_without_setting_cookie() 
 
 
 async def test_owner_login_sets_signed_httponly_cookie_and_logout_clears_it() -> None:
-    app = create_app(
-        settings=make_test_settings(),
-        db_health=FakeDatabaseHealthChecker(),
-    )
+    app = _auth_app()
 
     async with app.router.lifespan_context(app):
         async with _build_client(app) as client:
@@ -112,7 +117,7 @@ async def test_owner_login_sets_signed_httponly_cookie_and_logout_clears_it() ->
 
 async def test_tampered_or_expired_session_cookie_is_rejected() -> None:
     settings = make_test_settings()
-    app = create_app(settings=settings, db_health=FakeDatabaseHealthChecker())
+    app = _auth_app(settings)
 
     expired_token = jwt.encode(
         {
@@ -146,7 +151,7 @@ async def test_tampered_or_expired_session_cookie_is_rejected() -> None:
 
 async def test_dev_auto_login_only_allows_direct_localhost_requests() -> None:
     settings = make_test_settings(env="development", dev_auto_login=True)
-    app = create_app(settings=settings, db_health=FakeDatabaseHealthChecker())
+    app = _auth_app(settings)
 
     async with app.router.lifespan_context(app):
         async with _build_client(app) as client:
@@ -198,10 +203,7 @@ def test_production_rejects_dev_auto_login_and_defaults_cookie_secure_on_empty_s
 
 
 async def test_owner_login_rate_limits_repeated_failures() -> None:
-    app = create_app(
-        settings=make_test_settings(),
-        db_health=FakeDatabaseHealthChecker(),
-    )
+    app = _auth_app()
 
     async with app.router.lifespan_context(app):
         async with _build_client(app) as client:

@@ -2,25 +2,35 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.bootstrap import build_container
-from app.core.config import Settings
+from app.core.config import LlmSettings, Settings
 from app.core.errors import TraceIdMiddleware, register_exception_handlers
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, log_event
 from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
 from app.modules.health.router import router as health_router
+from app.modules.news.ports import ArticleCurator, NewsRepository, SourceFetcher
+from app.modules.news.router import router as news_router
+
+logger = logging.getLogger("omnibrief.main")
 
 
 def create_app(
     *,
     settings: Settings | None = None,
+    llm_settings: LlmSettings | None = None,
     db_health: DatabaseHealthChecker | None = None,
+    news_repository: NewsRepository | None = None,
+    news_fetchers: Mapping[str, SourceFetcher] | None = None,
+    news_curator: ArticleCurator | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -28,11 +38,37 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        container = build_container(settings=resolved_settings, db_health=db_health)
+        container = build_container(
+            settings=resolved_settings,
+            llm_settings=llm_settings,
+            db_health=db_health,
+            news_repository=news_repository,
+            news_fetchers=news_fetchers,
+            news_curator=news_curator,
+        )
         app.state.container = container
+        if container.db_manager is not None:
+            try:
+                inserted = await container.news_service.seed_default_sources()
+                if inserted > 0:
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "news_default_sources_seeded",
+                        inserted_count=inserted,
+                    )
+            except (SQLAlchemyError, OSError) as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "news_startup_seed_deferred",
+                    error_type=type(exc).__name__,
+                )
         try:
             yield
         finally:
+            if container.http_client is not None:
+                await container.http_client.aclose()
             if container.db_manager is not None:
                 await container.db_manager.dispose()
 
@@ -55,5 +91,6 @@ def create_app(
     api_v1 = APIRouter(prefix="/api/v1")
     api_v1.include_router(health_router)
     api_v1.include_router(auth_router)
+    api_v1.include_router(news_router)
     app.include_router(api_v1)
     return app

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -40,6 +41,22 @@ class Settings(BaseSettings):
     session_cookie_secure: bool | None = None
     dev_auto_login: bool = False
 
+    news_freshness_hours: int = Field(default=72, ge=1, le=720)
+    news_max_candidates_per_source: int = Field(default=20, ge=1, le=100)
+    news_max_curations_per_run: int = Field(default=40, ge=1, le=200)
+    news_sync_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
+    news_simhash_max_distance: int = Field(default=3, ge=0, le=16)
+    news_fetch_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Unknown IANA timezone: {value}") from exc
+        return value
+
     @field_validator("session_cookie_secure", mode="before")
     @classmethod
     def _empty_string_to_none(cls, value: object) -> object:
@@ -74,3 +91,29 @@ class Settings(BaseSettings):
     @property
     def parsed_cors_origins(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+
+class LlmSettings(BaseSettings):
+    """OpenAI-compatible LLM provider settings bound to `LLM_*` variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="LLM_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    base_url: str = "https://api.groq.com/openai/v1"
+    api_key: SecretStr | None = None
+    model: str = "llama-3.3-70b-versatile"
+    timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    long_summary_min_score: int = Field(default=7, ge=1, le=10)
+    max_concurrency: int = Field(default=4, ge=1, le=16)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_secret_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value

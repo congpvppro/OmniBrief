@@ -1,7 +1,18 @@
-import { Briefcase, LogOut, Mail, MessageSquare, Newspaper } from "lucide-react";
+import {
+  Briefcase,
+  LogOut,
+  Mail,
+  MessageSquare,
+  Newspaper,
+  RefreshCw,
+} from "lucide-react";
 import type { OwnerSession } from "../../shared/api/types";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
+import { ArticleList } from "../news/ArticleList";
+import { ArticleReaderPane } from "../news/ArticleReaderPane";
+import type { SyncRun } from "../news/types";
+import { useDailyBrief } from "../news/useDailyBrief";
 
 interface WorkspaceShellProps {
   actor: OwnerSession;
@@ -18,6 +29,19 @@ const UPCOMING_PHASES = [
   { label: "Assistant", phase: "Phase 4", Icon: MessageSquare },
 ] as const;
 
+function formatSyncStatus(latestRun: SyncRun | null, isSyncing: boolean): string {
+  if (isSyncing) {
+    return "Syncing enabled sources...";
+  }
+  if (!latestRun) {
+    return "Not synced yet";
+  }
+  if (latestRun.status === "failed") {
+    return `Last sync failed (${latestRun.error_summary ?? "error"})`;
+  }
+  return `Synced · ${latestRun.curated_count} curated · ${latestRun.deduplicated_count} deduped`;
+}
+
 export function WorkspaceShell({
   actor,
   theme,
@@ -26,7 +50,22 @@ export function WorkspaceShell({
   isSigningOut,
   errorMessage = null,
 }: WorkspaceShellProps) {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const {
+    brief,
+    articles,
+    latestRun,
+    selectedArticle,
+    selectedArticleId,
+    selectArticle,
+    isLoading,
+    isSyncing,
+    errorMessage: briefErrorMessage,
+    syncNow,
+  } = useDailyBrief();
+
+  const todayIso = brief?.date || new Date().toISOString().slice(0, 10);
+  const articleCount = brief?.total ?? 0;
+  const combinedError = briefErrorMessage ?? errorMessage;
 
   return (
     <div
@@ -135,20 +174,6 @@ export function WorkspaceShell({
             </p>
           </div>
 
-          {errorMessage && (
-            <div
-              role="alert"
-              className="p-2.5 rounded-md border text-[13px] leading-snug"
-              style={{
-                backgroundColor: "var(--danger-soft)",
-                borderColor: "var(--danger)",
-                color: "var(--danger)",
-              }}
-            >
-              {errorMessage}
-            </div>
-          )}
-
           <div className="flex items-center gap-2">
             <ThemeToggleButton theme={theme} onToggle={onToggleTheme} className="flex-1 px-2.5" />
 
@@ -169,79 +194,107 @@ export function WorkspaceShell({
       {/* Center Daily Brief Column */}
       <main id="main-content" className="flex flex-col min-w-0">
         <header
-          className="flex items-center justify-between px-6 py-4 border-b"
+          className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
           style={{ borderColor: "var(--border-hairline)" }}
         >
           <div>
-            <h1 className="text-[20px] font-semibold tracking-tight m-0">Daily Brief</h1>
+            <div className="flex items-center gap-3">
+              <h1 className="text-[20px] font-semibold tracking-tight m-0">Daily Brief</h1>
+              <span
+                className="font-mono-tech text-[13px] px-2.5 py-0.5 rounded-md border"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                  color: "var(--ink-muted)",
+                }}
+              >
+                {articleCount} {articleCount === 1 ? "article" : "articles"}
+              </span>
+            </div>
             <p className="font-mono-tech text-[13px] mt-1" style={{ color: "var(--ink-muted)" }}>
-              {todayIso} · Ranked AI intelligence
+              {todayIso} · {formatSyncStatus(latestRun, isSyncing)}
             </p>
           </div>
-          <span
-            className="font-mono-tech text-[13px] px-2.5 py-1 rounded-md border"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-hairline)",
-              color: "var(--ink-muted)",
-            }}
+
+          <button
+            type="button"
+            onClick={() => void syncNow()}
+            disabled={isSyncing}
+            className="ob-btn ob-btn-primary"
           >
-            0 articles
-          </span>
+            <RefreshCw
+              size={15}
+              aria-hidden="true"
+              className={isSyncing ? "animate-spin" : undefined}
+            />
+            <span>{isSyncing ? "Syncing..." : "Sync Now"}</span>
+          </button>
         </header>
+
+        {combinedError && (
+          <div className="px-6 pt-4">
+            <div
+              role="alert"
+              className="p-3 rounded-md border text-[13px] leading-snug"
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                borderColor: "var(--danger)",
+                color: "var(--danger)",
+              }}
+            >
+              {combinedError}
+            </div>
+          </div>
+        )}
 
         <section
           aria-label="Daily Brief articles"
-          className="flex-1 flex items-center justify-center p-6"
+          className={
+            articles.length > 0 ? "flex-1 p-6 overflow-y-auto" : "flex-1 flex items-center justify-center p-6"
+          }
         >
-          <div
-            className="max-w-md w-full p-6 rounded-lg border"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              borderColor: "var(--border-hairline)",
-            }}
-          >
-            <p className="font-mono-tech text-[13px] font-medium mb-2" style={{ color: "var(--accent)" }}>
-              Ready for ingestion
+          {isLoading ? (
+            <p className="font-mono-tech text-[13px]" role="status" style={{ color: "var(--ink-muted)" }}>
+              Loading Daily Brief...
             </p>
-            <h2 className="text-[17px] font-semibold m-0">No curated articles yet</h2>
-            <p
-              className="text-[14px] leading-relaxed mt-2 mb-0"
-              style={{ color: "var(--ink-muted)" }}
+          ) : articles.length === 0 ? (
+            <div
+              className="max-w-md w-full p-6 rounded-lg border"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-hairline)",
+              }}
             >
-              Your workspace and database baseline are ready. Curated AI lab blogs, Hugging Face
-              papers, Hacker News threads, and GitHub Trending releases will appear here once source
-              sync is enabled.
-            </p>
-          </div>
+              <p
+                className="font-mono-tech text-[13px] font-medium mb-2"
+                style={{ color: "var(--accent)" }}
+              >
+                Ready for ingestion
+              </p>
+              <h2 className="text-[17px] font-semibold m-0">No curated articles yet</h2>
+              <p
+                className="text-[14px] leading-relaxed mt-2 mb-0"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                Click Sync Now to fetch pre-seeded AI RSS sources, filter duplicates, and generate
+                ranked Vietnamese summaries.
+              </p>
+            </div>
+          ) : (
+            <ArticleList
+              articles={articles}
+              selectedArticleId={selectedArticleId}
+              onSelectArticle={selectArticle}
+            />
+          )}
         </section>
       </main>
 
       {/* Right Focused Article Reader Pane */}
-      <aside
-        aria-label="Article Reader"
-        className="hidden lg:flex flex-col border-l p-6"
-        style={{
-          backgroundColor: "var(--bg-surface)",
-          borderColor: "var(--border-hairline)",
-        }}
-      >
-        <div className="pb-4 border-b" style={{ borderColor: "var(--border-hairline)" }}>
-          <p className="font-mono-tech text-[13px] font-medium m-0" style={{ color: "var(--ink-muted)" }}>
-            Article Reader
-          </p>
-        </div>
-
-        <div className="flex-1 flex items-center justify-center">
-          <div className="max-w-[42ch] space-y-2">
-            <h2 className="text-[16px] font-medium m-0">Nothing selected</h2>
-            <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-              Select an article from your Daily Brief to inspect Signal Heat provenance,
-              Vietnamese takeaways, and sanitized full text on demand.
-            </p>
-          </div>
-        </div>
-      </aside>
+      <ArticleReaderPane
+        article={selectedArticle}
+        onClose={() => selectArticle(null)}
+      />
     </div>
   );
 }

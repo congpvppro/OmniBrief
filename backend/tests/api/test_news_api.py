@@ -1,0 +1,333 @@
+"""HTTP API and facade tests for RSS ingestion, Stage 1 dedup, curation, and Daily Brief."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.core.actor import ActorContext
+from app.core.errors import LlmNotConfiguredError
+from app.main import create_app
+from app.modules.news.domain import (
+    DEFAULT_AI_RSS_SOURCES,
+    canonicalize_url,
+    compute_simhash,
+    compute_url_hash,
+)
+from app.modules.news.ports import (
+    CurationInput,
+    CurationResult,
+    FetchedCandidate,
+    SourceRecord,
+)
+from app.modules.news.public import NewsPublicFacade
+from app.modules.news.service import NewsService
+from tests.conftest import (
+    DEFAULT_TEST_OWNER_ID,
+    FakeDatabaseHealthChecker,
+    InMemoryNewsRepository,
+    make_test_llm_settings,
+    make_test_settings,
+)
+
+
+class FakeRssFetcher:
+    """Deterministic fetcher returning scripted candidates per source."""
+
+    def __init__(self, candidates: list[FetchedCandidate]) -> None:
+        self._candidates = candidates
+
+    async def fetch(self, source: SourceRecord, *, max_candidates: int) -> list[FetchedCandidate]:
+        return [c for c in self._candidates if c.source_id == source.id][:max_candidates]
+
+
+class RecordingFakeCurator:
+    """Deterministic curator recording calls to verify Stage 1 dedup skips LLM calls."""
+
+    def __init__(self, mapping: dict[str, CurationResult], error: Exception | None = None) -> None:
+        self.calls: list[str] = []
+        self._mapping = mapping
+        self._error = error
+
+    async def curate(self, candidate: CurationInput) -> CurationResult:
+        if self._error is not None:
+            raise self._error
+        self.calls.append(candidate.title)
+        return self._mapping[candidate.title]
+
+
+def _make_candidate(
+    *,
+    source: SourceRecord,
+    title: str,
+    url: str,
+    body: str,
+    published_at: datetime,
+) -> FetchedCandidate:
+    canonical = canonicalize_url(url)
+    return FetchedCandidate(
+        source_id=source.id,
+        source_type=source.source_type,
+        source_name=source.name,
+        canonical_url=canonical,
+        url_hash=compute_url_hash(canonical),
+        title=title,
+        raw_content=body,
+        simhash=compute_simhash(f"{title}\n{body}"),
+        published_at=published_at,
+        fetched_at=datetime.now(UTC),
+    )
+
+
+async def _login_owner(client: AsyncClient) -> None:
+    resp = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "owner@omnibrief.local", "password": "correct-horse-battery-staple"},
+    )
+    assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_news_routes_require_owner_auth() -> None:
+    repo = InMemoryNewsRepository()
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo,
+        news_fetchers={"rss": FakeRssFetcher([])},
+        news_curator=RecordingFakeCurator({}),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            for method, path in (
+                ("POST", "/api/v1/news/sync"),
+                ("GET", "/api/v1/news/sync/latest"),
+                ("GET", "/api/v1/news/brief"),
+                ("GET", f"/api/v1/news/articles/{uuid4()}"),
+            ):
+                resp = await cli.request(method, path)
+                assert resp.status_code == 401
+                assert resp.headers["content-type"].startswith("application/problem+json")
+                assert resp.json()["code"] == "AUTH_REQUIRED"
+
+
+@pytest.mark.asyncio
+async def test_sync_deduplicates_before_llm_curates_and_serves_ranked_daily_brief() -> None:
+    source = SourceRecord(
+        id=uuid4(),
+        name="OpenAI News",
+        source_type="rss",
+        url="https://openai.com/news/rss.xml",
+        category="AI Labs",
+        is_enabled=True,
+        config_json={},
+        last_fetched_at=None,
+    )
+    now = datetime.now(UTC)
+    high_body = (
+        "OpenAI introduced an efficient reasoning transformer with adaptive compute kernels "
+        "improving software engineering evaluation scores by twenty percent across repos."
+    )
+    near_dup_body = (
+        "OpenAI introduced an efficient reasoning transformer with adaptive compute kernels, "
+        "improving software engineering evaluation scores by twenty percent across repos!"
+    )
+
+    candidates = [
+        _make_candidate(
+            source=source,
+            title="Adaptive Compute Reasoning Model",
+            url="https://openai.com/index/adaptive-reasoning?utm_source=rss",
+            body=high_body,
+            published_at=now,
+        ),
+        _make_candidate(
+            source=source,
+            title="Adaptive Compute Reasoning Model (Exact URL Dup)",
+            url="https://openai.com/index/adaptive-reasoning/",
+            body="Completely different text but same canonical URL.",
+            published_at=now,
+        ),
+        _make_candidate(
+            source=source,
+            title="Adaptive Compute Reasoning Model",
+            url="https://mirror.example.com/adaptive-reasoning-mirror",
+            body=near_dup_body,
+            published_at=now,
+        ),
+        _make_candidate(
+            source=source,
+            title="Stale Old Post",
+            url="https://openai.com/index/stale-old",
+            body="Old article body outside 72-hour freshness window.",
+            published_at=now - timedelta(hours=90),
+        ),
+        _make_candidate(
+            source=source,
+            title="Off-Topic Cooking Recipe",
+            url="https://openai.com/index/pasta",
+            body="How to boil pasta al dente with sea salt.",
+            published_at=now,
+        ),
+        _make_candidate(
+            source=source,
+            title="Lightweight Tooling SDK Update",
+            url="https://openai.com/index/sdk-minor",
+            body="Minor SDK typing fix and release notes for streaming tool calls.",
+            published_at=now - timedelta(hours=30),
+        ),
+    ]
+
+    curator = RecordingFakeCurator(
+        {
+            "Adaptive Compute Reasoning Model": CurationResult(
+                is_ai_related=True,
+                importance_score=9,
+                tags=("reasoning", "transformers"),
+                summary="OpenAI ra mắt mô hình suy luận mới tối ưu hiệu năng kỹ thuật.",
+                long_summary="- Tối ưu adaptive compute.\n- Tăng 20% điểm chuẩn code.",
+            ),
+            "Off-Topic Cooking Recipe": CurationResult(
+                is_ai_related=False,
+                importance_score=0,
+                tags=(),
+                summary="Không liên quan AI.",
+                long_summary=None,
+            ),
+            "Lightweight Tooling SDK Update": CurationResult(
+                is_ai_related=True,
+                importance_score=5,
+                tags=("sdk",),
+                summary="Bản cập nhật SDK nhỏ hỗ trợ typing tốt hơn.",
+                long_summary=None,
+            ),
+        }
+    )
+
+    repo = InMemoryNewsRepository([source])
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo,
+        news_fetchers={"rss": FakeRssFetcher(candidates)},
+        news_curator=curator,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+
+            before_sync = await cli.get("/api/v1/news/sync/latest")
+            assert before_sync.status_code == 200
+            assert before_sync.json() == {"run": None}
+
+            sync_resp = await cli.post("/api/v1/news/sync")
+            assert sync_resp.status_code == 200
+            run_data = sync_resp.json()["run"]
+            assert run_data["status"] == "completed"
+            assert run_data["fetched_count"] == 6
+            assert run_data["deduplicated_count"] == 2
+            assert run_data["curated_count"] == 2
+            assert run_data["dropped_count"] == 2
+            assert run_data["failed_count"] == 0
+
+            # Crucial Stage 1 invariant: LLM was NOT called for the 2 duplicates or 1 stale item.
+            assert curator.calls == [
+                "Adaptive Compute Reasoning Model",
+                "Off-Topic Cooking Recipe",
+                "Lightweight Tooling SDK Update",
+            ]
+
+            brief_resp = await cli.get("/api/v1/news/brief")
+            assert brief_resp.status_code == 200
+            brief = brief_resp.json()
+            assert brief["total"] == 2
+            assert [a["title"] for a in brief["articles"]] == [
+                "Adaptive Compute Reasoning Model",
+                "Lightweight Tooling SDK Update",
+            ]
+            assert brief["articles"][0]["importance_score"] == 9
+            assert brief["articles"][0]["summary"].startswith("OpenAI")
+
+            article_id = brief["articles"][0]["id"]
+            detail_resp = await cli.get(f"/api/v1/news/articles/{article_id}")
+            assert detail_resp.status_code == 200
+            assert detail_resp.json()["long_summary"] is not None
+            assert detail_resp.json()["raw_content"] == high_body
+
+            missing_resp = await cli.get(f"/api/v1/news/articles/{uuid4()}")
+            assert missing_resp.status_code == 404
+            assert missing_resp.headers["content-type"].startswith("application/problem+json")
+            assert missing_resp.json()["code"] == "ARTICLE_NOT_FOUND"
+
+            # Verify NewsPublicFacade contract (`search_news`, `get_article_detail`, etc.)
+            facade = NewsPublicFacade(app.state.container.news_service)
+            actor = ActorContext(
+                user_id=DEFAULT_TEST_OWNER_ID,
+                email="owner@omnibrief.local",
+                auth_mode="cookie",
+            )
+            found = await facade.search_news(actor=actor, query="adaptive", limit=5)
+            assert len(found) == 1
+            assert found[0].canonical_url == "https://openai.com/index/adaptive-reasoning"
+            detail_dto = await facade.get_article_detail(actor=actor, article_id=UUID(article_id))
+            assert detail_dto is not None
+            assert detail_dto.long_summary is not None
+            assert await facade.list_trending_repos(actor=actor, limit=5) == []
+
+
+@pytest.mark.asyncio
+async def test_sync_returns_503_when_llm_key_missing_and_seeding_is_idempotent() -> None:
+    repo = InMemoryNewsRepository()
+    inserted_first = await repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES)
+    inserted_second = await repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES)
+    assert inserted_first == len(DEFAULT_AI_RSS_SOURCES)
+    assert inserted_second == 0
+
+    source = (await repo.list_enabled_sources())[0]
+    candidate = _make_candidate(
+        source=source,
+        title="Fresh Post",
+        url="https://openai.com/index/fresh",
+        body="Body text requiring curation.",
+        published_at=datetime.now(UTC),
+    )
+
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo,
+        news_fetchers={"rss": FakeRssFetcher([candidate])},
+        news_curator=RecordingFakeCurator(
+            {},
+            error=LlmNotConfiguredError("LLM_API_KEY must be configured."),
+        ),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            sync_resp = await cli.post("/api/v1/news/sync")
+            assert sync_resp.status_code == 503
+            assert sync_resp.headers["content-type"].startswith("application/problem+json")
+            assert sync_resp.json()["code"] == "LLM_NOT_CONFIGURED"
+
+            latest_resp = await cli.get("/api/v1/news/sync/latest")
+            assert latest_resp.status_code == 200
+            assert latest_resp.json()["run"]["status"] == "failed"
+
+    # Keep static reference check happy
+    assert NewsService is not None
