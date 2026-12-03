@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, any_, delete, func, or_, select, update
+from sqlalchemy import and_, any_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -35,10 +36,12 @@ from app.modules.news.ports import (
     PersistArticlesResult,
     RecentArticleFingerprint,
     SourceRecord,
+    SyncRunAcquisition,
     SyncTriggerType,
 )
 
 logger = logging.getLogger("omnibrief.news.repository")
+_NEWS_SYNC_ADVISORY_LOCK_KEY = 5_714_348_224_014_735_187
 
 
 def _to_source_record(row: SourceModel) -> SourceRecord:
@@ -260,6 +263,171 @@ class SqlNewsRepository:
                 RecentArticleFingerprint(url_hash=row.url_hash, simhash=int(row.simhash))
                 for row in rows
             ]
+
+    @asynccontextmanager
+    async def sync_execution_lock(
+        self,
+        *,
+        trigger_type: SyncTriggerType,
+        stale_after_seconds: float,
+    ) -> AsyncIterator[SyncRunAcquisition]:
+        """Acquire a PostgreSQL advisory lock + durable `running` row without holding an open TX."""
+        lock_held = False
+        acquisition: SyncRunAcquisition | None = None
+        lock_session: AsyncSession | None = None
+
+        async with AsyncExitStack() as stack:
+            try:
+                lock_session = await stack.enter_async_context(self._session_factory())
+                now = datetime.now(UTC)
+                stale_cutoff = now - timedelta(seconds=stale_after_seconds)
+
+                async with lock_session.begin():
+                    got_lock = bool(
+                        (
+                            await lock_session.execute(
+                                text("SELECT pg_try_advisory_lock(:key)"),
+                                {"key": _NEWS_SYNC_ADVISORY_LOCK_KEY},
+                            )
+                        ).scalar_one()
+                    )
+                    if got_lock:
+                        lock_held = True
+                        running_rows = (
+                            (
+                                await lock_session.execute(
+                                    select(IngestionRunModel)
+                                    .where(IngestionRunModel.status == "running")
+                                    .order_by(IngestionRunModel.started_at.desc())
+                                )
+                            )
+                            .scalars()
+                            .all()
+                        )
+                        fresh_running = next(
+                            (row for row in running_rows if row.started_at >= stale_cutoff),
+                            None,
+                        )
+                        stale_ids = [
+                            row.id for row in running_rows if row.started_at < stale_cutoff
+                        ]
+                        if stale_ids:
+                            await lock_session.execute(
+                                update(IngestionRunModel)
+                                .where(IngestionRunModel.id.in_(stale_ids))
+                                .values(
+                                    status="failed",
+                                    error_summary="Recovered stale running sync.",
+                                    finished_at=now,
+                                )
+                            )
+                        if fresh_running is not None:
+                            await lock_session.execute(
+                                text("SELECT pg_advisory_unlock(:key)"),
+                                {"key": _NEWS_SYNC_ADVISORY_LOCK_KEY},
+                            )
+                            lock_held = False
+                            acquisition = SyncRunAcquisition(
+                                run=_to_run_record(fresh_running),
+                                acquired=False,
+                            )
+                        else:
+                            new_run = IngestionRunModel(
+                                id=uuid4(),
+                                trigger_type=trigger_type,
+                                status="running",
+                                fetched_count=0,
+                                deduplicated_count=0,
+                                curated_count=0,
+                                dropped_count=0,
+                                failed_count=0,
+                                error_summary=None,
+                                started_at=now,
+                                finished_at=None,
+                            )
+                            lock_session.add(new_run)
+                            await lock_session.flush()
+                            acquisition = SyncRunAcquisition(
+                                run=_to_run_record(new_run),
+                                acquired=True,
+                            )
+            except DatabaseUnavailableError:
+                if lock_session is not None and lock_held:
+                    await self._unlock_session_safely(lock_session)
+                raise
+            except (ConnectionError, TimeoutError, OSError, SQLAlchemyError) as exc:
+                if lock_session is not None and lock_held:
+                    await self._unlock_session_safely(lock_session)
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "news_repository_db_error",
+                    error_type=type(exc).__name__,
+                )
+                raise DatabaseUnavailableError(database_error_detail(exc)) from exc
+
+            if not lock_held:
+                await stack.aclose()
+                if acquisition is None:
+                    active_run = await self._wait_for_active_running_run()
+                    if active_run is None:
+                        active_run = await self.get_latest_ingestion_run()
+                    if active_run is None:
+                        raise DatabaseUnavailableError(
+                            "Sync lock is held by another worker, but no active sync run was found."
+                        )
+                    acquisition = SyncRunAcquisition(run=active_run, acquired=False)
+                yield acquisition
+                return
+
+            assert acquisition is not None
+            assert lock_session is not None
+            try:
+                yield acquisition
+            finally:
+                await self._unlock_session_safely(lock_session)
+
+    async def _wait_for_active_running_run(self) -> IngestionRunRecord | None:
+        for attempt in range(5):
+            async with self._session_scope() as session:
+                row = (
+                    await session.execute(
+                        select(IngestionRunModel)
+                        .where(IngestionRunModel.status == "running")
+                        .order_by(IngestionRunModel.started_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if row is not None:
+                    return _to_run_record(row)
+            if attempt < 4:
+                await asyncio.sleep(0.02)
+        return None
+
+    async def _unlock_session_safely(self, lock_session: AsyncSession) -> None:
+        cleanup_errors = (
+            ConnectionError,
+            TimeoutError,
+            OSError,
+            SQLAlchemyError,
+            asyncio.CancelledError,
+        )
+        try:
+            await asyncio.shield(self._unlock_session(lock_session))
+        except cleanup_errors:
+            try:
+                conn = await lock_session.connection()
+                await conn.invalidate()
+            except (ConnectionError, TimeoutError, OSError, SQLAlchemyError):
+                pass
+
+    @staticmethod
+    async def _unlock_session(lock_session: AsyncSession) -> None:
+        await lock_session.execute(
+            text("SELECT pg_advisory_unlock(:key)"),
+            {"key": _NEWS_SYNC_ADVISORY_LOCK_KEY},
+        )
+        await lock_session.commit()
 
     async def create_ingestion_run(self, *, trigger_type: SyncTriggerType) -> IngestionRunRecord:
         run = IngestionRunModel(
@@ -500,6 +668,16 @@ class SqlNewsRepository:
         async with self._session_scope() as session:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return _to_run_record(row) if row is not None else None
+
+    async def purge_expired_articles(self, *, cutoff_utc: datetime) -> int:
+        stmt = (
+            delete(NewsArticleModel)
+            .where(NewsArticleModel.fetched_at < cutoff_utc)
+            .returning(NewsArticleModel.id)
+        )
+        async with self._session_scope(write=True) as session:
+            deleted_ids = (await session.execute(stmt)).scalars().all()
+            return len(deleted_ids)
 
     async def list_brief_dates(self, *, tz_name: str, limit: int = 30) -> list[BriefDateCount]:
         local_date_expr = func.date(func.timezone(tz_name, NewsArticleModel.published_at))

@@ -7,7 +7,7 @@ import {
   RefreshCw,
   Rss,
 } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { OwnerSession } from "../../shared/api/types";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
@@ -33,17 +33,45 @@ const UPCOMING_PHASES = [
   { label: "Assistant", phase: "Phase 4", Icon: MessageSquare },
 ] as const;
 
-function formatSyncStatus(latestRun: SyncRun | null, isSyncing: boolean): string {
+function formatRelativeTimestamp(isoTimestamp: string | null, nowMs: number): string | null {
+  if (!isoTimestamp) {
+    return null;
+  }
+  const parsedMs = Date.parse(isoTimestamp);
+  if (Number.isNaN(parsedMs)) {
+    return null;
+  }
+  const diffSeconds = Math.max(0, Math.floor((nowMs - parsedMs) / 1000));
+  if (diffSeconds < 60) {
+    return "just now";
+  }
+  const diffMinutes = Math.floor(diffSeconds / 60);
+  if (diffMinutes < 60) {
+    return `${diffMinutes}m ago`;
+  }
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) {
+    return `${diffHours}h ago`;
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d ago`;
+}
+
+function formatSyncStatus(latestRun: SyncRun | null, isSyncing: boolean, nowMs: number): string {
   if (isSyncing) {
-    return "Syncing enabled sources...";
+    return latestRun?.trigger_type === "scheduled"
+      ? "Syncing enabled sources (scheduled)..."
+      : "Syncing enabled sources...";
   }
   if (!latestRun) {
     return "Not synced yet";
   }
+  const relativeTime = formatRelativeTimestamp(latestRun.finished_at ?? latestRun.started_at, nowMs);
+  const lastSyncedSuffix = relativeTime ? ` · Last synced ${relativeTime}` : "";
   if (latestRun.status === "failed") {
-    return `Last sync failed (${latestRun.error_summary ?? "error"})`;
+    return `Last sync failed (${latestRun.error_summary ?? "error"})${lastSyncedSuffix}`;
   }
-  return `Synced · ${latestRun.curated_count} curated · ${latestRun.deduplicated_count} deduped`;
+  return `Synced · ${latestRun.curated_count} curated · ${latestRun.deduplicated_count} deduped${lastSyncedSuffix}`;
 }
 
 export function WorkspaceShell({
@@ -76,20 +104,30 @@ export function WorkspaceShell({
     resetFilters,
     isLoading,
     isSyncing,
+    syncNotice,
     errorMessage: briefErrorMessage,
     reload,
     syncNow,
   } = useDailyBrief();
   const [isSourcesOpen, setSourcesOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const sourcesButtonRef = useRef<HTMLButtonElement | null>(null);
   const handleCloseSources = useCallback(() => {
     setSourcesOpen(false);
     sourcesButtonRef.current?.focus();
   }, []);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const activeDateIso = filters.date ?? (brief?.date || new Date().toISOString().slice(0, 10));
   const articleCount = brief?.total ?? 0;
   const combinedError = briefErrorMessage ?? errorMessage;
+  const lastSyncTimestamp = latestRun ? (latestRun.finished_at ?? latestRun.started_at) : null;
   const currentOffset = brief?.offset ?? filters.offset;
   const currentLimit = brief?.limit ?? filters.limit;
   const hasPrevPage = currentOffset > 0;
@@ -239,8 +277,12 @@ export function WorkspaceShell({
                 {articleCount} {articleCount === 1 ? "article" : "articles"}
               </span>
             </div>
-            <p className="font-mono-tech text-[13px] mt-1" style={{ color: "var(--ink-muted)" }}>
-              {activeDateIso} · {formatSyncStatus(latestRun, isSyncing)}
+            <p
+              className="font-mono-tech text-[13px] mt-1"
+              style={{ color: "var(--ink-muted)" }}
+              title={lastSyncTimestamp ? `Last sync timestamp: ${lastSyncTimestamp}` : undefined}
+            >
+              {activeDateIso} · {formatSyncStatus(latestRun, isSyncing, nowMs)}
             </p>
           </div>
 
@@ -285,6 +327,22 @@ export function WorkspaceShell({
           onChangeQuery={setQuery}
           onResetFilters={resetFilters}
         />
+
+        {syncNotice && (
+          <div className="px-6 pt-4">
+            <div
+              role="status"
+              className="flex items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                borderColor: "var(--border-hairline)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <span>{syncNotice}</span>
+            </div>
+          </div>
+        )}
 
         {combinedError && (
           <div className="px-6 pt-4">

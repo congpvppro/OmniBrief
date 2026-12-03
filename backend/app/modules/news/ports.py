@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Literal, Protocol
@@ -163,6 +164,22 @@ class IngestionRunRecord:
 
 
 @dataclass(frozen=True)
+class SyncRunAcquisition:
+    """Result of attempting to acquire the exclusive news sync execution lock."""
+
+    run: IngestionRunRecord
+    acquired: bool
+
+
+@dataclass(frozen=True)
+class SyncExecutionResult:
+    """Outcome of a manual or scheduled sync trigger including overlap indicator."""
+
+    run: IngestionRunRecord
+    already_running: bool = False
+
+
+@dataclass(frozen=True)
 class BriefDateCount:
     """Timezone-aware calendar day bucket with curated Article count."""
 
@@ -251,6 +268,13 @@ class NewsRepository(Protocol):
         self, *, since_utc: datetime, limit: int = 5000
     ) -> list[RecentArticleFingerprint]: ...
 
+    def sync_execution_lock(
+        self,
+        *,
+        trigger_type: SyncTriggerType,
+        stale_after_seconds: float,
+    ) -> AbstractAsyncContextManager[SyncRunAcquisition]: ...
+
     async def create_ingestion_run(
         self, *, trigger_type: SyncTriggerType
     ) -> IngestionRunRecord: ...
@@ -287,6 +311,8 @@ class NewsRepository(Protocol):
     ) -> PersistArticlesResult: ...
 
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None: ...
+
+    async def purge_expired_articles(self, *, cutoff_utc: datetime) -> int: ...
 
     async def list_brief_dates(self, *, tz_name: str, limit: int = 30) -> list[BriefDateCount]: ...
 

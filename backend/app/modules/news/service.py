@@ -52,6 +52,7 @@ from app.modules.news.ports import (
     SourceRecord,
     SourceType,
     SourceUrlValidator,
+    SyncExecutionResult,
     SyncTriggerType,
 )
 
@@ -233,198 +234,285 @@ class NewsService:
         *,
         actor: ActorContext,
         trigger_type: SyncTriggerType = "manual",
-    ) -> IngestionRunRecord:
-        """Fetch enabled Sources, apply Stage 1 dedup before LLM, curate, and persist Articles."""
-        run = await self._repository.create_ingestion_run(trigger_type=trigger_type)
-        now = datetime.now(UTC)
-
-        fetched_count = 0
-        deduplicated_count = 0
-        dropped_count = 0
-        failed_count = 0
-        curated_count = 0
-
-        try:
-            async with asyncio.timeout(self._settings.news_sync_timeout_seconds):
-                enabled_types = list(self._fetchers.keys())
-                sources = await self._repository.list_enabled_sources(source_types=enabled_types)
-                raw_candidates: list[FetchedCandidate] = []
-                touched_source_ids: list[UUID] = []
-
-                for source in sources:
-                    fetcher = self._fetchers.get(source.source_type)
-                    if fetcher is None:
-                        continue
-                    try:
-                        items = await fetcher.fetch(
-                            source,
-                            max_candidates=self._settings.news_max_candidates_per_source,
-                        )
-                        raw_candidates.extend(items)
-                        touched_source_ids.append(source.id)
-                    except Exception as exc:
-                        failed_count += 1
-                        log_event(
-                            logger,
-                            logging.WARNING,
-                            "news_source_fetch_failed",
-                            source_id=str(source.id),
-                            source_type=source.source_type,
-                            error_type=type(exc).__name__,
-                        )
-
-                fetched_count = len(raw_candidates)
-                lookback_hours = max(168, self._settings.news_freshness_hours)
-                since_utc = now - timedelta(hours=lookback_hours)
-                recent_fps = await self._repository.list_recent_fingerprints(
-                    since_utc=since_utc,
-                    limit=5000,
-                )
-                seen_url_hashes: set[str] = {fp.url_hash for fp in recent_fps}
-                seen_simhashes: list[int] = [fp.simhash for fp in recent_fps]
-
-                unique_fresh: list[FetchedCandidate] = []
-                for candidate in raw_candidates:
-                    if not is_within_freshness_window(
-                        candidate.published_at,
-                        now=now,
-                        freshness_hours=self._settings.news_freshness_hours,
-                    ):
-                        dropped_count += 1
-                        continue
-
-                    if candidate.url_hash in seen_url_hashes or any(
-                        hamming_distance(candidate.simhash, existing_sim)
-                        <= self._settings.news_simhash_max_distance
-                        for existing_sim in seen_simhashes
-                    ):
-                        deduplicated_count += 1
-                        continue
-
-                    seen_url_hashes.add(candidate.url_hash)
-                    seen_simhashes.append(candidate.simhash)
-                    unique_fresh.append(candidate)
-
-                curation_batch = unique_fresh[: self._settings.news_max_curations_per_run]
-                if len(unique_fresh) > len(curation_batch):
-                    dropped_count += len(unique_fresh) - len(curation_batch)
-
-                to_insert: list[NewArticleData] = []
-                semaphore = asyncio.Semaphore(self._llm_settings.max_concurrency)
-
-                async def _curate_one(
-                    cand: FetchedCandidate,
-                ) -> tuple[FetchedCandidate, NewArticleData | None]:
-                    async with semaphore:
-                        result = await self._curator.curate(
-                            CurationInput(
-                                title=cand.title,
-                                source_name=cand.source_name,
-                                published_at=cand.published_at,
-                                raw_content=cand.raw_content,
-                            )
-                        )
-                        if not result.should_persist:
-                            return cand, None
-                        return (
-                            cand,
-                            NewArticleData(
-                                source_id=cand.source_id,
-                                source_type=cand.source_type,
-                                source_name=cand.source_name,
-                                canonical_url=cand.canonical_url,
-                                url_hash=cand.url_hash,
-                                simhash=cand.simhash,
-                                title=cand.title,
-                                raw_content=cand.raw_content,
-                                summary=result.summary,
-                                long_summary=result.long_summary,
-                                tags=result.tags,
-                                importance_score=result.importance_score,
-                                published_at=cand.published_at,
-                                fetched_at=cand.fetched_at,
-                                metadata_json=cand.metadata_json,
-                            ),
-                        )
-
-                curation_tasks = [_curate_one(cand) for cand in curation_batch]
-                results = await asyncio.gather(*curation_tasks, return_exceptions=True)
-                for item in results:
-                    if isinstance(item, asyncio.CancelledError):
-                        raise item
-                    if isinstance(item, LlmNotConfiguredError):
-                        raise item
-                    if isinstance(item, BaseException):
-                        failed_count += 1
-                        log_event(
-                            logger,
-                            logging.WARNING,
-                            "news_candidate_curation_failed",
-                            error_type=type(item).__name__,
-                            is_upstream=isinstance(item, LlmUpstreamError),
-                        )
-                        continue
-
-                    _, article_data = item
-                    if article_data is None:
-                        dropped_count += 1
-                    else:
-                        to_insert.append(article_data)
-
-                to_insert = await self._attach_embeddings(to_insert)
-
-                persist_result = await self._repository.insert_articles_and_mark_sources(
-                    articles=to_insert,
-                    touched_source_ids=touched_source_ids,
-                    fetched_at=now,
-                )
-                curated_count = len(persist_result.inserted)
-                deduplicated_count += persist_result.merged_count
-
-                completed = await self._repository.complete_ingestion_run(
-                    run.id,
-                    fetched_count=fetched_count,
-                    deduplicated_count=deduplicated_count,
-                    curated_count=curated_count,
-                    dropped_count=dropped_count,
-                    failed_count=failed_count,
-                )
+    ) -> SyncExecutionResult:
+        """Fetch enabled Sources under an exclusive lock, curate, and enforce retention."""
+        stale_after_seconds = max(self._settings.news_sync_timeout_seconds * 2.0, 300.0)
+        async with self._repository.sync_execution_lock(
+            trigger_type=trigger_type,
+            stale_after_seconds=stale_after_seconds,
+        ) as acquisition:
+            if not acquisition.acquired:
                 log_event(
                     logger,
                     logging.INFO,
-                    "news_sync_completed",
+                    "news_sync_skipped_already_running",
                     actor_id=str(actor.user_id),
-                    run_id=str(completed.id),
+                    trigger_type=trigger_type,
+                    active_run_id=str(acquisition.run.id),
+                )
+                return SyncExecutionResult(run=acquisition.run, already_running=True)
+
+            run = acquisition.run
+            now = datetime.now(UTC)
+
+            fetched_count = 0
+            deduplicated_count = 0
+            dropped_count = 0
+            failed_count = 0
+            curated_count = 0
+
+            try:
+                async with asyncio.timeout(self._settings.news_sync_timeout_seconds):
+                    enabled_types = list(self._fetchers.keys())
+                    sources = await self._repository.list_enabled_sources(
+                        source_types=enabled_types
+                    )
+                    raw_candidates: list[FetchedCandidate] = []
+                    touched_source_ids: list[UUID] = []
+
+                    for source in sources:
+                        fetcher = self._fetchers.get(source.source_type)
+                        if fetcher is None:
+                            continue
+                        try:
+                            items = await fetcher.fetch(
+                                source,
+                                max_candidates=self._settings.news_max_candidates_per_source,
+                            )
+                            raw_candidates.extend(items)
+                            touched_source_ids.append(source.id)
+                        except Exception as exc:
+                            failed_count += 1
+                            log_event(
+                                logger,
+                                logging.WARNING,
+                                "news_source_fetch_failed",
+                                source_id=str(source.id),
+                                source_type=source.source_type,
+                                error_type=type(exc).__name__,
+                            )
+
+                    fetched_count = len(raw_candidates)
+                    lookback_hours = max(168, self._settings.news_freshness_hours)
+                    since_utc = now - timedelta(hours=lookback_hours)
+                    recent_fps = await self._repository.list_recent_fingerprints(
+                        since_utc=since_utc,
+                        limit=5000,
+                    )
+                    seen_url_hashes: set[str] = {fp.url_hash for fp in recent_fps}
+                    seen_simhashes: list[int] = [fp.simhash for fp in recent_fps]
+
+                    unique_fresh: list[FetchedCandidate] = []
+                    for candidate in raw_candidates:
+                        if not is_within_freshness_window(
+                            candidate.published_at,
+                            now=now,
+                            freshness_hours=self._settings.news_freshness_hours,
+                        ):
+                            dropped_count += 1
+                            continue
+
+                        if candidate.url_hash in seen_url_hashes or any(
+                            hamming_distance(candidate.simhash, existing_sim)
+                            <= self._settings.news_simhash_max_distance
+                            for existing_sim in seen_simhashes
+                        ):
+                            deduplicated_count += 1
+                            continue
+
+                        seen_url_hashes.add(candidate.url_hash)
+                        seen_simhashes.append(candidate.simhash)
+                        unique_fresh.append(candidate)
+
+                    curation_batch = unique_fresh[: self._settings.news_max_curations_per_run]
+                    if len(unique_fresh) > len(curation_batch):
+                        dropped_count += len(unique_fresh) - len(curation_batch)
+
+                    to_insert: list[NewArticleData] = []
+                    semaphore = asyncio.Semaphore(self._llm_settings.max_concurrency)
+
+                    async def _curate_one(
+                        cand: FetchedCandidate,
+                    ) -> tuple[FetchedCandidate, NewArticleData | None]:
+                        async with semaphore:
+                            result = await self._curator.curate(
+                                CurationInput(
+                                    title=cand.title,
+                                    source_name=cand.source_name,
+                                    published_at=cand.published_at,
+                                    raw_content=cand.raw_content,
+                                )
+                            )
+                            if not result.should_persist:
+                                return cand, None
+                            return (
+                                cand,
+                                NewArticleData(
+                                    source_id=cand.source_id,
+                                    source_type=cand.source_type,
+                                    source_name=cand.source_name,
+                                    canonical_url=cand.canonical_url,
+                                    url_hash=cand.url_hash,
+                                    simhash=cand.simhash,
+                                    title=cand.title,
+                                    raw_content=cand.raw_content,
+                                    summary=result.summary,
+                                    long_summary=result.long_summary,
+                                    tags=result.tags,
+                                    importance_score=result.importance_score,
+                                    published_at=cand.published_at,
+                                    fetched_at=cand.fetched_at,
+                                    metadata_json=cand.metadata_json,
+                                ),
+                            )
+
+                    curation_tasks = [_curate_one(cand) for cand in curation_batch]
+                    results = await asyncio.gather(*curation_tasks, return_exceptions=True)
+                    for item in results:
+                        if isinstance(item, asyncio.CancelledError):
+                            raise item
+                        if isinstance(item, LlmNotConfiguredError):
+                            raise item
+                        if isinstance(item, BaseException):
+                            failed_count += 1
+                            log_event(
+                                logger,
+                                logging.WARNING,
+                                "news_candidate_curation_failed",
+                                error_type=type(item).__name__,
+                                is_upstream=isinstance(item, LlmUpstreamError),
+                            )
+                            continue
+
+                        _, article_data = item
+                        if article_data is None:
+                            dropped_count += 1
+                        else:
+                            to_insert.append(article_data)
+
+                    to_insert = await self._attach_embeddings(to_insert)
+
+                    persist_result = await self._repository.insert_articles_and_mark_sources(
+                        articles=to_insert,
+                        touched_source_ids=touched_source_ids,
+                        fetched_at=now,
+                    )
+                    curated_count = len(persist_result.inserted)
+                    deduplicated_count += persist_result.merged_count
+
+                    await self.purge_expired_articles(actor=actor, now=now)
+
+                    completed = await self._repository.complete_ingestion_run(
+                        run.id,
+                        fetched_count=fetched_count,
+                        deduplicated_count=deduplicated_count,
+                        curated_count=curated_count,
+                        dropped_count=dropped_count,
+                        failed_count=failed_count,
+                    )
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "news_sync_completed",
+                        actor_id=str(actor.user_id),
+                        trigger_type=trigger_type,
+                        run_id=str(completed.id),
+                        fetched_count=fetched_count,
+                        deduplicated_count=deduplicated_count,
+                        curated_count=curated_count,
+                        dropped_count=dropped_count,
+                        failed_count=failed_count,
+                    )
+                    return SyncExecutionResult(run=completed, already_running=False)
+
+            except asyncio.CancelledError:
+                await self._safe_fail_run(
+                    run.id,
+                    error_summary="Sync cancelled during shutdown.",
                     fetched_count=fetched_count,
                     deduplicated_count=deduplicated_count,
                     curated_count=curated_count,
                     dropped_count=dropped_count,
                     failed_count=failed_count,
                 )
-                return completed
+                raise
+            except LlmNotConfiguredError as exc:
+                await self._repository.fail_ingestion_run(
+                    run.id,
+                    error_summary="LLM_API_KEY is not configured.",
+                    fetched_count=fetched_count,
+                    deduplicated_count=deduplicated_count,
+                    curated_count=curated_count,
+                    dropped_count=dropped_count,
+                    failed_count=failed_count,
+                )
+                raise exc
+            except Exception as exc:
+                await self._repository.fail_ingestion_run(
+                    run.id,
+                    error_summary=type(exc).__name__,
+                    fetched_count=fetched_count,
+                    deduplicated_count=deduplicated_count,
+                    curated_count=curated_count,
+                    dropped_count=dropped_count,
+                    failed_count=failed_count,
+                )
+                raise
 
-        except LlmNotConfiguredError as exc:
-            await self._repository.fail_ingestion_run(
-                run.id,
-                error_summary="LLM_API_KEY is not configured.",
-                fetched_count=fetched_count,
-                deduplicated_count=deduplicated_count,
-                curated_count=curated_count,
-                dropped_count=dropped_count,
-                failed_count=failed_count,
+    async def _safe_fail_run(
+        self,
+        run_id: UUID,
+        *,
+        error_summary: str,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
+    ) -> None:
+        try:
+            await asyncio.shield(
+                self._repository.fail_ingestion_run(
+                    run_id,
+                    error_summary=error_summary,
+                    fetched_count=fetched_count,
+                    deduplicated_count=deduplicated_count,
+                    curated_count=curated_count,
+                    dropped_count=dropped_count,
+                    failed_count=failed_count,
+                )
             )
-            raise exc
         except Exception as exc:
-            await self._repository.fail_ingestion_run(
-                run.id,
-                error_summary=type(exc).__name__,
-                fetched_count=fetched_count,
-                deduplicated_count=deduplicated_count,
-                curated_count=curated_count,
-                dropped_count=dropped_count,
-                failed_count=failed_count,
+            log_event(
+                logger,
+                logging.WARNING,
+                "news_sync_cancel_cleanup_failed",
+                run_id=str(run_id),
+                error_type=type(exc).__name__,
             )
-            raise
+
+    async def purge_expired_articles(
+        self,
+        *,
+        actor: ActorContext,
+        retention_days: int | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Delete curated Articles older than `retention_days` and log audit counts."""
+        days = retention_days if retention_days is not None else self._settings.news_retention_days
+        reference_now = now if now is not None else datetime.now(UTC)
+        cutoff_utc = reference_now - timedelta(days=days)
+        deleted_count = await self._repository.purge_expired_articles(cutoff_utc=cutoff_utc)
+        log_event(
+            logger,
+            logging.INFO,
+            "news_retention_purge_completed",
+            actor_id=str(actor.user_id),
+            retention_days=days,
+            cutoff_utc=cutoff_utc.isoformat(),
+            deleted_count=deleted_count,
+        )
+        return deleted_count
 
     async def _attach_embeddings(self, articles: list[NewArticleData]) -> list[NewArticleData]:
         if not articles:

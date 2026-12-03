@@ -104,6 +104,7 @@ export interface DailyBriefResponse {
 
 export interface SyncRunEnvelope {
   run: SyncRun;
+  already_running: boolean;
 }
 
 export interface LatestSyncEnvelope {

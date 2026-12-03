@@ -33,6 +33,8 @@ const EMPTY_FACETS: BriefFacets = {
   tags: [],
 };
 
+const SYNC_POLL_INTERVAL_MS = 1000;
+
 export function useDailyBrief() {
   const [brief, setBrief] = useState<DailyBriefResponse | null>(null);
   const [briefDates, setBriefDates] = useState<BriefDateBucket[]>([]);
@@ -41,10 +43,18 @@ export function useDailyBrief() {
   const [filters, setFilters] = useState<BriefFilters>(DEFAULT_FILTERS);
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [isSyncing, setIsSyncing] = useState(false);
+  const [isSyncSubmitting, setIsSyncSubmitting] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const hasLoadedOnceRef = useRef(false);
+  const filtersRef = useRef(filters);
+  const selectedArticleIdRef = useRef(selectedArticleId);
+
+  filtersRef.current = filters;
+  selectedArticleIdRef.current = selectedArticleId;
+
+  const isSyncing = isSyncSubmitting || latestRun?.status === "running";
 
   const loadBrief = useCallback(
     async (activeFilters: BriefFilters, signal?: AbortSignal): Promise<void> => {
@@ -63,6 +73,9 @@ export function useDailyBrief() {
         setBriefDates(datesPayload.dates);
         setDatesTimezone(datesPayload.timezone);
         setLatestRun(syncPayload.run);
+        if (!syncPayload.run || syncPayload.run.status !== "running") {
+          setSyncNotice(null);
+        }
         setErrorMessage(null);
       } catch (error: unknown) {
         if (signal?.aborted || !mountedRef.current) {
@@ -95,22 +108,99 @@ export function useDailyBrief() {
     };
   }, [filters, loadBrief]);
 
+  const activeRunningId = latestRun?.status === "running" ? latestRun.id : null;
+
+  useEffect(() => {
+    if (!activeRunningId) {
+      return;
+    }
+
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const pollOnce = async () => {
+      try {
+        const syncPayload = await fetchLatestSyncRun();
+        if (cancelled || !mountedRef.current) {
+          return;
+        }
+
+        if (!syncPayload.run || syncPayload.run.status !== "running") {
+          const [updatedBrief, updatedDates] = await Promise.all([
+            fetchDailyBrief(filtersRef.current),
+            fetchBriefDates(),
+          ]);
+          if (cancelled || !mountedRef.current) {
+            return;
+          }
+          setSyncNotice(null);
+          setLatestRun(syncPayload.run);
+          setBrief(updatedBrief);
+          setBriefDates(updatedDates.dates);
+          setDatesTimezone(updatedDates.timezone);
+          if (
+            selectedArticleIdRef.current &&
+            !updatedBrief.articles.some((item) => item.id === selectedArticleIdRef.current)
+          ) {
+            setSelectedArticleId(null);
+          }
+          return;
+        }
+
+        setLatestRun(syncPayload.run);
+      } catch {
+        // Ignore transient poll hiccups while a run is active; retry on next tick.
+      }
+
+      if (!cancelled && mountedRef.current) {
+        timerId = window.setTimeout(() => {
+          void pollOnce();
+        }, SYNC_POLL_INTERVAL_MS);
+      }
+    };
+
+    timerId = window.setTimeout(() => {
+      void pollOnce();
+    }, SYNC_POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [activeRunningId]);
+
   const reload = useCallback(async (): Promise<void> => {
     setIsLoading(true);
     await loadBrief(filters);
   }, [filters, loadBrief]);
 
   const syncNow = useCallback(async (): Promise<void> => {
-    setIsSyncing(true);
+    if (isSyncSubmitting || latestRun?.status === "running") {
+      return;
+    }
+    setIsSyncSubmitting(true);
     setErrorMessage(null);
+    setSyncNotice(null);
     try {
       const syncResult = await triggerManualSync();
+      if (!mountedRef.current) return;
+      setLatestRun(syncResult.run);
+
+      if (syncResult.already_running && syncResult.run.status === "running") {
+        setSyncNotice("Sync is already in progress. Showing live progress for the active run.");
+        return;
+      }
+      if (syncResult.run.status === "running") {
+        return;
+      }
+
       const [updatedBrief, updatedDates] = await Promise.all([
         fetchDailyBrief(filters),
         fetchBriefDates(),
       ]);
       if (!mountedRef.current) return;
-      setLatestRun(syncResult.run);
       setBrief(updatedBrief);
       setBriefDates(updatedDates.dates);
       setDatesTimezone(updatedDates.timezone);
@@ -129,10 +219,10 @@ export function useDailyBrief() {
       }
     } finally {
       if (mountedRef.current) {
-        setIsSyncing(false);
+        setIsSyncSubmitting(false);
       }
     }
-  }, [filters, selectedArticleId]);
+  }, [filters, isSyncSubmitting, latestRun?.status, selectedArticleId]);
 
   const setDate = useCallback((date: string | null) => {
     setFilters((prev) => ({ ...prev, date, offset: 0 }));
@@ -206,6 +296,7 @@ export function useDailyBrief() {
     resetFilters,
     isLoading,
     isSyncing,
+    syncNotice,
     errorMessage,
     reload,
     syncNow,

@@ -29,6 +29,7 @@ from app.modules.news.ports import (
     CurationInput,
     CurationResult,
     FetchedCandidate,
+    IngestionRunRecord,
     SourceRecord,
 )
 from app.modules.news.service import OutboundSourceUrlValidator
@@ -433,6 +434,123 @@ def build_e2e_app() -> object:
         await repo.seed_default_sources(seeds)
         return {"status": "reset", "scenario": scenario}
 
+    @test_router.post("/start-background-sync")
+    async def start_background_sync() -> dict[str, str]:
+        run = IngestionRunRecord(
+            id=uuid4(),
+            trigger_type="scheduled",
+            status="running",
+            fetched_count=0,
+            deduplicated_count=0,
+            curated_count=0,
+            dropped_count=0,
+            failed_count=0,
+            error_summary=None,
+            started_at=datetime.now(UTC),
+            finished_at=None,
+        )
+        repo.runs.append(run)
+        return {"run_id": str(run.id)}
+
+    @test_router.post("/complete-active-sync")
+    async def complete_active_sync() -> dict[str, str]:
+        now = datetime.now(UTC)
+        openai_src = next(
+            (src for src in repo.sources.values() if src.name == "OpenAI News"),
+            next(iter(repo.sources.values())),
+        )
+        scheduled_url = "https://openai.com/news/scheduled-background-sync"
+        article = ArticleRecord(
+            id=uuid4(),
+            source_id=openai_src.id,
+            source_type=openai_src.source_type,
+            source_name=openai_src.name,
+            canonical_url=scheduled_url,
+            url_hash=compute_url_hash(scheduled_url),
+            simhash=compute_simhash("Scheduled Background Sync Article"),
+            title="Scheduled Background Sync Article",
+            raw_content="Automated 3-hour scheduler collected and curated this article.",
+            summary="Lịch đồng bộ tự động 3 giờ vừa cập nhật bài viết mới.",
+            long_summary="- Đồng bộ định kỳ không trùng lặp.",
+            tags=("scheduler", "automation"),
+            importance_score=9,
+            signal_heat_count=1,
+            related_sources_json=(),
+            metadata_json={},
+            published_at=now,
+            fetched_at=now,
+        )
+        repo.articles[article.id] = article
+
+        active_run = next((r for r in reversed(repo.runs) if r.status == "running"), None)
+        if active_run is not None:
+            completed = await repo.complete_ingestion_run(
+                active_run.id,
+                fetched_count=1,
+                deduplicated_count=0,
+                curated_count=1,
+                dropped_count=0,
+                failed_count=0,
+            )
+            return {"run_id": str(completed.id), "article_id": str(article.id)}
+        return {"run_id": "", "article_id": str(article.id)}
+
+    @test_router.post("/seed-retention")
+    async def seed_retention_articles() -> dict[str, str]:
+        now = datetime.now(UTC)
+        openai_src = next(
+            (src for src in repo.sources.values() if src.name == "OpenAI News"),
+            next(iter(repo.sources.values())),
+        )
+        kept_ts = now - timedelta(days=179)
+        expired_ts = now - timedelta(days=181)
+        kept_url = "https://openai.com/news/retention-179d"
+        expired_url = "https://openai.com/news/retention-181d"
+
+        kept = ArticleRecord(
+            id=uuid4(),
+            source_id=openai_src.id,
+            source_type=openai_src.source_type,
+            source_name=openai_src.name,
+            canonical_url=kept_url,
+            url_hash=compute_url_hash(kept_url),
+            simhash=compute_simhash("Retained 179-Day History Article"),
+            title="Retained 179-Day History Article",
+            raw_content="Historical content retained within the 180-day window.",
+            summary="Bài viết 179 ngày vẫn được lưu giữ.",
+            long_summary=None,
+            tags=("retention",),
+            importance_score=7,
+            signal_heat_count=1,
+            related_sources_json=(),
+            metadata_json={},
+            published_at=kept_ts,
+            fetched_at=kept_ts,
+        )
+        expired = ArticleRecord(
+            id=uuid4(),
+            source_id=openai_src.id,
+            source_type=openai_src.source_type,
+            source_name=openai_src.name,
+            canonical_url=expired_url,
+            url_hash=compute_url_hash(expired_url),
+            simhash=compute_simhash("Expired 181-Day History Article"),
+            title="Expired 181-Day History Article",
+            raw_content="Expired content older than 180 days.",
+            summary="Bài viết 181 ngày cần được dọn dẹp.",
+            long_summary=None,
+            tags=("retention",),
+            importance_score=7,
+            signal_heat_count=1,
+            related_sources_json=(),
+            metadata_json={},
+            published_at=expired_ts,
+            fetched_at=expired_ts,
+        )
+        repo.articles[kept.id] = kept
+        repo.articles[expired.id] = expired
+        return {"kept_id": str(kept.id), "expired_id": str(expired.id)}
+
     @test_router.post("/seed-ticket-03")
     async def seed_ticket_03_state() -> dict[str, object]:
         state["scenario"] = "baseline"
@@ -451,12 +569,17 @@ def build_e2e_app() -> object:
         now_utc = datetime.now(UTC)
         today_local = now_utc.astimezone(owner_tz).date()
         yesterday_local = today_local - timedelta(days=1)
-        min_today_start = datetime.combine(today_local, time(0, 1), tzinfo=owner_tz).astimezone(UTC)
-        today_noon_utc = min(
-            datetime.combine(today_local, time(12, 0), tzinfo=owner_tz).astimezone(UTC),
-            now_utc,
-        )
-        today_second_utc = max(min_today_start, today_noon_utc - timedelta(hours=2))
+        today_start_utc = datetime.combine(today_local, time.min, tzinfo=owner_tz).astimezone(UTC)
+        today_noon_utc = datetime.combine(today_local, time(12, 0), tzinfo=owner_tz).astimezone(UTC)
+        if now_utc >= today_noon_utc:
+            art1_published_at = today_noon_utc
+            art2_published_at = today_noon_utc - timedelta(hours=2)
+        else:
+            art1_published_at = max(
+                today_start_utc + timedelta(seconds=10),
+                now_utc - timedelta(seconds=30),
+            )
+            art2_published_at = today_start_utc + timedelta(seconds=5)
         yesterday_noon_utc = datetime.combine(
             yesterday_local, time(12, 0), tzinfo=owner_tz
         ).astimezone(UTC)
@@ -492,8 +615,8 @@ def build_e2e_app() -> object:
                     },
                 ),
                 metadata_json={},
-                published_at=today_noon_utc,
-                fetched_at=today_noon_utc,
+                published_at=art1_published_at,
+                fetched_at=art1_published_at,
             ),
             ArticleRecord(
                 id=uuid4(),
@@ -517,8 +640,8 @@ def build_e2e_app() -> object:
                 signal_heat_count=1,
                 related_sources_json=(),
                 metadata_json={},
-                published_at=today_second_utc,
-                fetched_at=today_noon_utc,
+                published_at=art2_published_at,
+                fetched_at=art1_published_at,
             ),
             ArticleRecord(
                 id=uuid4(),

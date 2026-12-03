@@ -38,8 +38,11 @@ async def trigger_manual_sync(
     service: Annotated[NewsService, Depends(get_news_service)],
 ) -> SyncRunEnvelope:
     """Trigger immediate ingestion and AI curation across enabled AI Sources."""
-    run = await service.sync_sources(actor=actor, trigger_type="manual")
-    return SyncRunEnvelope(run=SyncRunResponse.from_record(run))
+    result = await service.sync_sources(actor=actor, trigger_type="manual")
+    return SyncRunEnvelope(
+        run=SyncRunResponse.from_record(result.run),
+        already_running=result.already_running,
+    )
 
 
 @router.get("/sync/latest", response_model=LatestSyncRunEnvelope)

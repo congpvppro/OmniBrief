@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,7 @@ from app.modules.news.ports import (
     PersistArticlesResult,
     RecentArticleFingerprint,
     SourceRecord,
+    SyncRunAcquisition,
     SyncTriggerType,
 )
 
@@ -54,6 +56,7 @@ def make_test_settings(**overrides: object) -> Settings:
         "session_cookie_secure": False,
         "dev_auto_login": False,
         "timezone": "Asia/Ho_Chi_Minh",
+        "news_scheduler_enabled": False,
     }
     defaults.update(overrides)
     return Settings(**defaults)  # type: ignore[arg-type]
@@ -112,6 +115,7 @@ class InMemoryNewsRepository:
         self.articles: dict[UUID, ArticleRecord] = {}
         self.embeddings: dict[UUID, tuple[float, ...]] = {}
         self.runs: list[IngestionRunRecord] = []
+        self._sync_lock_held: bool = False
 
     async def seed_default_sources(self, seeds: Sequence[DefaultSourceSeed]) -> int:
         existing_urls = {canonicalize_url(src.url) for src in self.sources.values()}
@@ -204,6 +208,53 @@ class InMemoryNewsRepository:
             if art.fetched_at >= since_utc
         ]
         return items[:limit]
+
+    @asynccontextmanager
+    async def sync_execution_lock(
+        self,
+        *,
+        trigger_type: SyncTriggerType,
+        stale_after_seconds: float,
+    ) -> AsyncIterator[SyncRunAcquisition]:
+        now = datetime.now(UTC)
+        stale_cutoff = now - timedelta(seconds=stale_after_seconds)
+
+        if self._sync_lock_held:
+            active = next((r for r in reversed(self.runs) if r.status == "running"), None)
+            if active is not None:
+                yield SyncRunAcquisition(run=active, acquired=False)
+                return
+
+        active_fresh: IngestionRunRecord | None = None
+        updated_runs: list[IngestionRunRecord] = []
+        for run in self.runs:
+            if run.status == "running":
+                if run.started_at >= stale_cutoff:
+                    active_fresh = run
+                    updated_runs.append(run)
+                else:
+                    updated_runs.append(
+                        replace(
+                            run,
+                            status="failed",
+                            error_summary="Recovered stale running sync.",
+                            finished_at=now,
+                        )
+                    )
+            else:
+                updated_runs.append(run)
+        self.runs = updated_runs
+
+        if active_fresh is not None:
+            yield SyncRunAcquisition(run=active_fresh, acquired=False)
+            return
+
+        self._sync_lock_held = True
+        created = await self.create_ingestion_run(trigger_type=trigger_type)
+        try:
+            yield SyncRunAcquisition(run=created, acquired=True)
+        finally:
+            self._sync_lock_held = False
 
     async def create_ingestion_run(self, *, trigger_type: SyncTriggerType) -> IngestionRunRecord:
         run = IngestionRunRecord(
@@ -375,6 +426,27 @@ class InMemoryNewsRepository:
 
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None:
         return self.runs[-1] if self.runs else None
+
+    async def purge_expired_articles(self, *, cutoff_utc: datetime) -> int:
+        cutoff = (
+            cutoff_utc.replace(tzinfo=UTC)
+            if cutoff_utc.tzinfo is None
+            else cutoff_utc.astimezone(UTC)
+        )
+        expired_ids = [
+            art_id
+            for art_id, art in self.articles.items()
+            if (
+                art.fetched_at.replace(tzinfo=UTC)
+                if art.fetched_at.tzinfo is None
+                else art.fetched_at.astimezone(UTC)
+            )
+            < cutoff
+        ]
+        for art_id in expired_ids:
+            self.articles.pop(art_id, None)
+            self.embeddings.pop(art_id, None)
+        return len(expired_ids)
 
     async def list_brief_dates(self, *, tz_name: str, limit: int = 30) -> list[BriefDateCount]:
         owner_tz = ZoneInfo(tz_name)
