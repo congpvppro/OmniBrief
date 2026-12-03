@@ -225,6 +225,8 @@ __marimo__/
 # Frontend dependencies & build
 node_modules/
 *.tsbuildinfo
+playwright-report/
+test-results/
 
 # Agent-generated docs, specs, and scratch files
 .scratch/

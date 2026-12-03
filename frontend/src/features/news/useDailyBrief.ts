@@ -12,43 +12,49 @@ export function useDailyBrief() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const mountedRef = useRef(true);
 
+  const loadBrief = useCallback(async (signal?: AbortSignal): Promise<void> => {
+    setIsLoading(true);
+    try {
+      const [briefPayload, syncPayload] = await Promise.all([
+        fetchDailyBrief(signal),
+        fetchLatestSyncRun(signal),
+      ]);
+      if (signal?.aborted || !mountedRef.current) return;
+      setBrief(briefPayload);
+      setLatestRun(syncPayload.run);
+      setErrorMessage(null);
+    } catch (error: unknown) {
+      if (signal?.aborted || !mountedRef.current) {
+        return;
+      }
+      setErrorMessage(
+        error instanceof ApiProblemError
+          ? error.problem.detail
+          : error instanceof Error
+            ? error.message
+            : "Unable to load Daily Brief.",
+      );
+    } finally {
+      if (!signal?.aborted && mountedRef.current) {
+        setIsLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     const controller = new AbortController();
-    setIsLoading(true);
-    Promise.all([
-      fetchDailyBrief(controller.signal),
-      fetchLatestSyncRun(controller.signal),
-    ])
-      .then(([briefPayload, syncPayload]) => {
-        if (!mountedRef.current) return;
-        setBrief(briefPayload);
-        setLatestRun(syncPayload.run);
-        setErrorMessage(null);
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted || !mountedRef.current) {
-          return;
-        }
-        setErrorMessage(
-          error instanceof ApiProblemError
-            ? error.problem.detail
-            : error instanceof Error
-              ? error.message
-              : "Unable to load Daily Brief.",
-        );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted && mountedRef.current) {
-          setIsLoading(false);
-        }
-      });
+    void loadBrief(controller.signal);
 
     return () => {
       mountedRef.current = false;
       controller.abort();
     };
-  }, []);
+  }, [loadBrief]);
+
+  const reload = useCallback(async (): Promise<void> => {
+    await loadBrief();
+  }, [loadBrief]);
 
   const syncNow = useCallback(async (): Promise<void> => {
     setIsSyncing(true);
@@ -93,6 +99,7 @@ export function useDailyBrief() {
     isLoading,
     isSyncing,
     errorMessage,
+    reload,
     syncNow,
   };
 }

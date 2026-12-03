@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import logging
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.errors import DatabaseUnavailableError, database_error_detail
+from app.core.logging import log_event
 from app.modules.news.domain import DefaultSourceSeed, canonicalize_url
 from app.modules.news.models import IngestionRunModel, NewsArticleModel, SourceModel
 from app.modules.news.ports import (
@@ -20,6 +25,8 @@ from app.modules.news.ports import (
     SourceRecord,
     SyncTriggerType,
 )
+
+logger = logging.getLogger("omnibrief.news.repository")
 
 
 def _to_source_record(row: SourceModel) -> SourceRecord:
@@ -80,6 +87,25 @@ class SqlNewsRepository:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
+    @asynccontextmanager
+    async def _session_scope(self, *, write: bool = False) -> AsyncIterator[AsyncSession]:
+        try:
+            async with self._session_factory() as session:
+                if write:
+                    async with session.begin():
+                        yield session
+                else:
+                    yield session
+        except (ConnectionError, TimeoutError, OSError, SQLAlchemyError) as exc:
+            log_event(
+                logger,
+                logging.ERROR,
+                "news_repository_db_error",
+                error_type=type(exc).__name__,
+            )
+            detail = database_error_detail(exc)
+            raise DatabaseUnavailableError(detail) from exc
+
     async def seed_default_sources(self, seeds: Sequence[DefaultSourceSeed]) -> int:
         if not seeds:
             return 0
@@ -105,10 +131,9 @@ class SqlNewsRepository:
             .on_conflict_do_nothing(index_elements=[SourceModel.url])
             .returning(SourceModel.id)
         )
-        async with self._session_factory() as session:
-            async with session.begin():
-                result = await session.execute(stmt)
-                return len(result.scalars().all())
+        async with self._session_scope(write=True) as session:
+            result = await session.execute(stmt)
+            return len(result.scalars().all())
 
     async def list_enabled_sources(
         self, *, source_types: Sequence[str] | None = None
@@ -117,7 +142,7 @@ class SqlNewsRepository:
         if source_types is not None:
             stmt = stmt.where(SourceModel.source_type.in_(list(source_types)))
         stmt = stmt.order_by(SourceModel.name.asc())
-        async with self._session_factory() as session:
+        async with self._session_scope() as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [_to_source_record(row) for row in rows]
 
@@ -130,7 +155,7 @@ class SqlNewsRepository:
             .order_by(NewsArticleModel.fetched_at.desc())
             .limit(limit)
         )
-        async with self._session_factory() as session:
+        async with self._session_scope() as session:
             rows = (await session.execute(stmt)).all()
             return [
                 RecentArticleFingerprint(url_hash=row.url_hash, simhash=int(row.simhash))
@@ -151,11 +176,10 @@ class SqlNewsRepository:
             started_at=datetime.now(UTC),
             finished_at=None,
         )
-        async with self._session_factory() as session:
-            async with session.begin():
-                session.add(run)
-                await session.flush()
-                return _to_run_record(run)
+        async with self._session_scope(write=True) as session:
+            session.add(run)
+            await session.flush()
+            return _to_run_record(run)
 
     async def complete_ingestion_run(
         self,
@@ -227,10 +251,9 @@ class SqlNewsRepository:
             )
             .returning(IngestionRunModel)
         )
-        async with self._session_factory() as session:
-            async with session.begin():
-                updated = (await session.execute(stmt)).scalar_one()
-                return _to_run_record(updated)
+        async with self._session_scope(write=True) as session:
+            updated = (await session.execute(stmt)).scalar_one()
+            return _to_run_record(updated)
 
     async def insert_articles_and_mark_sources(
         self,
@@ -240,52 +263,51 @@ class SqlNewsRepository:
         fetched_at: datetime,
     ) -> list[ArticleRecord]:
         inserted: list[ArticleRecord] = []
-        async with self._session_factory() as session:
-            async with session.begin():
-                if articles:
-                    rows = [
-                        {
-                            "id": uuid4(),
-                            "source_id": item.source_id,
-                            "source_type": item.source_type,
-                            "source_name": item.source_name,
-                            "canonical_url": item.canonical_url,
-                            "url_hash": item.url_hash,
-                            "simhash": item.simhash,
-                            "title": item.title,
-                            "raw_content": item.raw_content,
-                            "summary": item.summary,
-                            "long_summary": item.long_summary,
-                            "tags": list(item.tags),
-                            "importance_score": item.importance_score,
-                            "signal_heat_count": 1,
-                            "related_sources_json": [],
-                            "metadata_json": dict(item.metadata_json),
-                            "published_at": item.published_at,
-                            "fetched_at": item.fetched_at,
-                        }
-                        for item in articles
-                    ]
-                    stmt = (
-                        pg_insert(NewsArticleModel)
-                        .values(rows)
-                        .on_conflict_do_nothing(index_elements=[NewsArticleModel.url_hash])
-                        .returning(NewsArticleModel)
-                    )
-                    inserted_models = (await session.execute(stmt)).scalars().all()
-                    inserted = [_to_article_record(row) for row in inserted_models]
+        async with self._session_scope(write=True) as session:
+            if articles:
+                rows = [
+                    {
+                        "id": uuid4(),
+                        "source_id": item.source_id,
+                        "source_type": item.source_type,
+                        "source_name": item.source_name,
+                        "canonical_url": item.canonical_url,
+                        "url_hash": item.url_hash,
+                        "simhash": item.simhash,
+                        "title": item.title,
+                        "raw_content": item.raw_content,
+                        "summary": item.summary,
+                        "long_summary": item.long_summary,
+                        "tags": list(item.tags),
+                        "importance_score": item.importance_score,
+                        "signal_heat_count": 1,
+                        "related_sources_json": [],
+                        "metadata_json": dict(item.metadata_json),
+                        "published_at": item.published_at,
+                        "fetched_at": item.fetched_at,
+                    }
+                    for item in articles
+                ]
+                stmt = (
+                    pg_insert(NewsArticleModel)
+                    .values(rows)
+                    .on_conflict_do_nothing(index_elements=[NewsArticleModel.url_hash])
+                    .returning(NewsArticleModel)
+                )
+                inserted_models = (await session.execute(stmt)).scalars().all()
+                inserted = [_to_article_record(row) for row in inserted_models]
 
-                if touched_source_ids:
-                    await session.execute(
-                        update(SourceModel)
-                        .where(SourceModel.id.in_(list(touched_source_ids)))
-                        .values(last_fetched_at=fetched_at, updated_at=fetched_at)
-                    )
+            if touched_source_ids:
+                await session.execute(
+                    update(SourceModel)
+                    .where(SourceModel.id.in_(list(touched_source_ids)))
+                    .values(last_fetched_at=fetched_at, updated_at=fetched_at)
+                )
         return inserted
 
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None:
         stmt = select(IngestionRunModel).order_by(IngestionRunModel.started_at.desc()).limit(1)
-        async with self._session_factory() as session:
+        async with self._session_scope() as session:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return _to_run_record(row) if row is not None else None
 
@@ -312,14 +334,14 @@ class SqlNewsRepository:
             .offset(offset)
         )
         count_stmt = select(func.count(NewsArticleModel.id)).where(*window_filter)
-        async with self._session_factory() as session:
+        async with self._session_scope() as session:
             rows = (await session.execute(list_stmt)).scalars().all()
             total = int((await session.execute(count_stmt)).scalar_one())
             return [_to_article_record(row) for row in rows], total
 
     async def get_article_by_id(self, article_id: UUID) -> ArticleRecord | None:
         stmt = select(NewsArticleModel).where(NewsArticleModel.id == article_id)
-        async with self._session_factory() as session:
+        async with self._session_scope() as session:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return _to_article_record(row) if row is not None else None
 
@@ -340,7 +362,7 @@ class SqlNewsRepository:
             )
             .limit(limit)
         )
-        async with self._session_factory() as session:
+        async with self._session_scope() as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [_to_article_record(row) for row in rows]
 
@@ -354,6 +376,6 @@ class SqlNewsRepository:
             )
             .limit(limit)
         )
-        async with self._session_factory() as session:
+        async with self._session_scope() as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [_to_article_record(row) for row in rows]

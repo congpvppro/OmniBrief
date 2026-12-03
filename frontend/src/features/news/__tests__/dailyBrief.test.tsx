@@ -201,4 +201,53 @@ describe("Daily Brief Sync Now & Article Rendering", () => {
       "LLM_API_KEY must be configured before curating news articles.",
     );
   });
+
+  it("shows actionable DB error and Retry button that recovers Daily Brief on click", async () => {
+    let briefCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/auth/me")) {
+        return jsonResponse({
+          user_id: "00000000-0000-0000-0000-000000000001",
+          email: "owner@omnibrief.local",
+          auth_mode: "cookie",
+        });
+      }
+      if (url.includes("/api/v1/news/brief")) {
+        briefCalls += 1;
+        if (briefCalls === 1) {
+          return problemResponse(
+            503,
+            "DATABASE_UNAVAILABLE",
+            "Database is currently unavailable. Check PostgreSQL connectivity and APP_DATABASE_URL.",
+          );
+        }
+        return jsonResponse({
+          date: "2026-12-03",
+          timezone: "Asia/Ho_Chi_Minh",
+          total: 1,
+          limit: 50,
+          offset: 0,
+          articles: [SAMPLE_ARTICLES[0]],
+        });
+      }
+      if (url.endsWith("/api/v1/news/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const user = userEvent.setup();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Database is currently unavailable.",
+    );
+    await user.click(screen.getByRole("button", { name: /retry/i }));
+
+    expect(await screen.findByText("Adaptive Compute Reasoning Update")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

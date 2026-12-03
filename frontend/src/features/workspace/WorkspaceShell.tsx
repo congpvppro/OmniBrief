@@ -60,6 +60,7 @@ export function WorkspaceShell({
     isLoading,
     isSyncing,
     errorMessage: briefErrorMessage,
+    reload,
     syncNow,
   } = useDailyBrief();
 
@@ -235,14 +236,24 @@ export function WorkspaceShell({
           <div className="px-6 pt-4">
             <div
               role="alert"
-              className="p-3 rounded-md border text-[13px] leading-snug"
+              className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
               style={{
                 backgroundColor: "var(--danger-soft)",
                 borderColor: "var(--danger)",
                 color: "var(--danger)",
               }}
             >
-              {combinedError}
+              <span>{combinedError}</span>
+              {briefErrorMessage && (
+                <button
+                  type="button"
+                  onClick={() => void reload()}
+                  disabled={isLoading || isSyncing}
+                  className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           </div>
         )}

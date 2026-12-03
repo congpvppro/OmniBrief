@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from app.core.actor import ActorContext
 from app.core.errors import LlmNotConfiguredError
@@ -18,12 +19,14 @@ from app.modules.news.domain import (
     compute_url_hash,
 )
 from app.modules.news.ports import (
+    ArticleRecord,
     CurationInput,
     CurationResult,
     FetchedCandidate,
     SourceRecord,
 )
 from app.modules.news.public import NewsPublicFacade
+from app.modules.news.repository import SqlNewsRepository
 from app.modules.news.service import NewsService
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
@@ -331,3 +334,106 @@ async def test_sync_returns_503_when_llm_key_missing_and_seeding_is_idempotent()
 
     # Keep static reference check happy
     assert NewsService is not None
+
+
+class _RefusingSessionFactory:
+    def __call__(self) -> object:
+        return self
+
+    async def __aenter__(self) -> object:
+        raise ConnectionRefusedError("postgresql://user:supersecret@127.0.0.1:5432/omnibrief")
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_news_endpoints_return_503_database_unavailable_when_postgres_refuses() -> None:
+    sql_repo = SqlNewsRepository(_RefusingSessionFactory())  # type: ignore[arg-type]
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=sql_repo,
+        news_fetchers={"rss": FakeRssFetcher([])},
+        news_curator=RecordingFakeCurator({}),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            for method, path in (
+                ("GET", "/api/v1/news/brief"),
+                ("GET", "/api/v1/news/sync/latest"),
+                ("POST", "/api/v1/news/sync"),
+            ):
+                resp = await cli.request(method, path)
+                assert resp.status_code == 503
+                assert resp.headers["content-type"].startswith("application/problem+json")
+                body = resp.json()
+                assert body["code"] == "DATABASE_UNAVAILABLE"
+                assert body["trace_id"] == resp.headers["X-Trace-Id"]
+                assert "database" in body["detail"].lower()
+                assert "supersecret" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_errors_map_to_503_problem_details_without_leaking_dsn() -> None:
+    class _RaisingRepo(InMemoryNewsRepository):
+        def __init__(self, exc: Exception) -> None:
+            super().__init__()
+            self._exc = exc
+
+        async def list_articles_for_window(
+            self,
+            *,
+            start_utc: object,
+            end_utc: object,
+            limit: int,
+            offset: int,
+        ) -> tuple[list[ArticleRecord], int]:
+            _ = (start_utc, end_utc, limit, offset)
+            raise self._exc
+
+    missing_table_app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=_RaisingRepo(
+            ProgrammingError("SELECT 1", {}, Exception("relation sources does not exist"))
+        ),
+        news_fetchers={},
+        news_curator=RecordingFakeCurator({}),
+    )
+    operational_app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=_RaisingRepo(
+            OperationalError("SELECT 1", {}, Exception("postgresql://u:secretpass@db/app"))
+        ),
+        news_fetchers={},
+        news_curator=RecordingFakeCurator({}),
+    )
+
+    async with missing_table_app.router.lifespan_context(missing_table_app):
+        async with AsyncClient(
+            transport=ASGITransport(app=missing_table_app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            resp = await cli.get("/api/v1/news/brief")
+            assert resp.status_code == 503
+            assert resp.json()["code"] == "DATABASE_UNAVAILABLE"
+            assert "alembic upgrade head" in resp.json()["detail"].lower()
+
+    async with operational_app.router.lifespan_context(operational_app):
+        async with AsyncClient(
+            transport=ASGITransport(app=operational_app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            resp = await cli.get("/api/v1/news/brief")
+            assert resp.status_code == 503
+            assert resp.json()["code"] == "DATABASE_UNAVAILABLE"
+            assert "secretpass" not in resp.text

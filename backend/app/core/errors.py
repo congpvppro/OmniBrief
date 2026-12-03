@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -146,6 +147,13 @@ def _problem_response(
     )
 
 
+def database_error_detail(exc: BaseException) -> str:
+    """Return an actionable non-secret detail message for database outages or missing schemas."""
+    if isinstance(exc, ProgrammingError):
+        return "Database schema is not initialized. Run alembic upgrade head."
+    return "Database is currently unavailable. Check PostgreSQL connectivity and APP_DATABASE_URL."
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Register centralized RFC 9457 exception handlers without leaking internals."""
 
@@ -199,6 +207,27 @@ def register_exception_handlers(app: FastAPI) -> None:
             detail=str(exc.detail),
             code=f"HTTP_{exc.status_code}",
             problem_type=f"https://omnibrief.local/problems/http-{exc.status_code}",
+        )
+
+    @app.exception_handler(SQLAlchemyError)
+    async def handle_database_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        trace_id = get_trace_id(request)
+        log_event(
+            logger,
+            logging.ERROR,
+            "http_database_error",
+            trace_id=trace_id,
+            path=request.url.path,
+            error_type=type(exc).__name__,
+        )
+        detail = database_error_detail(exc)
+        return _problem_response(
+            request=request,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            title=DatabaseUnavailableError.title,
+            detail=detail,
+            code=DatabaseUnavailableError.code,
+            problem_type=DatabaseUnavailableError.problem_type,
         )
 
     @app.exception_handler(Exception)
