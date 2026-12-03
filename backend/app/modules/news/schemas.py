@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.modules.news.ports import ArticleRecord, IngestionRunRecord
 
@@ -54,6 +54,32 @@ class LatestSyncRunEnvelope(BaseModel):
     run: SyncRunResponse | None
 
 
+class RelatedSourceResponse(BaseModel):
+    """Sibling source attribution merged via Stage 2 Signal Heat."""
+
+    source_name: str
+    canonical_url: str
+    source_type: str | None = None
+    title: str | None = None
+
+
+def _map_related_sources(raw_items: tuple[dict[str, str], ...]) -> list[RelatedSourceResponse]:
+    mapped: list[RelatedSourceResponse] = []
+    for item in raw_items:
+        source_name = item.get("source_name")
+        canonical_url = item.get("canonical_url")
+        if source_name and canonical_url:
+            mapped.append(
+                RelatedSourceResponse(
+                    source_name=source_name,
+                    canonical_url=canonical_url,
+                    source_type=item.get("source_type"),
+                    title=item.get("title"),
+                )
+            )
+    return mapped
+
+
 class ArticleSummaryResponse(BaseModel):
     """Article card payload returned inside the Daily Brief list."""
 
@@ -68,6 +94,7 @@ class ArticleSummaryResponse(BaseModel):
     tags: list[str]
     importance_score: int
     signal_heat_count: int
+    related_sources: list[RelatedSourceResponse] = Field(default_factory=list)
     published_at: datetime
     fetched_at: datetime
 
@@ -85,6 +112,7 @@ class ArticleSummaryResponse(BaseModel):
             tags=list(record.tags),
             importance_score=record.importance_score,
             signal_heat_count=record.signal_heat_count,
+            related_sources=_map_related_sources(record.related_sources_json),
             published_at=record.published_at,
             fetched_at=record.fetched_at,
         )
@@ -94,7 +122,6 @@ class ArticleDetailResponse(ArticleSummaryResponse):
     """Full Article detail including sanitized body text and sibling attributions."""
 
     raw_content: str
-    related_sources: list[dict[str, str]]
 
     @classmethod
     def from_detail_record(cls, record: ArticleRecord) -> ArticleDetailResponse:
@@ -110,10 +137,10 @@ class ArticleDetailResponse(ArticleSummaryResponse):
             tags=list(record.tags),
             importance_score=record.importance_score,
             signal_heat_count=record.signal_heat_count,
+            related_sources=_map_related_sources(record.related_sources_json),
             published_at=record.published_at,
             fetched_at=record.fetched_at,
             raw_content=record.raw_content,
-            related_sources=list(record.related_sources_json),
         )
 
 

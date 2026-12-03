@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from app.core.actor import ActorContext
-from app.core.config import LlmSettings, Settings
-from app.core.errors import LlmNotConfiguredError, LlmUpstreamError
+from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.errors import EmbeddingUpstreamError, LlmNotConfiguredError, LlmUpstreamError
 from app.core.logging import log_event
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
@@ -21,6 +22,7 @@ from app.modules.news.domain import (
 from app.modules.news.errors import ArticleNotFoundError
 from app.modules.news.ports import (
     ArticleCurator,
+    ArticleEmbedder,
     ArticleRecord,
     CurationInput,
     FetchedCandidate,
@@ -45,12 +47,16 @@ class NewsService:
         curator: ArticleCurator,
         settings: Settings,
         llm_settings: LlmSettings,
+        embedder: ArticleEmbedder | None = None,
+        embedding_settings: EmbeddingSettings | None = None,
     ) -> None:
         self._repository = repository
         self._fetchers = dict(fetchers)
         self._curator = curator
         self._settings = settings
         self._llm_settings = llm_settings
+        self._embedder = embedder
+        self._embedding_settings = embedding_settings
 
     async def seed_default_sources(self) -> int:
         """Populate pre-selected curated AI RSS sources idempotently."""
@@ -199,12 +205,15 @@ class NewsService:
                     else:
                         to_insert.append(article_data)
 
-                inserted = await self._repository.insert_articles_and_mark_sources(
+                to_insert = await self._attach_embeddings(to_insert)
+
+                persist_result = await self._repository.insert_articles_and_mark_sources(
                     articles=to_insert,
                     touched_source_ids=touched_source_ids,
                     fetched_at=now,
                 )
-                curated_count = len(inserted)
+                curated_count = len(persist_result.inserted)
+                deduplicated_count += persist_result.merged_count
 
                 completed = await self._repository.complete_ingestion_run(
                     run.id,
@@ -250,6 +259,49 @@ class NewsService:
                 failed_count=failed_count,
             )
             raise
+
+    async def _attach_embeddings(self, articles: list[NewArticleData]) -> list[NewArticleData]:
+        if not articles:
+            return articles
+        if self._embedder is None or not self._embedder.is_enabled:
+            log_event(
+                logger,
+                logging.INFO,
+                "news_stage2_dedup_skipped",
+                reason="embedding_not_configured",
+                article_count=len(articles),
+            )
+            return articles
+
+        concurrency = (
+            self._embedding_settings.max_concurrency if self._embedding_settings is not None else 4
+        )
+        semaphore = asyncio.Semaphore(concurrency)
+        embedder = self._embedder
+
+        async def _embed_one(article: NewArticleData) -> NewArticleData:
+            async with semaphore:
+                try:
+                    vector = await embedder.embed_article(
+                        summary=article.summary,
+                        tags=article.tags,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "news_article_embedding_failed",
+                        error_type=type(exc).__name__,
+                        is_upstream=isinstance(exc, EmbeddingUpstreamError),
+                    )
+                    return article
+                if vector is None:
+                    return article
+                return replace(article, embedding=tuple(vector))
+
+        return list(await asyncio.gather(*(_embed_one(item) for item in articles)))
 
     async def get_latest_sync_run(self, *, actor: ActorContext) -> IngestionRunRecord | None:
         _ = actor

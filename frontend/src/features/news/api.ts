@@ -3,6 +3,7 @@ import type {
   ArticleSummary,
   DailyBriefResponse,
   LatestSyncEnvelope,
+  RelatedSource,
   SyncRun,
   SyncRunEnvelope,
 } from "./types";
@@ -43,6 +44,27 @@ function parseArticleSummary(raw: unknown): ArticleSummary {
   const tags = Array.isArray(raw.tags)
     ? raw.tags.filter((tag): tag is string => typeof tag === "string")
     : [];
+  const related_sources: RelatedSource[] = Array.isArray(raw.related_sources)
+    ? raw.related_sources.flatMap((entry) => {
+        if (
+          isRecord(entry) &&
+          typeof entry.source_name === "string" &&
+          typeof entry.canonical_url === "string"
+        ) {
+          return [
+            {
+              source_name: entry.source_name,
+              canonical_url: entry.canonical_url,
+              ...(typeof entry.source_type === "string"
+                ? { source_type: entry.source_type }
+                : {}),
+              ...(typeof entry.title === "string" ? { title: entry.title } : {}),
+            },
+          ];
+        }
+        return [];
+      })
+    : [];
 
   return {
     id: raw.id,
@@ -56,6 +78,7 @@ function parseArticleSummary(raw: unknown): ArticleSummary {
     tags,
     importance_score: typeof raw.importance_score === "number" ? raw.importance_score : 0,
     signal_heat_count: typeof raw.signal_heat_count === "number" ? raw.signal_heat_count : 1,
+    related_sources,
     published_at: typeof raw.published_at === "string" ? raw.published_at : "",
     fetched_at: typeof raw.fetched_at === "string" ? raw.fetched_at : "",
   };

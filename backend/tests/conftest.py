@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from pydantic import SecretStr
 
-from app.core.config import LlmSettings, Settings
+from app.core.config import EmbeddingSettings, LlmSettings, Settings
 from app.infrastructure.database.session import DatabaseHealthStatus
-from app.modules.news.domain import DefaultSourceSeed, canonicalize_url
+from app.modules.news.domain import (
+    DefaultSourceSeed,
+    canonicalize_url,
+    cosine_similarity,
+    is_semantic_duplicate,
+)
 from app.modules.news.ports import (
     ArticleRecord,
     IngestionRunRecord,
     NewArticleData,
+    PersistArticlesResult,
     RecentArticleFingerprint,
     SourceRecord,
     SyncTriggerType,
@@ -58,6 +65,19 @@ def make_test_llm_settings(**overrides: object) -> LlmSettings:
     return LlmSettings(**defaults)  # type: ignore[arg-type]
 
 
+def make_test_embedding_settings(**overrides: object) -> EmbeddingSettings:
+    """Build deterministic EmbeddingSettings without reading `.env`."""
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "api_key": SecretStr("emb_test_key"),
+        "model": "gemini-embedding-001",
+        "dimensions": 768,
+    }
+    defaults.update(overrides)
+    return EmbeddingSettings(**defaults)  # type: ignore[arg-type]
+
+
 class FakeDatabaseHealthChecker:
     """Injectable fake at the DB health port to simulate live/unhealthy PostgreSQL states."""
 
@@ -84,6 +104,7 @@ class InMemoryNewsRepository:
     def __init__(self, initial_sources: Sequence[SourceRecord] = ()) -> None:
         self.sources: dict[UUID, SourceRecord] = {src.id: src for src in initial_sources}
         self.articles: dict[UUID, ArticleRecord] = {}
+        self.embeddings: dict[UUID, tuple[float, ...]] = {}
         self.runs: list[IngestionRunRecord] = []
 
     async def seed_default_sources(self, seeds: Sequence[DefaultSourceSeed]) -> int:
@@ -205,10 +226,53 @@ class InMemoryNewsRepository:
         articles: Sequence[NewArticleData],
         touched_source_ids: Sequence[UUID],
         fetched_at: datetime,
-    ) -> list[ArticleRecord]:
+    ) -> PersistArticlesResult:
         existing_hashes = {art.url_hash for art in self.articles.values()}
         inserted: list[ArticleRecord] = []
+        merged_count = 0
         for item in articles:
+            if item.embedding is not None:
+                best_id: UUID | None = None
+                best_sim = -1.0
+                for art_id, art_vec in self.embeddings.items():
+                    art = self.articles[art_id]
+                    sim = cosine_similarity(item.embedding, art_vec)
+                    if (
+                        is_semantic_duplicate(
+                            sim,
+                            candidate_fetched_at=item.fetched_at,
+                            existing_published_at=art.published_at,
+                        )
+                        and sim > best_sim
+                    ):
+                        best_sim = sim
+                        best_id = art_id
+                if best_id is not None:
+                    primary = self.articles[best_id]
+                    known_urls = {primary.canonical_url}
+                    known_urls.update(
+                        entry.get("canonical_url", "") for entry in primary.related_sources_json
+                    )
+                    if item.canonical_url not in known_urls:
+                        sibling_entry = {
+                            "source_name": item.source_name,
+                            "source_type": item.source_type,
+                            "canonical_url": item.canonical_url,
+                            "title": item.title,
+                        }
+                        updated = replace(
+                            primary,
+                            signal_heat_count=primary.signal_heat_count + 1,
+                            related_sources_json=(
+                                *primary.related_sources_json,
+                                sibling_entry,
+                            ),
+                        )
+                        self.articles[best_id] = updated
+                        inserted = [updated if rec.id == best_id else rec for rec in inserted]
+                        merged_count += 1
+                    continue
+
             if item.url_hash in existing_hashes:
                 continue
             existing_hashes.add(item.url_hash)
@@ -233,6 +297,8 @@ class InMemoryNewsRepository:
                 fetched_at=item.fetched_at,
             )
             self.articles[record.id] = record
+            if item.embedding is not None:
+                self.embeddings[record.id] = item.embedding
             inserted.append(record)
 
         for src_id in touched_source_ids:
@@ -248,7 +314,7 @@ class InMemoryNewsRepository:
                     config_json=src.config_json,
                     last_fetched_at=fetched_at,
                 )
-        return inserted
+        return PersistArticlesResult(inserted=inserted, merged_count=merged_count)
 
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None:
         return self.runs[-1] if self.runs else None
@@ -264,7 +330,10 @@ class InMemoryNewsRepository:
         matching = [
             art for art in self.articles.values() if start_utc <= art.published_at < end_utc
         ]
-        matching.sort(key=lambda a: (a.importance_score, a.published_at), reverse=True)
+        matching.sort(
+            key=lambda a: (a.importance_score, a.signal_heat_count, a.published_at),
+            reverse=True,
+        )
         return matching[offset : offset + limit], len(matching)
 
     async def get_article_by_id(self, article_id: UUID) -> ArticleRecord | None:
@@ -279,10 +348,16 @@ class InMemoryNewsRepository:
             or needle in art.summary.lower()
             or any(needle in tag.lower() for tag in art.tags)
         ]
-        matching.sort(key=lambda a: (a.importance_score, a.published_at), reverse=True)
+        matching.sort(
+            key=lambda a: (a.importance_score, a.signal_heat_count, a.published_at),
+            reverse=True,
+        )
         return matching[:limit]
 
     async def list_trending_repos(self, *, limit: int) -> list[ArticleRecord]:
         repos = [a for a in self.articles.values() if a.source_type == "github_trending"]
-        repos.sort(key=lambda a: (a.importance_score, a.published_at), reverse=True)
+        repos.sort(
+            key=lambda a: (a.importance_score, a.signal_heat_count, a.published_at),
+            reverse=True,
+        )
         return repos[:limit]

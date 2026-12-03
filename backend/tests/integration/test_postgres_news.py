@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -14,13 +15,19 @@ from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.actor import ActorContext
-from app.core.config import LlmSettings
+from app.core.config import EmbeddingSettings, LlmSettings
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
 from app.main import create_app
 from app.modules.news.curation import NewsCurationWorkflow
 from app.modules.news.domain import DEFAULT_AI_RSS_SOURCES
+from app.modules.news.embeddings import (
+    NewsArticleEmbedder,
+    OpenAICompatibleEmbeddingClient,
+)
 from app.modules.news.fetchers.rss import RssSourceFetcher
 from app.modules.news.ports import FetchedCandidate, SourceRecord
 from app.modules.news.public import NewsPublicFacade
@@ -124,6 +131,7 @@ async def test_news_migrations_idempotent_seeding_and_sync_against_real_postgres
         app = create_app(
             settings=settings,
             llm_settings=llm_settings,
+            embedding_settings=EmbeddingSettings(_env_file=None, api_key=None),
             news_fetchers={"rss": _SingleSourceFetcher()},
             news_curator=curator,
         )
@@ -173,3 +181,208 @@ async def test_news_migrations_idempotent_seeding_and_sync_against_real_postgres
                 found = await facade.search_news(actor=actor, query="Postgres Real", limit=5)
                 assert len(found) == 1
                 assert len(DEFAULT_AI_RSS_SOURCES) == 16
+
+
+def _pg_unit_vec(angle_deg: float, dims: int = 768) -> list[float]:
+    rad = math.radians(angle_deg)
+    vec = [0.0] * dims
+    vec[0] = math.cos(rad)
+    vec[1] = math.sin(rad)
+    return vec
+
+
+@pytest.mark.skipif(
+    not _TEST_DATABASE_URL,
+    reason="TEST_DATABASE_URL not set; requires PostgreSQL 16 + pgvector",
+)
+async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() -> None:
+    async_url = _normalize_asyncpg_url(_TEST_DATABASE_URL)
+
+    alembic_cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+    alembic_cfg.set_main_option("sqlalchemy.url", async_url)
+    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+
+    engine = create_async_engine(async_url)
+    try:
+        async with engine.connect() as conn:
+            index_def = await conn.scalar(
+                text(
+                    "SELECT indexdef FROM pg_indexes "
+                    "WHERE tablename = 'news_articles' "
+                    "AND indexname = 'ix_news_articles_embedding_hnsw'"
+                )
+            )
+            assert index_def is not None
+            assert "USING hnsw" in index_def
+            assert "vector_cosine_ops" in index_def
+            await conn.execute(text("TRUNCATE TABLE news_articles, ingestion_runs CASCADE"))
+            await conn.commit()
+    finally:
+        await engine.dispose()
+
+    now = datetime.now(UTC)
+    recent_pub = (now - timedelta(hours=2)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    old_pub = (now - timedelta(hours=36)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+    openai_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>OpenAI News</title>
+      <item>
+        <title>PGVector Primary Release</title>
+        <link>https://openai.com/news/pgvec-primary</link>
+        <pubDate>{recent_pub}</pubDate>
+        <description>
+          OpenAI released an engineering reasoning model for coding workflows.
+        </description>
+      </item>
+      <item>
+        <title>PGVector Older Anchor</title>
+        <link>https://openai.com/news/pgvec-old-anchor</link>
+        <pubDate>{old_pub}</pubDate>
+        <description>Earlier benchmark report on distributed GPU clusters and kernels.</description>
+      </item>
+    </channel></rss>"""
+
+    anthropic_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Anthropic News</title>
+      <item>
+        <title>Anthropic Covers Primary Release</title>
+        <link>https://www.anthropic.com/news/pgvec-sibling</link>
+        <pubDate>{recent_pub}</pubDate>
+        <description>
+          Completely separate editorial coverage of the recent reasoning launch.
+        </description>
+      </item>
+      <item>
+        <title>Anthropic Mid-Sim Outside 24h</title>
+        <link>https://www.anthropic.com/news/pgvec-outside-24h</link>
+        <pubDate>{recent_pub}</pubDate>
+        <description>
+          Different perspective touching distributed GPU cluster scheduling.
+        </description>
+      </item>
+    </channel></rss>"""
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://openai.com/news/rss.xml":
+            return httpx.Response(200, text=openai_rss)
+        if url == "https://www.anthropic.com/news/rss.xml":
+            return httpx.Response(200, text=anthropic_rss)
+        if url.endswith("/chat/completions"):
+            body = json.loads(request.content.decode("utf-8"))
+            user_text = body["messages"][1]["content"]
+            if "PGVector Primary Release" in user_text:
+                payload = {
+                    "is_ai_related": True,
+                    "importance_score": 9,
+                    "tags": ["reasoning"],
+                    "summary": "PrimaryVec: Phát hành mô hình suy luận mới.",
+                    "long_summary": "- Chi tiết.",
+                }
+            elif "PGVector Older Anchor" in user_text:
+                payload = {
+                    "is_ai_related": True,
+                    "importance_score": 7,
+                    "tags": ["gpu"],
+                    "summary": "OldAnchorVec: Báo cáo cụm GPU phân tán.",
+                    "long_summary": "- Chi tiết.",
+                }
+            elif "Anthropic Covers Primary Release" in user_text:
+                payload = {
+                    "is_ai_related": True,
+                    "importance_score": 8,
+                    "tags": ["reasoning"],
+                    "summary": "SiblingVec: Anthropic đưa tin về mô hình suy luận.",
+                    "long_summary": "- Chi tiết.",
+                }
+            else:
+                payload = {
+                    "is_ai_related": True,
+                    "importance_score": 6,
+                    "tags": ["gpu"],
+                    "summary": "MidOldVec: Phân tích lập lịch GPU phân tán.",
+                    "long_summary": None,
+                }
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps(payload)}}]},
+            )
+        if url.endswith("/embeddings"):
+            body = json.loads(request.content.decode("utf-8"))
+            text_in = body["input"]
+            if "PrimaryVec" in text_in:
+                vec = _pg_unit_vec(0.0)
+            elif "SiblingVec" in text_in:
+                # 0.829 >= 0.80 within 24h of PrimaryVec
+                vec = _pg_unit_vec(34.0)
+            elif "OldAnchorVec" in text_in:
+                vec = _pg_unit_vec(90.0)
+            else:
+                # cos(34 deg) from 90 deg => 0.829 from OldAnchorVec (36h old, < 0.85)
+                vec = _pg_unit_vec(124.0)
+            return httpx.Response(200, json={"data": [{"embedding": vec, "index": 0}]})
+        return httpx.Response(404)
+
+    settings = make_test_settings(database_url=SecretStr(async_url))
+    llm_settings = LlmSettings(_env_file=None, api_key=SecretStr("gsk_test"))
+    emb_settings = EmbeddingSettings(_env_file=None, api_key=SecretStr("emb_test"))
+
+    async def _public_dns(_hostname: str) -> list[str]:
+        return ["93.184.216.34"]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)) as mock_http:
+        rss_fetcher = RssSourceFetcher(http_client=mock_http, host_resolver=_public_dns)
+        curator = NewsCurationWorkflow(
+            llm_client=OpenAICompatibleLlmClient(settings=llm_settings, http_client=mock_http)
+        )
+        embedder = NewsArticleEmbedder(
+            client=OpenAICompatibleEmbeddingClient(settings=emb_settings, http_client=mock_http)
+        )
+
+        class _TwoSourceFetcher:
+            async def fetch(
+                self, source: SourceRecord, *, max_candidates: int
+            ) -> list[FetchedCandidate]:
+                if source.url not in {
+                    "https://openai.com/news/rss.xml",
+                    "https://www.anthropic.com/news/rss.xml",
+                }:
+                    return []
+                return await rss_fetcher.fetch(source, max_candidates=max_candidates)
+
+        app = create_app(
+            settings=settings,
+            llm_settings=llm_settings,
+            embedding_settings=emb_settings,
+            news_fetchers={"rss": _TwoSourceFetcher()},
+            news_curator=curator,
+            news_embedder=embedder,
+        )
+
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost"
+            ) as cli:
+                login_resp = await cli.post(
+                    "/api/v1/auth/login",
+                    json={
+                        "email": "owner@omnibrief.local",
+                        "password": "correct-horse-battery-staple",
+                    },
+                )
+                assert login_resp.status_code == 200
+
+                sync_resp = await cli.post("/api/v1/news/sync")
+                assert sync_resp.status_code == 200
+                run_data = sync_resp.json()["run"]
+                assert run_data["curated_count"] == 3
+                assert run_data["deduplicated_count"] == 1
+
+                brief = (await cli.get("/api/v1/news/brief")).json()
+                assert brief["total"] == 3
+                primary = next(
+                    a for a in brief["articles"] if a["title"] == "PGVector Primary Release"
+                )
+                assert primary["signal_heat_count"] == 2
+                assert primary["related_sources"][0]["source_name"] == "Anthropic News"

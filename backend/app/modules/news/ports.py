@@ -98,6 +98,7 @@ class NewArticleData:
     published_at: datetime
     fetched_at: datetime
     metadata_json: dict[str, object] = field(default_factory=dict)
+    embedding: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,14 @@ class ArticleRecord:
     metadata_json: dict[str, object]
     published_at: datetime
     fetched_at: datetime
+
+
+@dataclass(frozen=True)
+class PersistArticlesResult:
+    """Outcome of persisting curated Articles including Stage 2 Signal Heat merges."""
+
+    inserted: list[ArticleRecord]
+    merged_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -156,6 +165,15 @@ class ArticleCurator(Protocol):
     """Port for curating an untrusted candidate into structured Vietnamese summaries."""
 
     async def curate(self, candidate: CurationInput) -> CurationResult: ...
+
+
+class ArticleEmbedder(Protocol):
+    """Port for generating 768-d embeddings for curated Articles."""
+
+    @property
+    def is_enabled(self) -> bool: ...
+
+    async def embed_article(self, *, summary: str, tags: Sequence[str]) -> list[float] | None: ...
 
 
 class NewsRepository(Protocol):
@@ -204,7 +222,7 @@ class NewsRepository(Protocol):
         articles: Sequence[NewArticleData],
         touched_source_ids: Sequence[UUID],
         fetched_at: datetime,
-    ) -> list[ArticleRecord]: ...
+    ) -> PersistArticlesResult: ...
 
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None: ...
 

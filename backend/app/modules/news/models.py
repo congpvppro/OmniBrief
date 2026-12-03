@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID, uuid4
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -23,6 +24,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.database.base import Base
+from app.modules.news.domain import ARTICLE_EMBEDDING_DIMENSIONS
 
 
 class SourceModel(Base):
@@ -55,6 +57,13 @@ class NewsArticleModel(Base):
             desc("published_at"),
         ),
         Index("ix_news_articles_fetched_at", desc("fetched_at")),
+        Index(
+            "ix_news_articles_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -79,6 +88,9 @@ class NewsArticleModel(Base):
         JSONB, nullable=False, default=list
     )
     metadata_json: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(ARTICLE_EMBEDDING_DIMENSIONS), nullable=True
+    )
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

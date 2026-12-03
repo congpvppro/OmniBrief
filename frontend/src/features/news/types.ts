@@ -12,6 +12,13 @@ export interface SyncRun {
   finished_at: string | null;
 }
 
+export interface RelatedSource {
+  source_name: string;
+  canonical_url: string;
+  source_type?: string;
+  title?: string;
+}
+
 export interface ArticleSummary {
   id: string;
   source_id: string | null;
@@ -24,6 +31,7 @@ export interface ArticleSummary {
   tags: string[];
   importance_score: number;
   signal_heat_count: number;
+  related_sources: RelatedSource[];
   published_at: string;
   fetched_at: string;
 }

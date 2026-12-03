@@ -1,9 +1,18 @@
-import { ExternalLink, X } from "lucide-react";
+import { ExternalLink, Flame, X } from "lucide-react";
 import type { ArticleSummary } from "./types";
 
 interface ArticleReaderPaneProps {
   article: ArticleSummary | null;
   onClose?: () => void;
+}
+
+function safeExternalUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : "#";
+  } catch {
+    return "#";
+  }
 }
 
 export function ArticleReaderPane({ article, onClose }: ArticleReaderPaneProps) {
@@ -98,7 +107,7 @@ export function ArticleReaderPane({ article, onClose }: ArticleReaderPaneProps) 
 
           <div className="pt-2">
             <a
-              href={article.canonical_url}
+              href={safeExternalUrl(article.canonical_url)}
               target="_blank"
               rel="noopener noreferrer"
               className="ob-btn ob-btn-secondary inline-flex"
@@ -107,6 +116,50 @@ export function ArticleReaderPane({ article, onClose }: ArticleReaderPaneProps) 
               <ExternalLink size={14} aria-hidden="true" />
             </a>
           </div>
+
+          {(article.signal_heat_count > 1 || article.related_sources.length > 0) && (
+            <section
+              aria-label="Signal Heat sources"
+              className="p-4 rounded-md border space-y-2.5"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                borderColor: "var(--border-hairline)",
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <Flame size={14} aria-hidden="true" style={{ color: "var(--accent)" }} />
+                <h3
+                  className="font-mono-tech text-[13px] font-medium m-0"
+                  style={{ color: "var(--ink-primary)" }}
+                >
+                  Signal Heat · +{Math.max(1, article.signal_heat_count - 1)}{" "}
+                  {Math.max(1, article.signal_heat_count - 1) === 1 ? "source" : "sources"}
+                </h3>
+              </div>
+
+              {article.related_sources.length > 0 && (
+                <ul className="space-y-1.5 list-none p-0 m-0">
+                  {article.related_sources.map((sibling) => (
+                    <li key={sibling.canonical_url}>
+                      <a
+                        href={safeExternalUrl(sibling.canonical_url)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-[13px] underline-offset-2 hover:underline"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        <span>{sibling.source_name}</span>
+                        {sibling.title && (
+                          <span style={{ color: "var(--ink-muted)" }}>— {sibling.title}</span>
+                        )}
+                        <ExternalLink size={12} aria-hidden="true" />
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
         </article>
       )}
     </aside>

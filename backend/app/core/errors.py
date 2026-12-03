@@ -99,6 +99,15 @@ class LlmUpstreamError(AppError):
     problem_type = "https://omnibrief.local/problems/llm-upstream-error"
 
 
+class EmbeddingUpstreamError(AppError):
+    """Raised when the configured embedding provider fails or returns invalid vectors."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    title = "Embedding upstream failure"
+    code = "EMBEDDING_UPSTREAM_ERROR"
+    problem_type = "https://omnibrief.local/problems/embedding-upstream-error"
+
+
 def get_trace_id(request: Request) -> str:
     """Return the request correlation ID, generating one if missing."""
     trace_id = getattr(request.state, "trace_id", None)
