@@ -113,6 +113,7 @@ async def test_news_routes_require_owner_auth() -> None:
                 ("POST", "/api/v1/news/sync"),
                 ("GET", "/api/v1/news/sync/latest"),
                 ("GET", "/api/v1/news/brief"),
+                ("GET", "/api/v1/news/brief/dates"),
                 ("GET", f"/api/v1/news/articles/{uuid4()}"),
             ):
                 resp = await cli.request(method, path)
@@ -393,8 +394,13 @@ async def test_sqlalchemy_errors_map_to_503_problem_details_without_leaking_dsn(
             end_utc: object,
             limit: int,
             offset: int,
+            source_type: str | None = None,
+            category: str | None = None,
+            source_id: UUID | None = None,
+            tag: str | None = None,
+            query: str | None = None,
         ) -> tuple[list[ArticleRecord], int]:
-            _ = (start_utc, end_utc, limit, offset)
+            _ = (start_utc, end_utc, limit, offset, source_type, category, source_id, tag, query)
             raise self._exc
 
     missing_table_app = create_app(
@@ -437,3 +443,300 @@ async def test_sqlalchemy_errors_map_to_503_problem_details_without_leaking_dsn(
             assert resp.status_code == 503
             assert resp.json()["code"] == "DATABASE_UNAVAILABLE"
             assert "secretpass" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_brief_dates_timezone_bucketing_and_validation() -> None:
+    src = SourceRecord(
+        id=uuid4(),
+        name="OpenAI News",
+        source_type="rss",
+        url="https://openai.com/news/rss.xml",
+        category="AI Labs",
+        is_enabled=True,
+        config_json={},
+        last_fetched_at=None,
+    )
+    repo = InMemoryNewsRepository([src])
+    # 2026-12-02T20:00:00Z is 2026-12-03 03:00 in Asia/Ho_Chi_Minh (UTC+7),
+    # and 2026-12-02 15:00 in America/New_York (UTC-5).
+    art_boundary = ArticleRecord(
+        id=uuid4(),
+        source_id=src.id,
+        source_type="rss",
+        source_name=src.name,
+        canonical_url="https://openai.com/news/boundary",
+        url_hash=compute_url_hash("https://openai.com/news/boundary"),
+        simhash=101,
+        title="Midnight Boundary Reasoning",
+        raw_content="Body",
+        summary="Tóm tắt bài viết.",
+        long_summary=None,
+        tags=("reasoning",),
+        importance_score=8,
+        signal_heat_count=1,
+        related_sources_json=(),
+        metadata_json={},
+        published_at=datetime(2026, 12, 2, 20, 0, tzinfo=UTC),
+        fetched_at=datetime(2026, 12, 2, 20, 5, tzinfo=UTC),
+    )
+    art_earlier = ArticleRecord(
+        id=uuid4(),
+        source_id=src.id,
+        source_type="rss",
+        source_name=src.name,
+        canonical_url="https://openai.com/news/earlier",
+        url_hash=compute_url_hash("https://openai.com/news/earlier"),
+        simhash=202,
+        title="Earlier Briefing",
+        raw_content="Body 2",
+        summary="Tóm tắt bài trước.",
+        long_summary=None,
+        tags=("agents",),
+        importance_score=6,
+        signal_heat_count=1,
+        related_sources_json=(),
+        metadata_json={},
+        published_at=datetime(2026, 12, 2, 10, 0, tzinfo=UTC),
+        fetched_at=datetime(2026, 12, 2, 10, 5, tzinfo=UTC),
+    )
+    repo.articles[art_boundary.id] = art_boundary
+    repo.articles[art_earlier.id] = art_earlier
+
+    app = create_app(
+        settings=make_test_settings(timezone="Asia/Ho_Chi_Minh"),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo,
+        news_fetchers={},
+        news_curator=RecordingFakeCurator({}),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+
+            vn_resp = await cli.get("/api/v1/news/brief/dates")
+            assert vn_resp.status_code == 200
+            assert vn_resp.json() == {
+                "timezone": "Asia/Ho_Chi_Minh",
+                "dates": [
+                    {"date": "2026-12-03", "count": 1},
+                    {"date": "2026-12-02", "count": 1},
+                ],
+            }
+
+            ny_resp = await cli.get("/api/v1/news/brief/dates", params={"tz": "America/New_York"})
+            assert ny_resp.status_code == 200
+            assert ny_resp.json() == {
+                "timezone": "America/New_York",
+                "dates": [{"date": "2026-12-02", "count": 2}],
+            }
+
+            for bad_tz in ("Invalid/Zone", "../../etc/passwd", ""):
+                bad_resp = await cli.get("/api/v1/news/brief/dates", params={"tz": bad_tz})
+                assert bad_resp.status_code == 422
+                assert bad_resp.headers["content-type"].startswith("application/problem+json")
+
+
+@pytest.mark.asyncio
+async def test_brief_filters_bounds_and_article_detail_sanitization() -> None:
+    src_labs = SourceRecord(
+        id=uuid4(),
+        name="OpenAI News",
+        source_type="rss",
+        url="https://openai.com/news/rss.xml",
+        category="AI Labs",
+        is_enabled=True,
+        config_json={},
+        last_fetched_at=None,
+    )
+    src_eng = SourceRecord(
+        id=uuid4(),
+        name="Simon Willison's Weblog",
+        source_type="rss",
+        url="https://simonwillison.net/atom/everything/",
+        category="Engineering Blogs",
+        is_enabled=True,
+        config_json={},
+        last_fetched_at=None,
+    )
+    src_hf = SourceRecord(
+        id=uuid4(),
+        name="Hugging Face Daily Papers",
+        source_type="hf_papers",
+        url="https://huggingface.co/papers",
+        category="AI Research",
+        is_enabled=True,
+        config_json={},
+        last_fetched_at=None,
+    )
+    repo = InMemoryNewsRepository([src_labs, src_eng, src_hf])
+
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+    a1 = ArticleRecord(
+        id=uuid4(),
+        source_id=src_labs.id,
+        source_type="rss",
+        source_name=src_labs.name,
+        canonical_url="https://openai.com/news/sparse-100",
+        url_hash=compute_url_hash("https://openai.com/news/sparse-100"),
+        simhash=111,
+        title="Sparse Attention 100% Speedup",
+        raw_content="<script>alert('xss')</script><p>Paragraph one.</p><p>Paragraph two.</p>",
+        summary="Tăng tốc 100% cơ chế attention thưa cho mô hình lớn.",
+        long_summary="- Giảm bộ nhớ GPU.\n- Tăng tốc suy luận.",
+        tags=("attention", "llm"),
+        importance_score=9,
+        signal_heat_count=2,
+        related_sources_json=({"source_name": "AI Media", "url": "https://media.example/a1"},),
+        metadata_json={},
+        published_at=now,
+        fetched_at=now,
+    )
+    a2 = ArticleRecord(
+        id=uuid4(),
+        source_id=src_eng.id,
+        source_type="rss",
+        source_name=src_eng.name,
+        canonical_url="https://simonwillison.net/evals",
+        url_hash=compute_url_hash("https://simonwillison.net/evals"),
+        simhash=222,
+        title="Tool Calling Evals Guide",
+        raw_content="Plain text body for evals guide.",
+        summary="Kinh nghiệm kiểm thử tool calling ổn định.",
+        long_summary=None,
+        tags=("evals", "agents"),
+        importance_score=7,
+        signal_heat_count=1,
+        related_sources_json=(),
+        metadata_json={},
+        published_at=now - timedelta(hours=1),
+        fetched_at=now,
+    )
+    a3 = ArticleRecord(
+        id=uuid4(),
+        source_id=src_hf.id,
+        source_type="hf_papers",
+        source_name=src_hf.name,
+        canonical_url="https://huggingface.co/papers/2612.0001",
+        url_hash=compute_url_hash("https://huggingface.co/papers/2612.0001"),
+        simhash=333,
+        title="Verifiable Reasoning Paper",
+        raw_content="Paper abstract text.",
+        summary="Bài báo về suy luận kiểm chứng được.",
+        long_summary="- Đạt SOTA trên tập toán.",
+        tags=("reasoning", "paper"),
+        importance_score=8,
+        signal_heat_count=1,
+        related_sources_json=(),
+        metadata_json={},
+        published_at=now - timedelta(days=2),
+        fetched_at=now,
+    )
+    for art in (a1, a2, a3):
+        repo.articles[art.id] = art
+
+    app = create_app(
+        settings=make_test_settings(timezone="Asia/Ho_Chi_Minh"),
+        llm_settings=make_test_llm_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo,
+        news_fetchers={},
+        news_curator=RecordingFakeCurator({}),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+
+            # Filter by date
+            date_resp = await cli.get("/api/v1/news/brief", params={"date": "2026-12-03"})
+            assert date_resp.status_code == 200
+            date_json = date_resp.json()
+            assert date_json["total"] == 2
+            assert [item["title"] for item in date_json["articles"]] == [
+                "Sparse Attention 100% Speedup",
+                "Tool Calling Evals Guide",
+            ]
+            assert set(date_json["facets"]["categories"]) == {"AI Labs", "Engineering Blogs"}
+            assert set(date_json["facets"]["tags"]) == {"attention", "llm", "evals", "agents"}
+
+            # Filter by category while keeping facets for the window
+            cat_resp = await cli.get(
+                "/api/v1/news/brief",
+                params={"date": "2026-12-03", "category": "Engineering Blogs"},
+            )
+            assert cat_resp.status_code == 200
+            assert cat_resp.json()["total"] == 1
+            assert cat_resp.json()["articles"][0]["id"] == str(a2.id)
+            assert set(cat_resp.json()["facets"]["categories"]) == {"AI Labs", "Engineering Blogs"}
+
+            # Filter by source_type
+            hf_resp = await cli.get(
+                "/api/v1/news/brief",
+                params={"date": "2026-12-01", "source_type": "hf_papers"},
+            )
+            assert hf_resp.status_code == 200
+            assert hf_resp.json()["total"] == 1
+            assert hf_resp.json()["articles"][0]["id"] == str(a3.id)
+
+            # Filter by source_id
+            src_resp = await cli.get(
+                "/api/v1/news/brief",
+                params={"date": "2026-12-03", "source_id": str(src_labs.id)},
+            )
+            assert src_resp.status_code == 200
+            assert [item["id"] for item in src_resp.json()["articles"]] == [str(a1.id)]
+
+            # Filter by tag (case-insensitive)
+            tag_resp = await cli.get(
+                "/api/v1/news/brief",
+                params={"date": "2026-12-03", "tag": "LLM"},
+            )
+            assert tag_resp.status_code == 200
+            assert [item["id"] for item in tag_resp.json()["articles"]] == [str(a1.id)]
+
+            # Keyword search `q` with literal `%` and pagination bounds
+            q_resp = await cli.get(
+                "/api/v1/news/brief",
+                params={"date": "2026-12-03", "q": "100%"},
+            )
+            assert q_resp.status_code == 200
+            assert [item["id"] for item in q_resp.json()["articles"]] == [str(a1.id)]
+
+            # Query bounds enforcement
+            too_long_q = await cli.get(
+                "/api/v1/news/brief",
+                params={"q": "x" * 201},
+            )
+            assert too_long_q.status_code == 422
+            assert too_long_q.json()["code"] == "VALIDATION_ERROR"
+
+            too_big_limit = await cli.get(
+                "/api/v1/news/brief",
+                params={"limit": 101},
+            )
+            assert too_big_limit.status_code == 422
+
+            bad_source_type = await cli.get(
+                "/api/v1/news/brief",
+                params={"source_type": "unknown_type"},
+            )
+            assert bad_source_type.status_code == 422
+
+            # Detail endpoint sanitizes residual HTML/XSS while preserving paragraphs & Signal Heat
+            detail_resp = await cli.get(f"/api/v1/news/articles/{a1.id}")
+            assert detail_resp.status_code == 200
+            detail = detail_resp.json()
+            assert "<script" not in detail["raw_content"]
+            assert "alert" not in detail["raw_content"]
+            assert detail["raw_content"] == "Paragraph one.\n\nParagraph two."
+            assert detail["signal_heat_count"] == 2
+            assert detail["related_sources"] == [
+                {"source_name": "AI Media", "url": "https://media.example/a1"}
+            ]

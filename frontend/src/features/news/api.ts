@@ -1,8 +1,15 @@
 import { apiRequest } from "../../shared/api/client";
 import type {
+  ArticleDetail,
   ArticleSummary,
+  BriefDateBucket,
+  BriefDatesResponse,
+  BriefFacets,
+  BriefFilters,
+  BriefSourceOption,
   DailyBriefResponse,
   LatestSyncEnvelope,
+  RelatedSource,
   SyncRun,
   SyncRunEnvelope,
 } from "./types";
@@ -61,17 +68,125 @@ function parseArticleSummary(raw: unknown): ArticleSummary {
   };
 }
 
+function parseBriefSourceOption(raw: unknown): BriefSourceOption | null {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    typeof raw.name !== "string" ||
+    typeof raw.source_type !== "string"
+  ) {
+    return null;
+  }
+  return {
+    id: raw.id,
+    name: raw.name,
+    source_type: raw.source_type,
+    category: typeof raw.category === "string" ? raw.category : "Other",
+  };
+}
+
+function deriveFacetsFromArticles(articles: ArticleSummary[]): BriefFacets {
+  const sourceTypes = Array.from(new Set(articles.map((a) => a.source_type))).sort();
+  const tags = Array.from(new Set(articles.flatMap((a) => a.tags))).sort();
+  const sourceMap = new Map<string, BriefSourceOption>();
+  for (const article of articles) {
+    if (article.source_id && !sourceMap.has(article.source_id)) {
+      sourceMap.set(article.source_id, {
+        id: article.source_id,
+        name: article.source_name,
+        source_type: article.source_type,
+        category: "Other",
+      });
+    }
+  }
+  return {
+    categories: [],
+    source_types: sourceTypes,
+    sources: Array.from(sourceMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
+    tags,
+  };
+}
+
+function parseBriefFacets(raw: unknown, articles: ArticleSummary[]): BriefFacets {
+  if (!isRecord(raw)) {
+    return deriveFacetsFromArticles(articles);
+  }
+  const categories = Array.isArray(raw.categories)
+    ? raw.categories.filter((c): c is string => typeof c === "string")
+    : [];
+  const sourceTypes = Array.isArray(raw.source_types)
+    ? raw.source_types.filter((s): s is string => typeof s === "string")
+    : [];
+  const sources = Array.isArray(raw.sources)
+    ? raw.sources.map(parseBriefSourceOption).filter((s): s is BriefSourceOption => s !== null)
+    : [];
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags.filter((t): t is string => typeof t === "string")
+    : [];
+  return {
+    categories,
+    source_types: sourceTypes,
+    sources,
+    tags,
+  };
+}
+
 function parseDailyBriefResponse(payload: unknown): DailyBriefResponse {
   if (!isRecord(payload) || !Array.isArray(payload.articles)) {
     throw new Error("Invalid DailyBrief contract returned by API.");
   }
+  const articles = payload.articles.map(parseArticleSummary);
   return {
     date: typeof payload.date === "string" ? payload.date : "",
     timezone: typeof payload.timezone === "string" ? payload.timezone : "UTC",
-    total: typeof payload.total === "number" ? payload.total : payload.articles.length,
+    total: typeof payload.total === "number" ? payload.total : articles.length,
     limit: typeof payload.limit === "number" ? payload.limit : 50,
     offset: typeof payload.offset === "number" ? payload.offset : 0,
-    articles: payload.articles.map(parseArticleSummary),
+    articles,
+    facets: parseBriefFacets(payload.facets, articles),
+  };
+}
+
+function parseBriefDatesResponse(payload: unknown): BriefDatesResponse {
+  if (!isRecord(payload) || !Array.isArray(payload.dates)) {
+    throw new Error("Invalid BriefDates contract returned by API.");
+  }
+  const dates: BriefDateBucket[] = payload.dates
+    .filter((item): item is Record<string, unknown> => isRecord(item))
+    .filter((item) => typeof item.date === "string" && typeof item.count === "number")
+    .map((item) => ({
+      date: item.date as string,
+      count: item.count as number,
+    }));
+
+  return {
+    timezone: typeof payload.timezone === "string" ? payload.timezone : "UTC",
+    dates,
+  };
+}
+
+function parseRelatedSources(raw: unknown): RelatedSource[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw
+    .filter((item): item is Record<string, unknown> => isRecord(item))
+    .filter((item) => typeof item.source_name === "string" && typeof item.url === "string")
+    .map((item) => ({
+      source_name: item.source_name as string,
+      url: item.url as string,
+    }));
+}
+
+function parseArticleDetailResponse(payload: unknown): ArticleDetail {
+  const base = parseArticleSummary(payload);
+  if (!isRecord(payload) || typeof payload.raw_content !== "string") {
+    throw new Error("Invalid ArticleDetail contract returned by API.");
+  }
+  return {
+    ...base,
+    raw_content: payload.raw_content,
+    related_sources: parseRelatedSources(payload.related_sources),
   };
 }
 
@@ -91,8 +206,41 @@ function parseSyncRunEnvelope(payload: unknown): SyncRunEnvelope {
   return { run: parseSyncRun(payload.run) };
 }
 
-export async function fetchDailyBrief(signal?: AbortSignal): Promise<DailyBriefResponse> {
-  return apiRequest("/api/v1/news/brief", { method: "GET", signal }, parseDailyBriefResponse);
+export async function fetchDailyBrief(
+  filters: Partial<BriefFilters> = {},
+  signal?: AbortSignal,
+): Promise<DailyBriefResponse> {
+  const params = new URLSearchParams();
+  if (filters.date) params.set("date", filters.date);
+  if (filters.category) params.set("category", filters.category);
+  if (filters.sourceType) params.set("source_type", filters.sourceType);
+  if (filters.sourceId) params.set("source_id", filters.sourceId);
+  if (filters.tag) params.set("tag", filters.tag);
+  const trimmedQuery = filters.query?.trim();
+  if (trimmedQuery) params.set("q", trimmedQuery.slice(0, 200));
+  if (typeof filters.limit === "number") params.set("limit", String(filters.limit));
+  if (typeof filters.offset === "number" && filters.offset > 0) {
+    params.set("offset", String(filters.offset));
+  }
+
+  const queryString = params.toString();
+  const path = queryString ? `/api/v1/news/brief?${queryString}` : "/api/v1/news/brief";
+  return apiRequest(path, { method: "GET", signal }, parseDailyBriefResponse);
+}
+
+export async function fetchBriefDates(signal?: AbortSignal): Promise<BriefDatesResponse> {
+  return apiRequest("/api/v1/news/brief/dates", { method: "GET", signal }, parseBriefDatesResponse);
+}
+
+export async function fetchArticleDetail(
+  articleId: string,
+  signal?: AbortSignal,
+): Promise<ArticleDetail> {
+  return apiRequest(
+    `/api/v1/news/articles/${encodeURIComponent(articleId)}`,
+    { method: "GET", signal },
+    parseArticleDetailResponse,
+  );
 }
 
 export async function fetchLatestSyncRun(signal?: AbortSignal): Promise<LatestSyncEnvelope> {

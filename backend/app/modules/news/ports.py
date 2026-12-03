@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -141,6 +141,34 @@ class IngestionRunRecord:
     finished_at: datetime | None
 
 
+@dataclass(frozen=True)
+class BriefDateCount:
+    """Timezone-aware calendar day bucket with curated Article count."""
+
+    brief_date: date
+    count: int
+
+
+@dataclass(frozen=True)
+class BriefSourceFacet:
+    """Distinct Source option available in a Daily Brief window."""
+
+    id: UUID
+    name: str
+    source_type: str
+    category: str
+
+
+@dataclass(frozen=True)
+class BriefFacets:
+    """Available filter dimensions for a Daily Brief window."""
+
+    categories: tuple[str, ...]
+    source_types: tuple[str, ...]
+    sources: tuple[BriefSourceFacet, ...]
+    tags: tuple[str, ...]
+
+
 class SourceFetcher(Protocol):
     """Port implemented by source-specific HTTP/API fetchers."""
 
@@ -208,6 +236,8 @@ class NewsRepository(Protocol):
 
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None: ...
 
+    async def list_brief_dates(self, *, tz_name: str, limit: int = 30) -> list[BriefDateCount]: ...
+
     async def list_articles_for_window(
         self,
         *,
@@ -215,7 +245,14 @@ class NewsRepository(Protocol):
         end_utc: datetime,
         limit: int,
         offset: int,
+        source_type: str | None = None,
+        category: str | None = None,
+        source_id: UUID | None = None,
+        tag: str | None = None,
+        query: str | None = None,
     ) -> tuple[list[ArticleRecord], int]: ...
+
+    async def get_brief_facets(self, *, start_utc: datetime, end_utc: datetime) -> BriefFacets: ...
 
     async def get_article_by_id(self, article_id: UUID) -> ArticleRecord | None: ...
 

@@ -14,3 +14,12 @@ class ArticleNotFoundError(AppError):
     title = "Article not found"
     code = "ARTICLE_NOT_FOUND"
     problem_type = "https://omnibrief.local/problems/article-not-found"
+
+
+class InvalidTimezoneError(AppError):
+    """Raised when an unknown or malformed IANA timezone is provided."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    title = "Invalid timezone"
+    code = "INVALID_TIMEZONE"
+    problem_type = "https://omnibrief.local/problems/invalid-timezone"

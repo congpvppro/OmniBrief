@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import any_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -19,6 +19,9 @@ from app.modules.news.domain import DefaultSourceSeed, canonicalize_url
 from app.modules.news.models import IngestionRunModel, NewsArticleModel, SourceModel
 from app.modules.news.ports import (
     ArticleRecord,
+    BriefDateCount,
+    BriefFacets,
+    BriefSourceFacet,
     IngestionRunRecord,
     NewArticleData,
     RecentArticleFingerprint,
@@ -79,6 +82,10 @@ def _to_run_record(row: IngestionRunModel) -> IngestionRunRecord:
         started_at=row.started_at,
         finished_at=row.finished_at,
     )
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class SqlNewsRepository:
@@ -311,6 +318,31 @@ class SqlNewsRepository:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return _to_run_record(row) if row is not None else None
 
+    async def list_brief_dates(self, *, tz_name: str, limit: int = 30) -> list[BriefDateCount]:
+        local_date_expr = func.date(func.timezone(tz_name, NewsArticleModel.published_at))
+        stmt = (
+            select(
+                local_date_expr.label("brief_date"),
+                func.count(NewsArticleModel.id).label("article_count"),
+            )
+            .group_by(local_date_expr)
+            .order_by(local_date_expr.desc())
+            .limit(limit)
+        )
+        async with self._session_scope() as session:
+            rows = (await session.execute(stmt)).all()
+            buckets: list[BriefDateCount] = []
+            for row in rows:
+                resolved_day = (
+                    row.brief_date
+                    if isinstance(row.brief_date, date)
+                    else date.fromisoformat(str(row.brief_date))
+                )
+                buckets.append(
+                    BriefDateCount(brief_date=resolved_day, count=int(row.article_count))
+                )
+            return buckets
+
     async def list_articles_for_window(
         self,
         *,
@@ -318,26 +350,112 @@ class SqlNewsRepository:
         end_utc: datetime,
         limit: int,
         offset: int,
+        source_type: str | None = None,
+        category: str | None = None,
+        source_id: UUID | None = None,
+        tag: str | None = None,
+        query: str | None = None,
     ) -> tuple[list[ArticleRecord], int]:
-        window_filter = (
+        filters: list[object] = [
             NewsArticleModel.published_at >= start_utc,
             NewsArticleModel.published_at < end_utc,
-        )
+        ]
+        if source_type:
+            filters.append(NewsArticleModel.source_type == source_type)
+        if source_id is not None:
+            filters.append(NewsArticleModel.source_id == source_id)
+        if category:
+            filters.append(
+                NewsArticleModel.source_id.in_(
+                    select(SourceModel.id).where(SourceModel.category == category)
+                )
+            )
+        if tag:
+            normalized_tag = tag.strip().lower()
+            if normalized_tag:
+                filters.append(normalized_tag == any_(NewsArticleModel.tags))
+        if query:
+            trimmed = query.strip()
+            if trimmed:
+                pattern = f"%{_escape_like(trimmed)}%"
+                filters.append(
+                    or_(
+                        NewsArticleModel.title.ilike(pattern, escape="\\"),
+                        NewsArticleModel.summary.ilike(pattern, escape="\\"),
+                        NewsArticleModel.source_name.ilike(pattern, escape="\\"),
+                        func.array_to_string(NewsArticleModel.tags, " ").ilike(
+                            pattern, escape="\\"
+                        ),
+                    )
+                )
+
         list_stmt = (
             select(NewsArticleModel)
-            .where(*window_filter)
+            .where(*filters)  # type: ignore[arg-type]
             .order_by(
                 NewsArticleModel.importance_score.desc(),
+                NewsArticleModel.signal_heat_count.desc(),
                 NewsArticleModel.published_at.desc(),
             )
             .limit(limit)
             .offset(offset)
         )
-        count_stmt = select(func.count(NewsArticleModel.id)).where(*window_filter)
+        count_stmt = select(func.count(NewsArticleModel.id)).where(*filters)  # type: ignore[arg-type]
         async with self._session_scope() as session:
             rows = (await session.execute(list_stmt)).scalars().all()
             total = int((await session.execute(count_stmt)).scalar_one())
             return [_to_article_record(row) for row in rows], total
+
+    async def get_brief_facets(self, *, start_utc: datetime, end_utc: datetime) -> BriefFacets:
+        window_filter = (
+            NewsArticleModel.published_at >= start_utc,
+            NewsArticleModel.published_at < end_utc,
+        )
+        sources_stmt = (
+            select(
+                NewsArticleModel.source_id,
+                NewsArticleModel.source_name,
+                NewsArticleModel.source_type,
+                SourceModel.category,
+            )
+            .outerjoin(SourceModel, NewsArticleModel.source_id == SourceModel.id)
+            .where(*window_filter)
+            .distinct()
+        )
+        tags_stmt = (
+            select(func.unnest(NewsArticleModel.tags).label("tag"))
+            .where(*window_filter)
+            .distinct()
+            .limit(200)
+        )
+        async with self._session_scope() as session:
+            source_rows = (await session.execute(sources_stmt)).all()
+            tag_rows: Sequence[object] = (await session.execute(tags_stmt)).scalars().all()
+
+        categories_set: set[str] = set()
+        source_types_set: set[str] = set()
+        sources_by_key: dict[tuple[UUID | None, str], BriefSourceFacet] = {}
+        for row in source_rows:
+            cat = str(row.category) if row.category else "Other"
+            categories_set.add(cat)
+            source_types_set.add(str(row.source_type))
+            if row.source_id is not None:
+                key = (row.source_id, str(row.source_name))
+                sources_by_key[key] = BriefSourceFacet(
+                    id=row.source_id,
+                    name=str(row.source_name),
+                    source_type=str(row.source_type),
+                    category=cat,
+                )
+
+        sorted_sources = tuple(sorted(sources_by_key.values(), key=lambda s: s.name.lower()))
+        sorted_tags = tuple(sorted({str(t) for t in tag_rows if str(t).strip()}))
+        return BriefFacets(
+            categories=tuple(sorted(categories_set)),
+            source_types=tuple(sorted(source_types_set)),
+            sources=sorted_sources,
+            tags=sorted_tags,
+        )
 
     async def get_article_by_id(self, article_id: UUID) -> ArticleRecord | None:
         stmt = select(NewsArticleModel).where(NewsArticleModel.id == article_id)

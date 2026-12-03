@@ -27,6 +27,9 @@ _TRACKING_PARAM_NAMES = frozenset(
 )
 _WORD_RE = re.compile(r"[a-z0-9]+", re.ASCII)
 _WHITESPACE_RE = re.compile(r"\s+")
+_HORIZONTAL_WS_RE = re.compile(r"[ \t\r\f\v]+")
+_LINE_TRIM_RE = re.compile(r" *\n *")
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _IGNORED_HTML_TAGS = frozenset(
     {"script", "style", "iframe", "noscript", "svg", "object", "embed", "form", "template"}
 )
@@ -167,13 +170,24 @@ def hamming_distance(left: int, right: int) -> int:
 class _SafeHtmlTextExtractor(HTMLParser):
     """Extract readable plain text while discarding script/style/iframe/chrome tags."""
 
-    def __init__(self, *, skip_chrome: bool, main_only: bool) -> None:
+    def __init__(
+        self, *, skip_chrome: bool, main_only: bool, preserve_paragraphs: bool = False
+    ) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_chrome = skip_chrome
         self._main_only = main_only
+        self._preserve_paragraphs = preserve_paragraphs
         self._ignored_depth = 0
         self._main_depth = 0
         self._chunks: list[str] = []
+
+    def _append_break(self, tag: str) -> None:
+        if not self._preserve_paragraphs:
+            self._chunks.append(" ")
+        elif tag == "br":
+            self._chunks.append("\n")
+        else:
+            self._chunks.append("\n\n")
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lowered = tag.lower()
@@ -184,7 +198,7 @@ class _SafeHtmlTextExtractor(HTMLParser):
             self._main_depth += 1
         if lowered in _BLOCK_BREAK_TAGS and self._ignored_depth == 0:
             if not self._main_only or self._main_depth > 0:
-                self._chunks.append(" ")
+                self._append_break(lowered)
 
     def handle_endtag(self, tag: str) -> None:
         lowered = tag.lower()
@@ -196,7 +210,7 @@ class _SafeHtmlTextExtractor(HTMLParser):
             self._main_depth -= 1
         if lowered in _BLOCK_BREAK_TAGS and self._ignored_depth == 0:
             if not self._main_only or self._main_depth > 0:
-                self._chunks.append(" ")
+                self._append_break(lowered)
 
     def handle_data(self, data: str) -> None:
         if self._ignored_depth > 0:
@@ -206,7 +220,12 @@ class _SafeHtmlTextExtractor(HTMLParser):
         self._chunks.append(data)
 
     def get_text(self) -> str:
-        return _WHITESPACE_RE.sub(" ", "".join(self._chunks)).strip()
+        joined = "".join(self._chunks)
+        if not self._preserve_paragraphs:
+            return _WHITESPACE_RE.sub(" ", joined).strip()
+        collapsed_h = _HORIZONTAL_WS_RE.sub(" ", joined)
+        trimmed_lines = _LINE_TRIM_RE.sub("\n", collapsed_h)
+        return _MULTI_NEWLINE_RE.sub("\n\n", trimmed_lines).strip()
 
 
 def sanitize_html_to_text(raw_html: str, *, max_chars: int = 20_000) -> str:
@@ -218,6 +237,16 @@ def sanitize_html_to_text(raw_html: str, *, max_chars: int = 20_000) -> str:
     parser.close()
     text = parser.get_text()
     return text[:max_chars].strip()
+
+
+def sanitize_article_body(raw_text: str, *, max_chars: int = 20_000) -> str:
+    """Strip any residual HTML/script markup while preserving plain-text paragraph breaks."""
+    if not raw_text:
+        return ""
+    parser = _SafeHtmlTextExtractor(skip_chrome=False, main_only=False, preserve_paragraphs=True)
+    parser.feed(raw_text)
+    parser.close()
+    return parser.get_text()[:max_chars].strip()
 
 
 def extract_readable_text(raw_html: str, *, max_chars: int = 20_000) -> str:

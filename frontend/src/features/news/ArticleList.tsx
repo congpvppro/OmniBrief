@@ -1,3 +1,4 @@
+import type { KeyboardEvent } from "react";
 import type { ArticleSummary } from "./types";
 
 interface ArticleListProps {
@@ -19,9 +20,27 @@ export function ArticleList({
   selectedArticleId,
   onSelectArticle,
 }: ArticleListProps) {
+  function handleKeyNavigation(event: KeyboardEvent<HTMLButtonElement>, index: number): void {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+      return;
+    }
+    event.preventDefault();
+    const nextIndex =
+      event.key === "ArrowDown"
+        ? Math.min(index + 1, articles.length - 1)
+        : Math.max(index - 1, 0);
+    const nextArticle = articles[nextIndex];
+    if (nextArticle) {
+      onSelectArticle(nextArticle.id);
+      const list = event.currentTarget.closest("ul");
+      const buttons = list?.querySelectorAll<HTMLButtonElement>("button[data-article-card]");
+      buttons?.[nextIndex]?.focus();
+    }
+  }
+
   return (
     <ul className="space-y-3 list-none p-0 m-0">
-      {articles.map((article) => {
+      {articles.map((article, index) => {
         const isSelected = article.id === selectedArticleId;
         const isHighSignal = article.importance_score >= 7;
 
@@ -29,8 +48,10 @@ export function ArticleList({
           <li key={article.id}>
             <button
               type="button"
+              data-article-card="true"
               aria-pressed={isSelected}
               onClick={() => onSelectArticle(article.id)}
+              onKeyDown={(event) => handleKeyNavigation(event, index)}
               className="w-full text-left p-4 rounded-lg border transition-colors cursor-pointer"
               style={{
                 backgroundColor: isSelected ? "var(--bg-elevated)" : "var(--bg-surface)",
@@ -45,16 +66,31 @@ export function ArticleList({
                   {article.source_name} · {formatPublishedClock(article.published_at)}
                 </span>
 
-                <span
-                  className="font-mono-tech text-[13px] font-medium px-2 py-0.5 rounded border shrink-0"
-                  style={{
-                    backgroundColor: isHighSignal ? "var(--accent-soft)" : "var(--bg-canvas)",
-                    borderColor: isHighSignal ? "var(--accent)" : "var(--border-hairline)",
-                    color: isHighSignal ? "var(--accent)" : "var(--ink-secondary)",
-                  }}
-                >
-                  {article.importance_score}/10
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {article.signal_heat_count > 1 && (
+                    <span
+                      className="font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+                      style={{
+                        backgroundColor: "var(--bg-canvas)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      {article.signal_heat_count} sources
+                    </span>
+                  )}
+
+                  <span
+                    className="font-mono-tech text-[13px] font-medium px-2 py-0.5 rounded border"
+                    style={{
+                      backgroundColor: isHighSignal ? "var(--accent-soft)" : "var(--bg-canvas)",
+                      borderColor: isHighSignal ? "var(--accent)" : "var(--border-hairline)",
+                      color: isHighSignal ? "var(--accent)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    {article.importance_score}/10
+                  </span>
+                </div>
               </div>
 
               <h2

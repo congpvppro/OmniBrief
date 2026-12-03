@@ -158,6 +158,20 @@ async def test_news_migrations_idempotent_seeding_and_sync_against_real_postgres
                 assert brief_resp.status_code == 200
                 assert brief_resp.json()["total"] == 1
 
+                dates_resp = await cli.get(
+                    "/api/v1/news/brief/dates", params={"tz": "Asia/Ho_Chi_Minh"}
+                )
+                assert dates_resp.status_code == 200
+                assert len(dates_resp.json()["dates"]) == 1
+                assert dates_resp.json()["dates"][0]["count"] == 1
+
+                filtered_resp = await cli.get(
+                    "/api/v1/news/brief",
+                    params={"category": "AI Labs", "tag": "pgvector", "q": "Postgres"},
+                )
+                assert filtered_resp.status_code == 200
+                assert filtered_resp.json()["total"] == 1
+
                 article_id = brief_resp.json()["articles"][0]["id"]
                 detail_resp = await cli.get(f"/api/v1/news/articles/{article_id}")
                 assert detail_resp.status_code == 200

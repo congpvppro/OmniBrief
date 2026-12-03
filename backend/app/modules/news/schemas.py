@@ -7,7 +7,13 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from app.modules.news.ports import ArticleRecord, IngestionRunRecord
+from app.modules.news.ports import (
+    ArticleRecord,
+    BriefDateCount,
+    BriefFacets,
+    BriefSourceFacet,
+    IngestionRunRecord,
+)
 
 
 class SyncRunResponse(BaseModel):
@@ -117,6 +123,60 @@ class ArticleDetailResponse(ArticleSummaryResponse):
         )
 
 
+class BriefDateBucketResponse(BaseModel):
+    """Timezone-aware calendar day bucket with Article count."""
+
+    date: str
+    count: int
+
+    @classmethod
+    def from_record(cls, record: BriefDateCount) -> BriefDateBucketResponse:
+        return cls(date=record.brief_date.isoformat(), count=record.count)
+
+
+class BriefDatesResponse(BaseModel):
+    """Response payload listing available Daily Brief dates and counts."""
+
+    timezone: str
+    dates: list[BriefDateBucketResponse]
+
+
+class BriefSourceOption(BaseModel):
+    """Selectable Source filter option within a Daily Brief window."""
+
+    id: UUID
+    name: str
+    source_type: str
+    category: str
+
+    @classmethod
+    def from_record(cls, record: BriefSourceFacet) -> BriefSourceOption:
+        return cls(
+            id=record.id,
+            name=record.name,
+            source_type=record.source_type,
+            category=record.category,
+        )
+
+
+class BriefFacetsResponse(BaseModel):
+    """Available filter dimensions for a Daily Brief window."""
+
+    categories: list[str]
+    source_types: list[str]
+    sources: list[BriefSourceOption]
+    tags: list[str]
+
+    @classmethod
+    def from_record(cls, record: BriefFacets) -> BriefFacetsResponse:
+        return cls(
+            categories=list(record.categories),
+            source_types=list(record.source_types),
+            sources=[BriefSourceOption.from_record(src) for src in record.sources],
+            tags=list(record.tags),
+        )
+
+
 class DailyBriefResponse(BaseModel):
     """Paginated Daily Brief response for a specific calendar day."""
 
@@ -126,3 +186,4 @@ class DailyBriefResponse(BaseModel):
     limit: int
     offset: int
     articles: list[ArticleSummaryResponse]
+    facets: BriefFacetsResponse

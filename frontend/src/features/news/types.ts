@@ -28,6 +28,51 @@ export interface ArticleSummary {
   fetched_at: string;
 }
 
+export interface RelatedSource {
+  source_name: string;
+  url: string;
+}
+
+export interface ArticleDetail extends ArticleSummary {
+  raw_content: string;
+  related_sources: RelatedSource[];
+}
+
+export interface BriefDateBucket {
+  date: string;
+  count: number;
+}
+
+export interface BriefDatesResponse {
+  timezone: string;
+  dates: BriefDateBucket[];
+}
+
+export interface BriefSourceOption {
+  id: string;
+  name: string;
+  source_type: string;
+  category: string;
+}
+
+export interface BriefFacets {
+  categories: string[];
+  source_types: string[];
+  sources: BriefSourceOption[];
+  tags: string[];
+}
+
+export interface BriefFilters {
+  date: string | null;
+  category: string | null;
+  sourceType: string | null;
+  sourceId: string | null;
+  tag: string | null;
+  query: string;
+  offset: number;
+  limit: number;
+}
+
 export interface DailyBriefResponse {
   date: string;
   timezone: string;
@@ -35,6 +80,7 @@ export interface DailyBriefResponse {
   limit: number;
   offset: number;
   articles: ArticleSummary[];
+  facets?: BriefFacets;
 }
 
 export interface SyncRunEnvelope {
