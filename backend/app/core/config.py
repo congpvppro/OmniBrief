@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     news_sync_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
     news_simhash_max_distance: int = Field(default=3, ge=0, le=16)
     news_fetch_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+    news_sync_interval_minutes: int = Field(default=180, ge=1, le=10080)
+    news_retention_days: int = Field(default=180, ge=1, le=3650)
+    news_scheduler_enabled: bool = True
 
     @field_validator("timezone")
     @classmethod

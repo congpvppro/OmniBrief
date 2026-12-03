@@ -28,6 +28,7 @@ from app.modules.news.ports import (
 )
 from app.modules.news.repository import SqlNewsRepository
 from app.modules.news.service import NewsService, OutboundSourceUrlValidator
+from app.workers.news_scheduler import NewsSyncScheduler
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class AppContainer:
     owner_auth: OwnerAuthService
     db_health: DatabaseHealthChecker
     news_service: NewsService
+    news_scheduler: NewsSyncScheduler | None = None
     db_manager: DatabaseManager | None = None
     http_client: httpx.AsyncClient | None = None
 
@@ -53,6 +55,7 @@ def build_container(
     news_curator: ArticleCurator | None = None,
     news_embedder: ArticleEmbedder | None = None,
     source_url_validator: SourceUrlValidator | None = None,
+    news_scheduler: NewsSyncScheduler | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -145,11 +148,26 @@ def build_container(
         source_url_validator=resolved_validator,
     )
 
+    resolved_scheduler: NewsSyncScheduler | None = None
+    if settings.news_scheduler_enabled:
+        resolved_scheduler = (
+            news_scheduler
+            if news_scheduler is not None
+            else NewsSyncScheduler(
+                news_service=news_service,
+                owner_id=settings.owner_id,
+                owner_email=settings.owner_email,
+                interval_seconds=float(settings.news_sync_interval_minutes) * 60.0,
+                run_timeout_seconds=settings.news_sync_timeout_seconds + 15.0,
+            )
+        )
+
     return AppContainer(
         settings=settings,
         owner_auth=owner_auth,
         db_health=resolved_health,
         news_service=news_service,
+        news_scheduler=resolved_scheduler,
         db_manager=db_manager,
         http_client=http_client,
     )

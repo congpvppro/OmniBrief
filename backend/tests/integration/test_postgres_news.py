@@ -8,6 +8,7 @@ import math
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -23,7 +24,12 @@ from app.core.config import EmbeddingSettings, LlmSettings
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
 from app.main import create_app
 from app.modules.news.curation import NewsCurationWorkflow
-from app.modules.news.domain import DEFAULT_AI_RSS_SOURCES
+from app.modules.news.domain import (
+    DEFAULT_AI_RSS_SOURCES,
+    canonicalize_url,
+    compute_simhash,
+    compute_url_hash,
+)
 from app.modules.news.embeddings import (
     NewsArticleEmbedder,
     OpenAICompatibleEmbeddingClient,
@@ -444,3 +450,160 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                 )
                 assert primary["signal_heat_count"] == 2
                 assert primary["related_sources"][0]["source_name"] == "Anthropic News"
+
+
+@pytest.mark.skipif(
+    not _TEST_DATABASE_URL,
+    reason="TEST_DATABASE_URL not set; requires PostgreSQL 16 + pgvector",
+)
+async def test_postgres_advisory_sync_lock_and_180_day_retention_purge() -> None:
+    async_url = _normalize_asyncpg_url(_TEST_DATABASE_URL)
+
+    alembic_cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+    alembic_cfg.set_main_option("sqlalchemy.url", async_url)
+    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+
+    engine = create_async_engine(async_url)
+    try:
+        async with engine.connect() as conn:
+            await conn.execute(text("TRUNCATE TABLE news_articles, ingestion_runs CASCADE"))
+            await conn.commit()
+    finally:
+        await engine.dispose()
+
+    started_event = asyncio.Event()
+    release_event = asyncio.Event()
+
+    class _BlockingPgFetcher:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch(
+            self, source: SourceRecord, *, max_candidates: int
+        ) -> list[FetchedCandidate]:
+            _ = max_candidates
+            if source.url != "https://openai.com/news/rss.xml":
+                return []
+            self.calls += 1
+            started_event.set()
+            await release_event.wait()
+            now = datetime.now(UTC)
+            canonical = canonicalize_url("https://openai.com/news/pg-lock-article")
+            return [
+                FetchedCandidate(
+                    source_id=source.id,
+                    source_type=source.source_type,
+                    source_name=source.name,
+                    canonical_url=canonical,
+                    url_hash=compute_url_hash(canonical),
+                    title="Postgres Advisory Lock Article",
+                    raw_content="Body verifying Postgres advisory lock.",
+                    simhash=compute_simhash("Postgres Advisory Lock Article"),
+                    published_at=now,
+                    fetched_at=now,
+                )
+            ]
+
+    def llm_transport(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/chat/completions"):
+            payload = {
+                "is_ai_related": True,
+                "importance_score": 8,
+                "tags": ["postgres"],
+                "summary": "Bài kiểm thử khóa tư vấn PostgreSQL.",
+                "long_summary": None,
+            }
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps(payload)}}]},
+            )
+        return httpx.Response(404)
+
+    settings = make_test_settings(database_url=SecretStr(async_url), news_retention_days=180)
+    llm_settings = LlmSettings(_env_file=None, api_key=SecretStr("gsk_pg_lock"))
+    blocking_fetcher = _BlockingPgFetcher()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(llm_transport)) as mock_http:
+        curator = NewsCurationWorkflow(
+            llm_client=OpenAICompatibleLlmClient(settings=llm_settings, http_client=mock_http)
+        )
+        app = create_app(
+            settings=settings,
+            llm_settings=llm_settings,
+            embedding_settings=EmbeddingSettings(_env_file=None, api_key=None),
+            news_fetchers={"rss": blocking_fetcher},
+            news_curator=curator,
+        )
+
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost"
+            ) as cli:
+                login_resp = await cli.post(
+                    "/api/v1/auth/login",
+                    json={
+                        "email": "owner@omnibrief.local",
+                        "password": "correct-horse-battery-staple",
+                    },
+                )
+                assert login_resp.status_code == 200
+
+                # Seed 179d (kept) and 181d (expired) articles directly in PostgreSQL
+                now = datetime.now(UTC)
+                kept_id = uuid4()
+                expired_id = uuid4()
+                pg_engine = create_async_engine(async_url)
+                try:
+                    async with pg_engine.begin() as conn:
+                        for art_id, title, age_days in (
+                            (kept_id, "PG Kept 179d", 179),
+                            (expired_id, "PG Expired 181d", 181),
+                        ):
+                            ts = now - timedelta(days=age_days)
+                            url = f"https://example.com/pg-retention/{age_days}"
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO news_articles ("
+                                    "id, source_type, source_name, canonical_url, url_hash, "
+                                    "simhash, title, raw_content, summary, tags, "
+                                    "importance_score, signal_heat_count, "
+                                    "related_sources_json, metadata_json, "
+                                    "published_at, fetched_at"
+                                    ") VALUES ("
+                                    ":id, 'rss', 'OpenAI News', :url, :url_hash, :simhash, "
+                                    ":title, 'Body', 'Tóm tắt', ARRAY['ai'], 7, 1, '[]'::jsonb, "
+                                    "'{}'::jsonb, :ts, :ts)"
+                                ),
+                                {
+                                    "id": art_id,
+                                    "url": url,
+                                    "url_hash": compute_url_hash(url),
+                                    "simhash": compute_simhash(title),
+                                    "title": title,
+                                    "ts": ts,
+                                },
+                            )
+                finally:
+                    await pg_engine.dispose()
+
+                # Trigger concurrent syncs under real PostgreSQL advisory lock
+                first_task = asyncio.create_task(cli.post("/api/v1/news/sync"))
+                await asyncio.wait_for(started_event.wait(), timeout=5.0)
+
+                overlap_resp = await cli.post("/api/v1/news/sync")
+                assert overlap_resp.status_code == 200
+                assert overlap_resp.json()["already_running"] is True
+                assert overlap_resp.json()["run"]["status"] == "running"
+
+                release_event.set()
+                first_resp = await first_task
+                assert first_resp.status_code == 200
+                assert first_resp.json()["already_running"] is False
+                assert first_resp.json()["run"]["status"] == "completed"
+                assert first_resp.json()["run"]["id"] == overlap_resp.json()["run"]["id"]
+                assert blocking_fetcher.calls == 1
+
+                # Verify 181d article purged while 179d article kept
+                assert (await cli.get(f"/api/v1/news/articles/{kept_id}")).status_code == 200
+                assert (await cli.get(f"/api/v1/news/articles/{expired_id}")).status_code == 404

@@ -125,6 +125,7 @@ class SyncRunEnvelope(BaseModel):
     """Response payload for triggering a manual sync."""
 
     run: SyncRunResponse
+    already_running: bool = False
 
 
 class LatestSyncRunEnvelope(BaseModel):

@@ -226,7 +226,10 @@ function parseSyncRunEnvelope(payload: unknown): SyncRunEnvelope {
   if (!isRecord(payload) || !payload.run) {
     throw new Error("Invalid SyncRunEnvelope contract returned by API.");
   }
-  return { run: parseSyncRun(payload.run) };
+  return {
+    run: parseSyncRun(payload.run),
+    already_running: payload.already_running === true,
+  };
 }
 
 export async function fetchDailyBrief(

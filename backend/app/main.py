@@ -29,6 +29,7 @@ from app.modules.news.ports import (
     SourceUrlValidator,
 )
 from app.modules.news.router import router as news_router
+from app.workers.news_scheduler import NewsSyncScheduler
 
 logger = logging.getLogger("omnibrief.main")
 
@@ -44,6 +45,7 @@ def create_app(
     news_curator: ArticleCurator | None = None,
     news_embedder: ArticleEmbedder | None = None,
     source_url_validator: SourceUrlValidator | None = None,
+    news_scheduler: NewsSyncScheduler | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -61,6 +63,7 @@ def create_app(
             news_curator=news_curator,
             news_embedder=news_embedder,
             source_url_validator=source_url_validator,
+            news_scheduler=news_scheduler,
         )
         app.state.container = container
         if container.db_manager is not None:
@@ -80,9 +83,13 @@ def create_app(
                     "news_startup_seed_deferred",
                     error_type=type(exc).__name__,
                 )
+        if container.news_scheduler is not None:
+            container.news_scheduler.start()
         try:
             yield
         finally:
+            if container.news_scheduler is not None:
+                await container.news_scheduler.stop()
             if container.http_client is not None:
                 await container.http_client.aclose()
             if container.db_manager is not None:
