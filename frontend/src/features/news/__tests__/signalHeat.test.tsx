@@ -77,6 +77,12 @@ describe("Signal Heat Badge & Reader Provenance", () => {
       if (url.endsWith("/api/v1/news/sync/latest")) {
         return jsonResponse({ run: null });
       }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: [{ date: "2026-12-03", count: 2 }],
+        });
+      }
       if (url.includes("/api/v1/news/brief")) {
         return jsonResponse({
           date: "2026-12-03",

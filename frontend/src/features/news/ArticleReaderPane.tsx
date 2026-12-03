@@ -342,7 +342,7 @@ export function ArticleReaderPane({
                   className="font-mono-tech text-[13px] font-medium m-0"
                   style={{ color: "var(--ink-primary)" }}
                 >
-                  Signal Heat · +{Math.max(1, article.signal_heat_count - 1)}{" "}
+                  Additional coverage · +{Math.max(1, article.signal_heat_count - 1)}{" "}
                   {Math.max(1, article.signal_heat_count - 1) === 1 ? "source" : "sources"}
                 </h3>
               </div>
