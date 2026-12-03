@@ -13,6 +13,7 @@ import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
 import { ArticleList } from "../news/ArticleList";
 import { ArticleReaderPane } from "../news/ArticleReaderPane";
+import { BriefFilterBar } from "../news/BriefFilterBar";
 import { SourcesModal } from "../news/SourcesModal";
 import type { SyncRun } from "../news/types";
 import { useDailyBrief } from "../news/useDailyBrief";
@@ -55,11 +56,24 @@ export function WorkspaceShell({
 }: WorkspaceShellProps) {
   const {
     brief,
+    briefDates,
+    datesTimezone,
+    facets,
+    filters,
+    hasActiveFilters,
     articles,
     latestRun,
     selectedArticle,
     selectedArticleId,
     selectArticle,
+    setDate,
+    setCategory,
+    setSourceType,
+    setSourceId,
+    setTag,
+    setQuery,
+    setOffset,
+    resetFilters,
     isLoading,
     isSyncing,
     errorMessage: briefErrorMessage,
@@ -73,9 +87,13 @@ export function WorkspaceShell({
     sourcesButtonRef.current?.focus();
   }, []);
 
-  const todayIso = brief?.date || new Date().toISOString().slice(0, 10);
+  const activeDateIso = filters.date ?? (brief?.date || new Date().toISOString().slice(0, 10));
   const articleCount = brief?.total ?? 0;
   const combinedError = briefErrorMessage ?? errorMessage;
+  const currentOffset = brief?.offset ?? filters.offset;
+  const currentLimit = brief?.limit ?? filters.limit;
+  const hasPrevPage = currentOffset > 0;
+  const hasNextPage = currentOffset + articles.length < articleCount;
 
   return (
     <div
@@ -222,7 +240,7 @@ export function WorkspaceShell({
               </span>
             </div>
             <p className="font-mono-tech text-[13px] mt-1" style={{ color: "var(--ink-muted)" }}>
-              {todayIso} · {formatSyncStatus(latestRun, isSyncing)}
+              {activeDateIso} · {formatSyncStatus(latestRun, isSyncing)}
             </p>
           </div>
 
@@ -253,6 +271,21 @@ export function WorkspaceShell({
           </div>
         </header>
 
+        <BriefFilterBar
+          briefDates={briefDates}
+          timezone={datesTimezone}
+          facets={facets}
+          filters={filters}
+          hasActiveFilters={hasActiveFilters}
+          onSelectDate={setDate}
+          onSelectCategory={setCategory}
+          onSelectSourceType={setSourceType}
+          onSelectSourceId={setSourceId}
+          onSelectTag={setTag}
+          onChangeQuery={setQuery}
+          onResetFilters={resetFilters}
+        />
+
         {combinedError && (
           <div className="px-6 pt-4">
             <div
@@ -282,42 +315,101 @@ export function WorkspaceShell({
         <section
           aria-label="Daily Brief articles"
           className={
-            articles.length > 0 ? "flex-1 p-6 overflow-y-auto" : "flex-1 flex items-center justify-center p-6"
+            articles.length > 0
+              ? "flex-1 p-6 overflow-y-auto space-y-4"
+              : "flex-1 flex items-center justify-center p-6"
           }
         >
           {isLoading ? (
-            <p className="font-mono-tech text-[13px]" role="status" style={{ color: "var(--ink-muted)" }}>
+            <p
+              className="font-mono-tech text-[13px]"
+              role="status"
+              style={{ color: "var(--ink-muted)" }}
+            >
               Loading Daily Brief...
             </p>
           ) : articles.length === 0 ? (
-            <div
-              className="max-w-md w-full p-6 rounded-lg border"
-              style={{
-                backgroundColor: "var(--bg-surface)",
-                borderColor: "var(--border-hairline)",
-              }}
-            >
-              <p
-                className="font-mono-tech text-[13px] font-medium mb-2"
-                style={{ color: "var(--accent)" }}
+            hasActiveFilters ? (
+              <div
+                className="max-w-md w-full p-6 rounded-lg border space-y-3"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                }}
               >
-                Ready for ingestion
-              </p>
-              <h2 className="text-[17px] font-semibold m-0">No curated articles yet</h2>
-              <p
-                className="text-[14px] leading-relaxed mt-2 mb-0"
-                style={{ color: "var(--ink-muted)" }}
+                <h2 className="text-[17px] font-semibold m-0">No matching articles</h2>
+                <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
+                  No articles match your active date, source, tag, or search filters.
+                </p>
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="ob-btn ob-btn-secondary text-[13px]"
+                >
+                  Reset filters
+                </button>
+              </div>
+            ) : (
+              <div
+                className="max-w-md w-full p-6 rounded-lg border"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                }}
               >
-                Click Sync Now to fetch pre-seeded AI RSS sources, filter duplicates, and generate
-                ranked Vietnamese summaries.
-              </p>
-            </div>
+                <p
+                  className="font-mono-tech text-[13px] font-medium mb-2"
+                  style={{ color: "var(--accent)" }}
+                >
+                  Ready for ingestion
+                </p>
+                <h2 className="text-[17px] font-semibold m-0">No curated articles yet</h2>
+                <p
+                  className="text-[14px] leading-relaxed mt-2 mb-0"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  Click Sync Now to fetch pre-seeded AI RSS sources, filter duplicates, and generate
+                  ranked Vietnamese summaries.
+                </p>
+              </div>
+            )
           ) : (
-            <ArticleList
-              articles={articles}
-              selectedArticleId={selectedArticleId}
-              onSelectArticle={selectArticle}
-            />
+            <>
+              <ArticleList
+                articles={articles}
+                selectedArticleId={selectedArticleId}
+                onSelectArticle={selectArticle}
+              />
+
+              {(hasPrevPage || hasNextPage) && (
+                <div
+                  className="flex items-center justify-between pt-3 border-t"
+                  style={{ borderColor: "var(--border-hairline)" }}
+                >
+                  <span className="font-mono-tech text-[13px]" style={{ color: "var(--ink-muted)" }}>
+                    Showing {currentOffset + 1}–{currentOffset + articles.length} of {articleCount}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!hasPrevPage}
+                      onClick={() => setOffset(Math.max(0, currentOffset - currentLimit))}
+                      className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasNextPage}
+                      onClick={() => setOffset(currentOffset + currentLimit)}
+                      className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </section>
       </main>
@@ -325,7 +417,9 @@ export function WorkspaceShell({
       {/* Right Focused Article Reader Pane */}
       <ArticleReaderPane
         article={selectedArticle}
+        timezone={datesTimezone}
         onClose={() => selectArticle(null)}
+        onSelectTag={(clickedTag) => setTag(filters.tag === clickedTag ? null : clickedTag)}
       />
 
       <SourcesModal

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from pydantic import SecretStr
 
@@ -20,6 +21,9 @@ from app.modules.news.domain import (
 from app.modules.news.errors import DuplicateSourceUrlError
 from app.modules.news.ports import (
     ArticleRecord,
+    BriefDateCount,
+    BriefFacets,
+    BriefSourceFacet,
     IngestionRunRecord,
     NewArticleData,
     NewSourceData,
@@ -372,6 +376,20 @@ class InMemoryNewsRepository:
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None:
         return self.runs[-1] if self.runs else None
 
+    async def list_brief_dates(self, *, tz_name: str, limit: int = 30) -> list[BriefDateCount]:
+        owner_tz = ZoneInfo(tz_name)
+        counts: dict[date, int] = {}
+        for art in self.articles.values():
+            pub = (
+                art.published_at.replace(tzinfo=UTC)
+                if art.published_at.tzinfo is None
+                else art.published_at
+            )
+            day = pub.astimezone(owner_tz).date()
+            counts[day] = counts.get(day, 0) + 1
+        ordered = sorted(counts.items(), key=lambda item: item[0], reverse=True)
+        return [BriefDateCount(brief_date=day, count=cnt) for day, cnt in ordered[:limit]]
+
     async def list_articles_for_window(
         self,
         *,
@@ -379,15 +397,76 @@ class InMemoryNewsRepository:
         end_utc: datetime,
         limit: int,
         offset: int,
+        source_type: str | None = None,
+        category: str | None = None,
+        source_id: UUID | None = None,
+        tag: str | None = None,
+        query: str | None = None,
     ) -> tuple[list[ArticleRecord], int]:
-        matching = [
-            art for art in self.articles.values() if start_utc <= art.published_at < end_utc
-        ]
+        needle = query.strip().lower() if query else ""
+        normalized_tag = tag.strip().lower() if tag else ""
+
+        matching: list[ArticleRecord] = []
+        for art in self.articles.values():
+            if not (start_utc <= art.published_at < end_utc):
+                continue
+            if source_type and art.source_type != source_type:
+                continue
+            if source_id is not None and art.source_id != source_id:
+                continue
+            if category:
+                src = self.sources.get(art.source_id) if art.source_id is not None else None
+                art_cat = src.category if src is not None else "Other"
+                if art_cat != category:
+                    continue
+            if normalized_tag and not any(t.lower() == normalized_tag for t in art.tags):
+                continue
+            if needle:
+                haystack_hit = (
+                    needle in art.title.lower()
+                    or needle in art.summary.lower()
+                    or needle in art.source_name.lower()
+                    or needle in " ".join(art.tags).lower()
+                )
+                if not haystack_hit:
+                    continue
+            matching.append(art)
         matching.sort(
             key=lambda a: (a.importance_score, a.signal_heat_count, a.published_at),
             reverse=True,
         )
         return matching[offset : offset + limit], len(matching)
+
+    async def get_brief_facets(self, *, start_utc: datetime, end_utc: datetime) -> BriefFacets:
+        categories: set[str] = set()
+        source_types: set[str] = set()
+        sources_by_id: dict[UUID, BriefSourceFacet] = {}
+        tags: set[str] = set()
+
+        for art in self.articles.values():
+            if not (start_utc <= art.published_at < end_utc):
+                continue
+            src = self.sources.get(art.source_id) if art.source_id is not None else None
+            cat = src.category if src is not None else "Other"
+            categories.add(cat)
+            source_types.add(art.source_type)
+            if art.source_id is not None:
+                sources_by_id[art.source_id] = BriefSourceFacet(
+                    id=art.source_id,
+                    name=art.source_name,
+                    source_type=art.source_type,
+                    category=cat,
+                )
+            for t in art.tags:
+                if t.strip():
+                    tags.add(t)
+
+        return BriefFacets(
+            categories=tuple(sorted(categories)),
+            source_types=tuple(sorted(source_types)),
+            sources=tuple(sorted(sources_by_id.values(), key=lambda s: s.name.lower())),
+            tags=tuple(sorted(tags)),
+        )
 
     async def get_article_by_id(self, article_id: UUID) -> ArticleRecord | None:
         return self.articles.get(article_id)

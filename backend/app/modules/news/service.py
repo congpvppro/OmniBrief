@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -27,12 +28,20 @@ from app.modules.news.domain import (
     canonicalize_url,
     hamming_distance,
     is_within_freshness_window,
+    sanitize_article_body,
 )
-from app.modules.news.errors import ArticleNotFoundError, SourceNotFoundError, UnsafeSourceUrlError
+from app.modules.news.errors import (
+    ArticleNotFoundError,
+    InvalidTimezoneError,
+    SourceNotFoundError,
+    UnsafeSourceUrlError,
+)
 from app.modules.news.ports import (
     ArticleCurator,
     ArticleEmbedder,
     ArticleRecord,
+    BriefDateCount,
+    BriefFacets,
     CurationInput,
     FetchedCandidate,
     IngestionRunRecord,
@@ -47,6 +56,20 @@ from app.modules.news.ports import (
 )
 
 logger = logging.getLogger("omnibrief.news.service")
+_IANA_TZ_PATTERN = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$")
+
+
+def resolve_timezone(tz_name: str | None, *, default_tz: str) -> tuple[str, ZoneInfo]:
+    """Validate an optional IANA timezone name against `ZoneInfo`, falling back to default."""
+    if tz_name is None:
+        return default_tz, ZoneInfo(default_tz)
+    candidate = tz_name.strip()
+    if not candidate or len(candidate) > 64 or not _IANA_TZ_PATTERN.match(candidate):
+        raise InvalidTimezoneError("Timezone must be a valid IANA timezone identifier.")
+    try:
+        return candidate, ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise InvalidTimezoneError(f"Unknown IANA timezone: {candidate}") from exc
 
 
 class OutboundSourceUrlValidator:
@@ -450,17 +473,35 @@ class NewsService:
         _ = actor
         return await self._repository.get_latest_ingestion_run()
 
+    async def list_brief_dates(
+        self,
+        *,
+        actor: ActorContext,
+        tz_name: str | None = None,
+        limit: int = 30,
+    ) -> tuple[str, list[BriefDateCount]]:
+        _ = actor
+        resolved_tz, _ = resolve_timezone(tz_name, default_tz=self._settings.timezone)
+        bounded_limit = max(1, min(limit, 90))
+        buckets = await self._repository.list_brief_dates(tz_name=resolved_tz, limit=bounded_limit)
+        return resolved_tz, buckets
+
     async def get_daily_brief(
         self,
         *,
         actor: ActorContext,
         brief_date: date | None = None,
+        tz_name: str | None = None,
+        source_type: str | None = None,
+        category: str | None = None,
+        source_id: UUID | None = None,
+        tag: str | None = None,
+        query: str | None = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> tuple[date, str, list[ArticleRecord], int]:
+    ) -> tuple[date, str, list[ArticleRecord], int, BriefFacets]:
         _ = actor
-        tz_name = self._settings.timezone
-        owner_tz = ZoneInfo(tz_name)
+        resolved_tz, owner_tz = resolve_timezone(tz_name, default_tz=self._settings.timezone)
         now_utc = datetime.now(UTC)
 
         if brief_date is not None:
@@ -473,20 +514,31 @@ class NewsService:
             start_utc = now_utc - timedelta(hours=self._settings.news_freshness_hours)
             end_utc = now_utc + timedelta(minutes=5)
 
+        bounded_limit = max(1, min(limit, 100))
+        bounded_offset = max(0, min(offset, 10_000))
+        bounded_query = query.strip()[:200] if query else None
+
         articles, total = await self._repository.list_articles_for_window(
             start_utc=start_utc,
             end_utc=end_utc,
-            limit=limit,
-            offset=offset,
+            limit=bounded_limit,
+            offset=bounded_offset,
+            source_type=source_type,
+            category=category.strip() if category else None,
+            source_id=source_id,
+            tag=tag.strip() if tag else None,
+            query=bounded_query,
         )
-        return target_date, tz_name, articles, total
+        facets = await self._repository.get_brief_facets(start_utc=start_utc, end_utc=end_utc)
+        return target_date, resolved_tz, articles, total, facets
 
     async def get_article_detail(self, *, actor: ActorContext, article_id: UUID) -> ArticleRecord:
         _ = actor
         article = await self._repository.get_article_by_id(article_id)
         if article is None:
             raise ArticleNotFoundError("The requested article does not exist.")
-        return article
+        cleaned_body = sanitize_article_body(article.raw_content)
+        return replace(article, raw_content=cleaned_body)
 
     async def search_articles(
         self, *, actor: ActorContext, query: str, limit: int = 10

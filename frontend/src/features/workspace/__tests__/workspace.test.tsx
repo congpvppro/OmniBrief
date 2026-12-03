@@ -75,6 +75,12 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
           auth_mode: "cookie",
         });
       }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: [],
+        });
+      }
       if (url.includes("/api/v1/news/brief")) {
         return jsonResponse({
           date: "2026-12-03",
@@ -120,6 +126,12 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
         expect(init?.method).toBe("POST");
         expect(init?.credentials).toBe("include");
         return jsonResponse({ status: "logged_out" });
+      }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: [],
+        });
       }
       if (url.includes("/api/v1/news/brief")) {
         return jsonResponse({
@@ -177,6 +189,12 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
       }
       if (url.endsWith("/api/v1/auth/logout")) {
         return problemResponse(503, "SERVICE_UNAVAILABLE", "Sign out temporarily unavailable.");
+      }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: [],
+        });
       }
       if (url.includes("/api/v1/news/brief")) {
         return jsonResponse({

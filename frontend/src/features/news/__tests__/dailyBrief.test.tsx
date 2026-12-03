@@ -119,6 +119,12 @@ describe("Daily Brief Sync Now & Article Rendering", () => {
             : null,
         });
       }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: synced ? [{ date: "2026-12-03", count: 2 }] : [],
+        });
+      }
       if (url.includes("/api/v1/news/brief")) {
         return jsonResponse({
           date: "2026-12-03",
@@ -169,6 +175,12 @@ describe("Daily Brief Sync Now & Article Rendering", () => {
           auth_mode: "cookie",
         });
       }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: [],
+        });
+      }
       if (url.includes("/api/v1/news/brief")) {
         return jsonResponse({
           date: "2026-12-03",
@@ -212,6 +224,12 @@ describe("Daily Brief Sync Now & Article Rendering", () => {
           user_id: "00000000-0000-0000-0000-000000000001",
           email: "owner@omnibrief.local",
           auth_mode: "cookie",
+        });
+      }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: briefCalls > 0 ? [{ date: "2026-12-03", count: 1 }] : [],
         });
       }
       if (url.includes("/api/v1/news/brief")) {

@@ -1,4 +1,5 @@
 import { Flame } from "lucide-react";
+import type { KeyboardEvent } from "react";
 import type { ArticleSummary } from "./types";
 
 interface ArticleListProps {
@@ -20,9 +21,27 @@ export function ArticleList({
   selectedArticleId,
   onSelectArticle,
 }: ArticleListProps) {
+  function handleKeyNavigation(event: KeyboardEvent<HTMLButtonElement>, index: number): void {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+      return;
+    }
+    event.preventDefault();
+    const nextIndex =
+      event.key === "ArrowDown"
+        ? Math.min(index + 1, articles.length - 1)
+        : Math.max(index - 1, 0);
+    const nextArticle = articles[nextIndex];
+    if (nextArticle) {
+      onSelectArticle(nextArticle.id);
+      const list = event.currentTarget.closest("ul");
+      const buttons = list?.querySelectorAll<HTMLButtonElement>("button[data-article-card]");
+      buttons?.[nextIndex]?.focus();
+    }
+  }
+
   return (
     <ul className="space-y-3 list-none p-0 m-0">
-      {articles.map((article) => {
+      {articles.map((article, index) => {
         const isSelected = article.id === selectedArticleId;
         const isHighSignal = article.importance_score >= 7;
         const additionalSources = Math.max(0, article.signal_heat_count - 1);
@@ -31,8 +50,10 @@ export function ArticleList({
           <li key={article.id}>
             <button
               type="button"
+              data-article-card="true"
               aria-pressed={isSelected}
               onClick={() => onSelectArticle(article.id)}
+              onKeyDown={(event) => handleKeyNavigation(event, index)}
               className="w-full text-left p-4 rounded-lg border transition-colors cursor-pointer"
               style={{
                 backgroundColor: isSelected ? "var(--bg-elevated)" : "var(--bg-surface)",

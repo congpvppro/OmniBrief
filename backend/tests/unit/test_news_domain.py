@@ -17,6 +17,7 @@ from app.modules.news.domain import (
     extract_readable_text,
     hamming_distance,
     is_within_freshness_window,
+    sanitize_article_body,
     sanitize_html_to_text,
 )
 from app.modules.news.fetchers.rss import RssSourceFetcher
@@ -87,6 +88,26 @@ def test_html_sanitization_strips_scripts_and_extracts_article_body() -> None:
 
     inline = sanitize_html_to_text("<p>Hello <b>world</b><script>bad()</script></p>")
     assert inline == "Hello world"
+
+
+def test_sanitize_article_body_strips_xss_while_preserving_paragraphs() -> None:
+    dirty = (
+        "<script>alert('xss')</script>"
+        "<p>First paragraph with <strong>2x</strong> speedup.</p>"
+        "<iframe src='https://evil.example/frame'></iframe>"
+        "<p onclick='steal()'>Second paragraph comparing 2 < 3 and 5 > 1.</p>"
+    )
+    cleaned = sanitize_article_body(dirty, max_chars=5000)
+
+    assert "alert" not in cleaned
+    assert "<script" not in cleaned
+    assert "evil.example" not in cleaned
+    assert "First paragraph with 2x speedup." in cleaned
+    assert "Second paragraph comparing 2 < 3 and 5 > 1." in cleaned
+    assert "\n\n" in cleaned
+
+    plain = "Line one.\n\nLine two."
+    assert sanitize_article_body(plain) == plain
 
 
 def test_freshness_window_check() -> None:

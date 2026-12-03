@@ -41,3 +41,12 @@ class DuplicateSourceUrlError(AppError):
     title = "Duplicate source URL"
     code = "DUPLICATE_SOURCE_URL"
     problem_type = "https://omnibrief.local/problems/duplicate-source-url"
+
+
+class InvalidTimezoneError(AppError):
+    """Raised when an unknown or malformed IANA timezone is provided."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    title = "Invalid timezone"
+    code = "INVALID_TIMEZONE"
+    problem_type = "https://omnibrief.local/problems/invalid-timezone"
