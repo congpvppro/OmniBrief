@@ -8,9 +8,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.errors import DatabaseUnavailableError, database_error_detail
@@ -22,11 +22,13 @@ from app.modules.news.domain import (
     DefaultSourceSeed,
     canonicalize_url,
 )
+from app.modules.news.errors import DuplicateSourceUrlError
 from app.modules.news.models import IngestionRunModel, NewsArticleModel, SourceModel
 from app.modules.news.ports import (
     ArticleRecord,
     IngestionRunRecord,
     NewArticleData,
+    NewSourceData,
     PersistArticlesResult,
     RecentArticleFingerprint,
     SourceRecord,
@@ -141,6 +143,89 @@ class SqlNewsRepository:
         async with self._session_scope(write=True) as session:
             result = await session.execute(stmt)
             return len(result.scalars().all())
+
+    async def list_sources(self) -> list[SourceRecord]:
+        stmt = select(SourceModel).order_by(SourceModel.name.asc(), SourceModel.created_at.asc())
+        async with self._session_scope() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [_to_source_record(row) for row in rows]
+
+    async def create_source(self, data: NewSourceData) -> SourceRecord:
+        now = datetime.now(UTC)
+        row = SourceModel(
+            id=uuid4(),
+            name=data.name,
+            source_type=data.source_type,
+            url=data.url,
+            category=data.category,
+            is_enabled=data.is_enabled,
+            config_json=dict(data.config_json),
+            last_fetched_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        try:
+            async with self._session_scope(write=True) as session:
+                existing = (
+                    await session.execute(select(SourceModel.id).where(SourceModel.url == data.url))
+                ).scalar_one_or_none()
+                if existing is not None:
+                    raise DuplicateSourceUrlError("A Source with this URL already exists.")
+                session.add(row)
+                await session.flush()
+                return _to_source_record(row)
+        except IntegrityError as exc:
+            raise DuplicateSourceUrlError("A Source with this URL already exists.") from exc
+
+    async def update_source(
+        self,
+        *,
+        source_id: UUID,
+        name: str | None = None,
+        url: str | None = None,
+        category: str | None = None,
+        is_enabled: bool | None = None,
+    ) -> SourceRecord | None:
+        values: dict[str, object] = {"updated_at": datetime.now(UTC)}
+        if name is not None:
+            values["name"] = name
+        if url is not None:
+            values["url"] = url
+        if category is not None:
+            values["category"] = category
+        if is_enabled is not None:
+            values["is_enabled"] = is_enabled
+
+        try:
+            async with self._session_scope(write=True) as session:
+                if url is not None:
+                    conflict = (
+                        await session.execute(
+                            select(SourceModel.id).where(
+                                SourceModel.url == url,
+                                SourceModel.id != source_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if conflict is not None:
+                        raise DuplicateSourceUrlError("A Source with this URL already exists.")
+
+                stmt = (
+                    update(SourceModel)
+                    .where(SourceModel.id == source_id)
+                    .values(**values)
+                    .returning(SourceModel)
+                )
+                updated = (await session.execute(stmt)).scalar_one_or_none()
+                return _to_source_record(updated) if updated is not None else None
+        except IntegrityError as exc:
+            raise DuplicateSourceUrlError("A Source with this URL already exists.") from exc
+
+    async def delete_source(self, *, source_id: UUID) -> bool:
+        stmt = delete(SourceModel).where(SourceModel.id == source_id).returning(SourceModel.id)
+        async with self._session_scope(write=True) as session:
+            deleted_id = (await session.execute(stmt)).scalar_one_or_none()
+            return deleted_id is not None
 
     async def list_enabled_sources(
         self, *, source_types: Sequence[str] | None = None

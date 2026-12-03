@@ -3,11 +3,83 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from app.modules.news.ports import ArticleRecord, IngestionRunRecord
+from app.modules.news.ports import ArticleRecord, IngestionRunRecord, SourceRecord
+
+
+def _strip_required(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Value must not be blank.")
+    return cleaned
+
+
+class SourceResponse(BaseModel):
+    """Serialized upstream AI News Source."""
+
+    id: UUID
+    name: str
+    source_type: str
+    url: str
+    category: str
+    is_enabled: bool
+    is_custom: bool
+    last_fetched_at: datetime | None
+
+    @classmethod
+    def from_record(cls, record: SourceRecord) -> SourceResponse:
+        return cls(
+            id=record.id,
+            name=record.name,
+            source_type=record.source_type,
+            url=record.url,
+            category=record.category,
+            is_enabled=record.is_enabled,
+            is_custom=record.config_json.get("origin") == "custom",
+            last_fetched_at=record.last_fetched_at,
+        )
+
+
+class SourceListResponse(BaseModel):
+    """Collection of configured AI News Sources."""
+
+    sources: list[SourceResponse]
+    total: int
+
+
+class CreateSourceRequest(BaseModel):
+    """Payload for registering a custom RSS Source."""
+
+    name: str = Field(min_length=1, max_length=200)
+    url: str = Field(min_length=1, max_length=2048)
+    category: str = Field(default="Custom RSS", min_length=1, max_length=64)
+    source_type: Literal["rss"] = "rss"
+    is_enabled: bool = True
+
+    @field_validator("name", "url", "category")
+    @classmethod
+    def _validate_non_blank(cls, value: str) -> str:
+        return _strip_required(value)
+
+
+class UpdateSourceRequest(BaseModel):
+    """Partial update payload for toggling or editing a configured Source."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    url: str | None = Field(default=None, min_length=1, max_length=2048)
+    category: str | None = Field(default=None, min_length=1, max_length=64)
+    is_enabled: bool | None = None
+
+    @field_validator("name", "url", "category")
+    @classmethod
+    def _validate_optional_non_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _strip_required(value)
 
 
 class SyncRunResponse(BaseModel):

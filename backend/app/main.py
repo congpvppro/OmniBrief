@@ -26,6 +26,7 @@ from app.modules.news.ports import (
     ArticleEmbedder,
     NewsRepository,
     SourceFetcher,
+    SourceUrlValidator,
 )
 from app.modules.news.router import router as news_router
 
@@ -42,6 +43,7 @@ def create_app(
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
     news_curator: ArticleCurator | None = None,
     news_embedder: ArticleEmbedder | None = None,
+    source_url_validator: SourceUrlValidator | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -58,6 +60,7 @@ def create_app(
             news_fetchers=news_fetchers,
             news_curator=news_curator,
             news_embedder=news_embedder,
+            source_url_validator=source_url_validator,
         )
         app.state.container = container
         if container.db_manager is not None:

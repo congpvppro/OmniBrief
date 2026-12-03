@@ -7,6 +7,7 @@ import math
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import uvicorn
 from fastapi import APIRouter, Query
 
@@ -23,6 +24,7 @@ from app.modules.news.ports import (
     FetchedCandidate,
     SourceRecord,
 )
+from app.modules.news.service import OutboundSourceUrlValidator
 from tests.conftest import (
     FakeDatabaseHealthChecker,
     InMemoryNewsRepository,
@@ -50,7 +52,16 @@ class _DeterministicE2EFetcher:
         now = datetime.now(UTC)
         raw_items: list[tuple[str, str, str, datetime]] = []
 
-        if source.url == "https://openai.com/news/rss.xml":
+        if "custom-ai.example.com" in source.url:
+            raw_items = [
+                (
+                    "Custom RSS Signal Breakthrough",
+                    "https://custom-ai.example.com/articles/custom-rss-signal",
+                    "Custom RSS source article verifying dynamic source management in OmniBrief.",
+                    now - timedelta(minutes=5),
+                )
+            ]
+        elif source.url == "https://openai.com/news/rss.xml":
             primary_body = (
                 "OpenAI introduced an efficient adaptive compute transformer improving coding "
                 "accuracy, long-context retrieval, and latency across production deployments."
@@ -125,6 +136,14 @@ class _DeterministicE2ECurator:
     """Returns predictable Vietnamese curation summaries without calling live LLM APIs."""
 
     async def curate(self, candidate: CurationInput) -> CurationResult:
+        if "Custom RSS" in candidate.title:
+            return CurationResult(
+                is_ai_related=True,
+                importance_score=8,
+                tags=("custom-rss", "inference"),
+                summary="Nguồn RSS tùy chỉnh vừa ghi nhận đột phá tối ưu suy luận.",
+                long_summary=None,
+            )
         if "Adaptive Compute" in candidate.title:
             return CurationResult(
                 is_ai_related=True,
@@ -174,11 +193,28 @@ class _DeterministicE2EEmbedder:
         return _e2e_unit_vec(90.0)
 
 
+def _e2e_mock_transport(request: httpx.Request) -> httpx.Response:
+    if str(request.url) == "https://redirect-ssrf.example.com/feed.xml":
+        return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+    return httpx.Response(200, text="<rss/>")
+
+
+async def _e2e_dns_resolver(hostname: str) -> list[str]:
+    if hostname.startswith("internal-dns."):
+        return ["10.0.0.5"]
+    return ["93.184.216.34"]
+
+
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
     state = {"scenario": "baseline"}
     asyncio.run(repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES))
+    probe_client = httpx.AsyncClient(transport=httpx.MockTransport(_e2e_mock_transport))
+    url_validator = OutboundSourceUrlValidator(
+        http_client=probe_client,
+        host_resolver=_e2e_dns_resolver,
+    )
 
     app = create_app(
         settings=make_test_settings(env="development", dev_auto_login=False),
@@ -189,6 +225,7 @@ def build_e2e_app() -> object:
         news_fetchers={"rss": _DeterministicE2EFetcher(state)},
         news_curator=_DeterministicE2ECurator(),
         news_embedder=_DeterministicE2EEmbedder(state),
+        source_url_validator=url_validator,
     )
 
     test_router = APIRouter(prefix="/api/v1/test")

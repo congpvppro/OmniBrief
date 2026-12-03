@@ -5,12 +5,15 @@ import {
   MessageSquare,
   Newspaper,
   RefreshCw,
+  Rss,
 } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
 import type { OwnerSession } from "../../shared/api/types";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
 import { ArticleList } from "../news/ArticleList";
 import { ArticleReaderPane } from "../news/ArticleReaderPane";
+import { SourcesModal } from "../news/SourcesModal";
 import type { SyncRun } from "../news/types";
 import { useDailyBrief } from "../news/useDailyBrief";
 
@@ -63,6 +66,12 @@ export function WorkspaceShell({
     reload,
     syncNow,
   } = useDailyBrief();
+  const [isSourcesOpen, setSourcesOpen] = useState(false);
+  const sourcesButtonRef = useRef<HTMLButtonElement | null>(null);
+  const handleCloseSources = useCallback(() => {
+    setSourcesOpen(false);
+    sourcesButtonRef.current?.focus();
+  }, []);
 
   const todayIso = brief?.date || new Date().toISOString().slice(0, 10);
   const articleCount = brief?.total ?? 0;
@@ -217,19 +226,31 @@ export function WorkspaceShell({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void syncNow()}
-            disabled={isSyncing}
-            className="ob-btn ob-btn-primary"
-          >
-            <RefreshCw
-              size={15}
-              aria-hidden="true"
-              className={isSyncing ? "animate-spin" : undefined}
-            />
-            <span>{isSyncing ? "Syncing..." : "Sync Now"}</span>
-          </button>
+          <div className="flex items-center gap-2.5">
+            <button
+              ref={sourcesButtonRef}
+              type="button"
+              onClick={() => setSourcesOpen(true)}
+              className="ob-btn ob-btn-secondary"
+            >
+              <Rss size={15} aria-hidden="true" />
+              <span>Sources</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void syncNow()}
+              disabled={isSyncing}
+              className="ob-btn ob-btn-primary"
+            >
+              <RefreshCw
+                size={15}
+                aria-hidden="true"
+                className={isSyncing ? "animate-spin" : undefined}
+              />
+              <span>{isSyncing ? "Syncing..." : "Sync Now"}</span>
+            </button>
+          </div>
         </header>
 
         {combinedError && (
@@ -305,6 +326,11 @@ export function WorkspaceShell({
       <ArticleReaderPane
         article={selectedArticle}
         onClose={() => selectArticle(null)}
+      />
+
+      <SourcesModal
+        isOpen={isSourcesOpen}
+        onClose={handleCloseSources}
       />
     </div>
   );

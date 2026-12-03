@@ -52,3 +52,32 @@ export interface SyncRunEnvelope {
 export interface LatestSyncEnvelope {
   run: SyncRun | null;
 }
+
+export interface SourceItem {
+  id: string;
+  name: string;
+  source_type: string;
+  url: string;
+  category: string;
+  is_enabled: boolean;
+  is_custom: boolean;
+  last_fetched_at: string | null;
+}
+
+export interface SourceListResponse {
+  sources: SourceItem[];
+  total: number;
+}
+
+export interface CreateSourcePayload {
+  name: string;
+  url: string;
+  category?: string;
+}
+
+export interface UpdateSourcePayload {
+  name?: string;
+  url?: string;
+  category?: string;
+  is_enabled?: boolean;
+}

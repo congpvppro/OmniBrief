@@ -24,9 +24,10 @@ from app.modules.news.ports import (
     ArticleEmbedder,
     NewsRepository,
     SourceFetcher,
+    SourceUrlValidator,
 )
 from app.modules.news.repository import SqlNewsRepository
-from app.modules.news.service import NewsService
+from app.modules.news.service import NewsService, OutboundSourceUrlValidator
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ def build_container(
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
     news_curator: ArticleCurator | None = None,
     news_embedder: ArticleEmbedder | None = None,
+    source_url_validator: SourceUrlValidator | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -78,7 +80,12 @@ def build_container(
         resolved_repo = SqlNewsRepository(db_manager.session_factory)
 
     http_client: httpx.AsyncClient | None = None
-    if news_fetchers is None or news_curator is None or news_embedder is None:
+    if (
+        news_fetchers is None
+        or news_curator is None
+        or news_embedder is None
+        or source_url_validator is None
+    ):
         http_client = httpx.AsyncClient(follow_redirects=False)
 
     resolved_fetchers: Mapping[str, SourceFetcher]
@@ -118,6 +125,15 @@ def build_container(
         )
         resolved_embedder = NewsArticleEmbedder(client=embedding_client)
 
+    resolved_validator: SourceUrlValidator
+    if source_url_validator is not None:
+        resolved_validator = source_url_validator
+    else:
+        resolved_validator = OutboundSourceUrlValidator(
+            http_client=http_client,
+            timeout_seconds=settings.news_fetch_timeout_seconds,
+        )
+
     news_service = NewsService(
         repository=resolved_repo,
         fetchers=resolved_fetchers,
@@ -126,6 +142,7 @@ def build_container(
         llm_settings=resolved_llm,
         embedder=resolved_embedder,
         embedding_settings=resolved_embedding,
+        source_url_validator=resolved_validator,
     )
 
     return AppContainer(

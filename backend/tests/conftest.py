@@ -17,10 +17,12 @@ from app.modules.news.domain import (
     cosine_similarity,
     is_semantic_duplicate,
 )
+from app.modules.news.errors import DuplicateSourceUrlError
 from app.modules.news.ports import (
     ArticleRecord,
     IngestionRunRecord,
     NewArticleData,
+    NewSourceData,
     PersistArticlesResult,
     RecentArticleFingerprint,
     SourceRecord,
@@ -128,6 +130,57 @@ class InMemoryNewsRepository:
             self.sources[src.id] = src
             inserted += 1
         return inserted
+
+    async def list_sources(self) -> list[SourceRecord]:
+        return sorted(self.sources.values(), key=lambda src: (src.name.lower(), str(src.id)))
+
+    async def create_source(self, data: NewSourceData) -> SourceRecord:
+        if any(src.url == data.url for src in self.sources.values()):
+            raise DuplicateSourceUrlError("A Source with this URL already exists.")
+        created = SourceRecord(
+            id=uuid4(),
+            name=data.name,
+            source_type=data.source_type,
+            url=data.url,
+            category=data.category,
+            is_enabled=data.is_enabled,
+            config_json=dict(data.config_json),
+            last_fetched_at=None,
+        )
+        self.sources[created.id] = created
+        return created
+
+    async def update_source(
+        self,
+        *,
+        source_id: UUID,
+        name: str | None = None,
+        url: str | None = None,
+        category: str | None = None,
+        is_enabled: bool | None = None,
+    ) -> SourceRecord | None:
+        current = self.sources.get(source_id)
+        if current is None:
+            return None
+        if url is not None and any(
+            src.url == url and src.id != source_id for src in self.sources.values()
+        ):
+            raise DuplicateSourceUrlError("A Source with this URL already exists.")
+        updated = SourceRecord(
+            id=current.id,
+            name=name if name is not None else current.name,
+            source_type=current.source_type,
+            url=url if url is not None else current.url,
+            category=category if category is not None else current.category,
+            is_enabled=is_enabled if is_enabled is not None else current.is_enabled,
+            config_json=current.config_json,
+            last_fetched_at=current.last_fetched_at,
+        )
+        self.sources[source_id] = updated
+        return updated
+
+    async def delete_source(self, *, source_id: UUID) -> bool:
+        return self.sources.pop(source_id, None) is not None
 
     async def list_enabled_sources(
         self, *, source_types: Sequence[str] | None = None

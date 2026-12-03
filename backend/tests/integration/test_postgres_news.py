@@ -31,6 +31,7 @@ from app.modules.news.embeddings import (
 from app.modules.news.fetchers.rss import RssSourceFetcher
 from app.modules.news.ports import FetchedCandidate, SourceRecord
 from app.modules.news.public import NewsPublicFacade
+from app.modules.news.service import OutboundSourceUrlValidator
 from tests.conftest import DEFAULT_TEST_OWNER_ID, make_test_settings
 
 _TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
@@ -134,6 +135,10 @@ async def test_news_migrations_idempotent_seeding_and_sync_against_real_postgres
             embedding_settings=EmbeddingSettings(_env_file=None, api_key=None),
             news_fetchers={"rss": _SingleSourceFetcher()},
             news_curator=curator,
+            source_url_validator=OutboundSourceUrlValidator(
+                http_client=mock_http,
+                host_resolver=_public_dns,
+            ),
         )
 
         async with app.router.lifespan_context(app):
@@ -181,6 +186,45 @@ async def test_news_migrations_idempotent_seeding_and_sync_against_real_postgres
                 found = await facade.search_news(actor=actor, query="Postgres Real", limit=5)
                 assert len(found) == 1
                 assert len(DEFAULT_AI_RSS_SOURCES) == 16
+
+                # Verify Source Management CRUD + SSRF 422 + unique URL 409 on real PostgreSQL
+                bad_source = await cli.post(
+                    "/api/v1/news/sources",
+                    json={"name": "SSRF", "url": "http://169.254.169.254/latest/meta-data/"},
+                )
+                assert bad_source.status_code == 422
+                assert bad_source.json()["code"] == "UNSAFE_SOURCE_URL"
+
+                custom_resp = await cli.post(
+                    "/api/v1/news/sources",
+                    json={
+                        "name": "Postgres Custom Feed",
+                        "url": "https://custom-pg.example.com/rss.xml?utm_source=test",
+                        "category": "Custom RSS",
+                    },
+                )
+                assert custom_resp.status_code == 201
+                custom_id = custom_resp.json()["id"]
+
+                dup_resp = await cli.post(
+                    "/api/v1/news/sources",
+                    json={
+                        "name": "Duplicate Custom Feed",
+                        "url": "https://custom-pg.example.com/rss.xml",
+                    },
+                )
+                assert dup_resp.status_code == 409
+                assert dup_resp.json()["code"] == "DUPLICATE_SOURCE_URL"
+
+                toggle_resp = await cli.patch(
+                    f"/api/v1/news/sources/{custom_id}",
+                    json={"is_enabled": False},
+                )
+                assert toggle_resp.status_code == 200
+                assert toggle_resp.json()["is_enabled"] is False
+
+                del_resp = await cli.delete(f"/api/v1/news/sources/{custom_id}")
+                assert del_resp.status_code == 204
 
 
 def _pg_unit_vec(angle_deg: float, dims: int = 768) -> list[float]:

@@ -73,6 +73,8 @@ async def validate_outbound_url(
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
         raise UnsafeOutboundUrlError("Outbound URL must use http or https with a valid host.")
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeOutboundUrlError("Outbound URL must not embed user credentials.")
 
     hostname = parsed.hostname.lower().rstrip(".")
     if hostname in _BLOCKED_HOSTNAMES or hostname.endswith(_BLOCKED_SUFFIXES):
@@ -80,6 +82,9 @@ async def validate_outbound_url(
 
     if _is_ip_literal(hostname):
         if not is_public_ip_address(hostname):
+            raise UnsafeOutboundUrlError("Outbound URL targets a non-public IP literal.")
+    elif (legacy_ipv4 := _parse_legacy_ipv4_literal(hostname)) is not None:
+        if not is_public_ip_address(legacy_ipv4):
             raise UnsafeOutboundUrlError("Outbound URL targets a non-public IP literal.")
     else:
         resolver = host_resolver if host_resolver is not None else default_host_resolver
@@ -99,6 +104,15 @@ def _is_ip_literal(host: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _parse_legacy_ipv4_literal(host: str) -> str | None:
+    """Decode shorthand/decimal/hex/octal IPv4 hostnames (e.g. `127.1`, `2130706433`)."""
+    try:
+        packed = socket.inet_aton(host)
+    except OSError:
+        return None
+    return socket.inet_ntoa(packed)
 
 
 async def safe_http_get(
