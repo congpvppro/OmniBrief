@@ -6,7 +6,7 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from app.bootstrap import get_news_service
 from app.core.actor import ActorContext
@@ -14,10 +14,14 @@ from app.core.auth import get_verified_actor
 from app.modules.news.schemas import (
     ArticleDetailResponse,
     ArticleSummaryResponse,
+    CreateSourceRequest,
     DailyBriefResponse,
     LatestSyncRunEnvelope,
+    SourceListResponse,
+    SourceResponse,
     SyncRunEnvelope,
     SyncRunResponse,
+    UpdateSourceRequest,
 )
 from app.modules.news.service import NewsService
 
@@ -78,3 +82,66 @@ async def get_article_detail(
     """Return full sanitized detail and provenance for a curated Article."""
     article = await service.get_article_detail(actor=actor, article_id=article_id)
     return ArticleDetailResponse.from_detail_record(article)
+
+
+@router.get("/sources", response_model=SourceListResponse)
+async def list_sources(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+) -> SourceListResponse:
+    """List all configured AI News Sources."""
+    sources = await service.list_sources(actor=actor)
+    items = [SourceResponse.from_record(item) for item in sources]
+    return SourceListResponse(sources=items, total=len(items))
+
+
+@router.post(
+    "/sources",
+    response_model=SourceResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_source(
+    payload: CreateSourceRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+) -> SourceResponse:
+    """Register a custom RSS Source after strict outbound SSRF validation."""
+    created = await service.create_source(
+        actor=actor,
+        name=payload.name,
+        url=payload.url,
+        category=payload.category,
+        source_type=payload.source_type,
+        is_enabled=payload.is_enabled,
+    )
+    return SourceResponse.from_record(created)
+
+
+@router.patch("/sources/{source_id}", response_model=SourceResponse)
+async def update_source(
+    source_id: UUID,
+    payload: UpdateSourceRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+) -> SourceResponse:
+    """Enable/disable or edit an existing AI News Source."""
+    updated = await service.update_source(
+        actor=actor,
+        source_id=source_id,
+        name=payload.name,
+        url=payload.url,
+        category=payload.category,
+        is_enabled=payload.is_enabled,
+    )
+    return SourceResponse.from_record(updated)
+
+
+@router.delete("/sources/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_source(
+    source_id: UUID,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+) -> Response:
+    """Delete a configured AI News Source."""
+    await service.delete_source(actor=actor, source_id=source_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

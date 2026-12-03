@@ -15,9 +15,14 @@ from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseM
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
 from app.modules.news.curation import NewsCurationWorkflow
 from app.modules.news.fetchers.rss import RssSourceFetcher
-from app.modules.news.ports import ArticleCurator, NewsRepository, SourceFetcher
+from app.modules.news.ports import (
+    ArticleCurator,
+    NewsRepository,
+    SourceFetcher,
+    SourceUrlValidator,
+)
 from app.modules.news.repository import SqlNewsRepository
-from app.modules.news.service import NewsService
+from app.modules.news.service import NewsService, OutboundSourceUrlValidator
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,7 @@ def build_container(
     news_repository: NewsRepository | None = None,
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
     news_curator: ArticleCurator | None = None,
+    source_url_validator: SourceUrlValidator | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -93,12 +99,22 @@ def build_container(
             long_summary_min_score=resolved_llm.long_summary_min_score,
         )
 
+    resolved_validator: SourceUrlValidator
+    if source_url_validator is not None:
+        resolved_validator = source_url_validator
+    else:
+        resolved_validator = OutboundSourceUrlValidator(
+            http_client=http_client,
+            timeout_seconds=settings.news_fetch_timeout_seconds,
+        )
+
     news_service = NewsService(
         repository=resolved_repo,
         fetchers=resolved_fetchers,
         curator=resolved_curator,
         settings=settings,
         llm_settings=resolved_llm,
+        source_url_validator=resolved_validator,
     )
 
     return AppContainer(

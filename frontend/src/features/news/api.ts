@@ -1,10 +1,14 @@
 import { apiRequest } from "../../shared/api/client";
 import type {
   ArticleSummary,
+  CreateSourcePayload,
   DailyBriefResponse,
   LatestSyncEnvelope,
+  SourceItem,
+  SourceListResponse,
   SyncRun,
   SyncRunEnvelope,
+  UpdateSourcePayload,
 } from "./types";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -101,4 +105,72 @@ export async function fetchLatestSyncRun(signal?: AbortSignal): Promise<LatestSy
 
 export async function triggerManualSync(): Promise<SyncRunEnvelope> {
   return apiRequest("/api/v1/news/sync", { method: "POST" }, parseSyncRunEnvelope);
+}
+
+function parseSourceItem(raw: unknown): SourceItem {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    typeof raw.name !== "string" ||
+    typeof raw.url !== "string"
+  ) {
+    throw new Error("Invalid Source contract returned by API.");
+  }
+  return {
+    id: raw.id,
+    name: raw.name,
+    source_type: typeof raw.source_type === "string" ? raw.source_type : "rss",
+    url: raw.url,
+    category: typeof raw.category === "string" ? raw.category : "Custom RSS",
+    is_enabled: typeof raw.is_enabled === "boolean" ? raw.is_enabled : true,
+    is_custom: typeof raw.is_custom === "boolean" ? raw.is_custom : false,
+    last_fetched_at: typeof raw.last_fetched_at === "string" ? raw.last_fetched_at : null,
+  };
+}
+
+function parseSourceListResponse(payload: unknown): SourceListResponse {
+  if (!isRecord(payload) || !Array.isArray(payload.sources)) {
+    throw new Error("Invalid SourceList contract returned by API.");
+  }
+  return {
+    sources: payload.sources.map(parseSourceItem),
+    total: typeof payload.total === "number" ? payload.total : payload.sources.length,
+  };
+}
+
+export async function fetchSources(signal?: AbortSignal): Promise<SourceListResponse> {
+  return apiRequest("/api/v1/news/sources", { method: "GET", signal }, parseSourceListResponse);
+}
+
+export async function createSource(payload: CreateSourcePayload): Promise<SourceItem> {
+  return apiRequest(
+    "/api/v1/news/sources",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    parseSourceItem,
+  );
+}
+
+export async function updateSource(
+  sourceId: string,
+  payload: UpdateSourcePayload,
+): Promise<SourceItem> {
+  return apiRequest(
+    `/api/v1/news/sources/${encodeURIComponent(sourceId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    },
+    parseSourceItem,
+  );
+}
+
+export async function deleteSource(sourceId: string): Promise<void> {
+  await apiRequest(
+    `/api/v1/news/sources/${encodeURIComponent(sourceId)}`,
+    { method: "DELETE" },
+    () => undefined,
+  );
 }

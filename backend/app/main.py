@@ -21,7 +21,12 @@ from app.core.logging import configure_logging, log_event
 from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
 from app.modules.health.router import router as health_router
-from app.modules.news.ports import ArticleCurator, NewsRepository, SourceFetcher
+from app.modules.news.ports import (
+    ArticleCurator,
+    NewsRepository,
+    SourceFetcher,
+    SourceUrlValidator,
+)
 from app.modules.news.router import router as news_router
 
 logger = logging.getLogger("omnibrief.main")
@@ -35,6 +40,7 @@ def create_app(
     news_repository: NewsRepository | None = None,
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
     news_curator: ArticleCurator | None = None,
+    source_url_validator: SourceUrlValidator | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -49,6 +55,7 @@ def create_app(
             news_repository=news_repository,
             news_fetchers=news_fetchers,
             news_curator=news_curator,
+            source_url_validator=source_url_validator,
         )
         app.state.container = container
         if container.db_manager is not None:

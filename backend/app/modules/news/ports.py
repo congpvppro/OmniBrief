@@ -30,6 +30,18 @@ class SourceRecord:
 
 
 @dataclass(frozen=True)
+class NewSourceData:
+    """Validated custom Source payload ready for persistence."""
+
+    name: str
+    source_type: SourceType
+    url: str
+    category: str
+    is_enabled: bool = True
+    config_json: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class FetchedCandidate:
     """Normalized, HTML-sanitized candidate produced by a lightweight SourceFetcher."""
 
@@ -158,10 +170,32 @@ class ArticleCurator(Protocol):
     async def curate(self, candidate: CurationInput) -> CurationResult: ...
 
 
+class SourceUrlValidator(Protocol):
+    """Port validating outbound Source URLs (including redirect targets) against SSRF."""
+
+    async def validate(self, raw_url: str) -> str: ...
+
+
 class NewsRepository(Protocol):
     """Persistence port owned by `news` application services."""
 
     async def seed_default_sources(self, seeds: Sequence[DefaultSourceSeed]) -> int: ...
+
+    async def list_sources(self) -> list[SourceRecord]: ...
+
+    async def create_source(self, data: NewSourceData) -> SourceRecord: ...
+
+    async def update_source(
+        self,
+        *,
+        source_id: UUID,
+        name: str | None = None,
+        url: str | None = None,
+        category: str | None = None,
+        is_enabled: bool | None = None,
+    ) -> SourceRecord | None: ...
+
+    async def delete_source(self, *, source_id: UUID) -> bool: ...
 
     async def list_enabled_sources(
         self, *, source_types: Sequence[str] | None = None

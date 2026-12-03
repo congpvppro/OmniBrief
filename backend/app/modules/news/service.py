@@ -9,16 +9,25 @@ from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from app.core.actor import ActorContext
 from app.core.config import LlmSettings, Settings
 from app.core.errors import LlmNotConfiguredError, LlmUpstreamError
 from app.core.logging import log_event
+from app.infrastructure.http_safety import (
+    HostResolver,
+    UnsafeOutboundUrlError,
+    safe_http_get,
+    validate_outbound_url,
+)
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
+    canonicalize_url,
     hamming_distance,
     is_within_freshness_window,
 )
-from app.modules.news.errors import ArticleNotFoundError
+from app.modules.news.errors import ArticleNotFoundError, SourceNotFoundError, UnsafeSourceUrlError
 from app.modules.news.ports import (
     ArticleCurator,
     ArticleRecord,
@@ -26,12 +35,48 @@ from app.modules.news.ports import (
     FetchedCandidate,
     IngestionRunRecord,
     NewArticleData,
+    NewSourceData,
     NewsRepository,
     SourceFetcher,
+    SourceRecord,
+    SourceType,
+    SourceUrlValidator,
     SyncTriggerType,
 )
 
 logger = logging.getLogger("omnibrief.news.service")
+
+
+class OutboundSourceUrlValidator:
+    """Validate custom Source URLs against SSRF before persistence, including redirect hops."""
+
+    def __init__(
+        self,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        host_resolver: HostResolver | None = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        self._http_client = http_client
+        self._host_resolver = host_resolver
+        self._timeout_seconds = timeout_seconds
+
+    async def validate(self, raw_url: str) -> str:
+        checked = await validate_outbound_url(raw_url, host_resolver=self._host_resolver)
+        if self._http_client is not None:
+            try:
+                await safe_http_get(
+                    self._http_client,
+                    checked,
+                    timeout_seconds=self._timeout_seconds,
+                    headers={"User-Agent": "OmniBrief/0.1 (+https://omnibrief.local)"},
+                    host_resolver=self._host_resolver,
+                )
+            except httpx.HTTPError:
+                # Initial URL already passed scheme/host/DNS validation; transient upstream
+                # failures are handled during sync while SSRF redirect hops raise above.
+                pass
+        return checked
 
 
 class NewsService:
@@ -45,16 +90,114 @@ class NewsService:
         curator: ArticleCurator,
         settings: Settings,
         llm_settings: LlmSettings,
+        source_url_validator: SourceUrlValidator | None = None,
     ) -> None:
         self._repository = repository
         self._fetchers = dict(fetchers)
         self._curator = curator
         self._settings = settings
         self._llm_settings = llm_settings
+        self._source_url_validator = (
+            source_url_validator
+            if source_url_validator is not None
+            else OutboundSourceUrlValidator()
+        )
 
     async def seed_default_sources(self) -> int:
         """Populate pre-selected curated AI RSS sources idempotently."""
         return await self._repository.seed_default_sources(DEFAULT_AI_RSS_SOURCES)
+
+    async def list_sources(self, *, actor: ActorContext) -> list[SourceRecord]:
+        """List all configured AI News Sources."""
+        _ = actor
+        return await self._repository.list_sources()
+
+    async def create_source(
+        self,
+        *,
+        actor: ActorContext,
+        name: str,
+        url: str,
+        category: str = "Custom RSS",
+        source_type: SourceType = "rss",
+        is_enabled: bool = True,
+    ) -> SourceRecord:
+        """Validate custom Source URL against SSRF, canonicalize it, and persist."""
+        canonical_url = await self._validate_and_canonicalize_source_url(url)
+        created = await self._repository.create_source(
+            NewSourceData(
+                name=name.strip(),
+                source_type=source_type,
+                url=canonical_url,
+                category=category.strip() or "Custom RSS",
+                is_enabled=is_enabled,
+                config_json={"origin": "custom"},
+            )
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "news_source_created",
+            actor_id=str(actor.user_id),
+            source_id=str(created.id),
+            source_type=created.source_type,
+        )
+        return created
+
+    async def update_source(
+        self,
+        *,
+        actor: ActorContext,
+        source_id: UUID,
+        name: str | None = None,
+        url: str | None = None,
+        category: str | None = None,
+        is_enabled: bool | None = None,
+    ) -> SourceRecord:
+        """Update a Source's state or metadata, re-validating any updated URL against SSRF."""
+        canonical_url: str | None = None
+        if url is not None:
+            canonical_url = await self._validate_and_canonicalize_source_url(url)
+
+        updated = await self._repository.update_source(
+            source_id=source_id,
+            name=name.strip() if name is not None else None,
+            url=canonical_url,
+            category=category.strip() if category is not None else None,
+            is_enabled=is_enabled,
+        )
+        if updated is None:
+            raise SourceNotFoundError("The requested Source does not exist.")
+        log_event(
+            logger,
+            logging.INFO,
+            "news_source_updated",
+            actor_id=str(actor.user_id),
+            source_id=str(updated.id),
+            is_enabled=updated.is_enabled,
+        )
+        return updated
+
+    async def delete_source(self, *, actor: ActorContext, source_id: UUID) -> None:
+        """Delete a configured Source while preserving previously curated Articles."""
+        deleted = await self._repository.delete_source(source_id=source_id)
+        if not deleted:
+            raise SourceNotFoundError("The requested Source does not exist.")
+        log_event(
+            logger,
+            logging.INFO,
+            "news_source_deleted",
+            actor_id=str(actor.user_id),
+            source_id=str(source_id),
+        )
+
+    async def _validate_and_canonicalize_source_url(self, raw_url: str) -> str:
+        cleaned = raw_url.strip()
+        try:
+            await self._source_url_validator.validate(cleaned)
+            return canonicalize_url(cleaned)
+        except (UnsafeOutboundUrlError, ValueError) as exc:
+            raise UnsafeSourceUrlError(str(exc)) from exc
 
     async def sync_sources(
         self,

@@ -97,10 +97,11 @@ def canonicalize_url(raw_url: str) -> str:
         raise ValueError("URL must use http or https scheme with a valid host")
 
     hostname = (parsed.hostname or "").lower()
+    formatted_host = f"[{hostname}]" if ":" in hostname else hostname
     port = parsed.port
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
-    netloc = f"{hostname}:{port}" if port is not None else hostname
+    netloc = f"{formatted_host}:{port}" if port is not None else formatted_host
 
     path = parsed.path or "/"
     if path != "/" and path.endswith("/"):
