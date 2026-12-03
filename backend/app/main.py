@@ -12,7 +12,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.bootstrap import build_container
 from app.core.config import LlmSettings, Settings
-from app.core.errors import TraceIdMiddleware, register_exception_handlers
+from app.core.errors import (
+    DatabaseUnavailableError,
+    TraceIdMiddleware,
+    register_exception_handlers,
+)
 from app.core.logging import configure_logging, log_event
 from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
@@ -57,7 +61,7 @@ def create_app(
                         "news_default_sources_seeded",
                         inserted_count=inserted,
                     )
-            except (SQLAlchemyError, OSError) as exc:
+            except (DatabaseUnavailableError, SQLAlchemyError, OSError) as exc:
                 log_event(
                     logger,
                     logging.WARNING,
