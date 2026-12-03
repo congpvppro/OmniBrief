@@ -5,22 +5,29 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.errors import DatabaseUnavailableError, database_error_detail
 from app.core.logging import log_event
-from app.modules.news.domain import DefaultSourceSeed, canonicalize_url
+from app.modules.news.domain import (
+    SEMANTIC_DEDUP_OVERALL_THRESHOLD,
+    SEMANTIC_DEDUP_RECENT_HOURS,
+    SEMANTIC_DEDUP_RECENT_THRESHOLD,
+    DefaultSourceSeed,
+    canonicalize_url,
+)
 from app.modules.news.models import IngestionRunModel, NewsArticleModel, SourceModel
 from app.modules.news.ports import (
     ArticleRecord,
     IngestionRunRecord,
     NewArticleData,
+    PersistArticlesResult,
     RecentArticleFingerprint,
     SourceRecord,
     SyncTriggerType,
@@ -261,41 +268,61 @@ class SqlNewsRepository:
         articles: Sequence[NewArticleData],
         touched_source_ids: Sequence[UUID],
         fetched_at: datetime,
-    ) -> list[ArticleRecord]:
+    ) -> PersistArticlesResult:
         inserted: list[ArticleRecord] = []
+        merged_count = 0
         async with self._session_scope(write=True) as session:
-            if articles:
-                rows = [
-                    {
-                        "id": uuid4(),
-                        "source_id": item.source_id,
-                        "source_type": item.source_type,
-                        "source_name": item.source_name,
-                        "canonical_url": item.canonical_url,
-                        "url_hash": item.url_hash,
-                        "simhash": item.simhash,
-                        "title": item.title,
-                        "raw_content": item.raw_content,
-                        "summary": item.summary,
-                        "long_summary": item.long_summary,
-                        "tags": list(item.tags),
-                        "importance_score": item.importance_score,
-                        "signal_heat_count": 1,
-                        "related_sources_json": [],
-                        "metadata_json": dict(item.metadata_json),
-                        "published_at": item.published_at,
-                        "fetched_at": item.fetched_at,
-                    }
-                    for item in articles
-                ]
+            for item in articles:
+                if item.embedding is not None:
+                    matched_id = await self._find_semantic_match_id(
+                        session,
+                        embedding=list(item.embedding),
+                        candidate_fetched_at=item.fetched_at,
+                    )
+                    if matched_id is not None:
+                        merged_record, did_merge = await self._merge_signal_heat(
+                            session,
+                            primary_id=matched_id,
+                            sibling=item,
+                        )
+                        if merged_record is not None:
+                            inserted = [
+                                merged_record if rec.id == merged_record.id else rec
+                                for rec in inserted
+                            ]
+                        if did_merge:
+                            merged_count += 1
+                        continue
+
                 stmt = (
                     pg_insert(NewsArticleModel)
-                    .values(rows)
+                    .values(
+                        id=uuid4(),
+                        source_id=item.source_id,
+                        source_type=item.source_type,
+                        source_name=item.source_name,
+                        canonical_url=item.canonical_url,
+                        url_hash=item.url_hash,
+                        simhash=item.simhash,
+                        title=item.title,
+                        raw_content=item.raw_content,
+                        summary=item.summary,
+                        long_summary=item.long_summary,
+                        tags=list(item.tags),
+                        importance_score=item.importance_score,
+                        signal_heat_count=1,
+                        related_sources_json=[],
+                        metadata_json=dict(item.metadata_json),
+                        embedding=list(item.embedding) if item.embedding is not None else None,
+                        published_at=item.published_at,
+                        fetched_at=item.fetched_at,
+                    )
                     .on_conflict_do_nothing(index_elements=[NewsArticleModel.url_hash])
                     .returning(NewsArticleModel)
                 )
-                inserted_models = (await session.execute(stmt)).scalars().all()
-                inserted = [_to_article_record(row) for row in inserted_models]
+                row = (await session.execute(stmt)).scalar_one_or_none()
+                if row is not None:
+                    inserted.append(_to_article_record(row))
 
             if touched_source_ids:
                 await session.execute(
@@ -303,7 +330,78 @@ class SqlNewsRepository:
                     .where(SourceModel.id.in_(list(touched_source_ids)))
                     .values(last_fetched_at=fetched_at, updated_at=fetched_at)
                 )
-        return inserted
+        return PersistArticlesResult(inserted=inserted, merged_count=merged_count)
+
+    async def _find_semantic_match_id(
+        self,
+        session: AsyncSession,
+        *,
+        embedding: list[float],
+        candidate_fetched_at: datetime,
+    ) -> UUID | None:
+        recent_cutoff = candidate_fetched_at - timedelta(hours=SEMANTIC_DEDUP_RECENT_HOURS)
+        distance = NewsArticleModel.embedding.cosine_distance(embedding)
+        similarity = 1.0 - distance
+        tolerance = 1e-6
+        stmt = (
+            select(NewsArticleModel.id)
+            .where(
+                NewsArticleModel.embedding.is_not(None),
+                or_(
+                    similarity >= SEMANTIC_DEDUP_OVERALL_THRESHOLD - tolerance,
+                    and_(
+                        NewsArticleModel.published_at >= recent_cutoff,
+                        similarity >= SEMANTIC_DEDUP_RECENT_THRESHOLD - tolerance,
+                    ),
+                ),
+            )
+            .order_by(distance.asc())
+            .limit(1)
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    async def _merge_signal_heat(
+        self,
+        session: AsyncSession,
+        *,
+        primary_id: UUID,
+        sibling: NewArticleData,
+    ) -> tuple[ArticleRecord | None, bool]:
+        locked_row = (
+            await session.execute(
+                select(NewsArticleModel).where(NewsArticleModel.id == primary_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if locked_row is None:
+            return None, False
+
+        existing_urls = {locked_row.canonical_url}
+        existing_urls.update(
+            entry.get("canonical_url", "") for entry in locked_row.related_sources_json
+        )
+        if sibling.canonical_url in existing_urls:
+            return _to_article_record(locked_row), False
+
+        sibling_entry = {
+            "source_name": sibling.source_name,
+            "source_type": sibling.source_type,
+            "canonical_url": sibling.canonical_url,
+            "title": sibling.title,
+        }
+        updated_related = [*locked_row.related_sources_json, sibling_entry]
+        updated_row = (
+            await session.execute(
+                update(NewsArticleModel)
+                .where(NewsArticleModel.id == primary_id)
+                .values(
+                    signal_heat_count=NewsArticleModel.signal_heat_count + 1,
+                    related_sources_json=updated_related,
+                )
+                .returning(NewsArticleModel)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+        return _to_article_record(updated_row), True
 
     async def get_latest_ingestion_run(self) -> IngestionRunRecord | None:
         stmt = select(IngestionRunModel).order_by(IngestionRunModel.started_at.desc()).limit(1)
@@ -328,6 +426,7 @@ class SqlNewsRepository:
             .where(*window_filter)
             .order_by(
                 NewsArticleModel.importance_score.desc(),
+                NewsArticleModel.signal_heat_count.desc(),
                 NewsArticleModel.published_at.desc(),
             )
             .limit(limit)
@@ -358,6 +457,7 @@ class SqlNewsRepository:
             )
             .order_by(
                 NewsArticleModel.importance_score.desc(),
+                NewsArticleModel.signal_heat_count.desc(),
                 NewsArticleModel.published_at.desc(),
             )
             .limit(limit)
@@ -372,6 +472,7 @@ class SqlNewsRepository:
             .where(NewsArticleModel.source_type == "github_trending")
             .order_by(
                 NewsArticleModel.importance_score.desc(),
+                NewsArticleModel.signal_heat_count.desc(),
                 NewsArticleModel.published_at.desc(),
             )
             .limit(limit)

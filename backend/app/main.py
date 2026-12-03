@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.bootstrap import build_container
-from app.core.config import LlmSettings, Settings
+from app.core.config import EmbeddingSettings, LlmSettings, Settings
 from app.core.errors import (
     DatabaseUnavailableError,
     TraceIdMiddleware,
@@ -21,7 +21,12 @@ from app.core.logging import configure_logging, log_event
 from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
 from app.modules.health.router import router as health_router
-from app.modules.news.ports import ArticleCurator, NewsRepository, SourceFetcher
+from app.modules.news.ports import (
+    ArticleCurator,
+    ArticleEmbedder,
+    NewsRepository,
+    SourceFetcher,
+)
 from app.modules.news.router import router as news_router
 
 logger = logging.getLogger("omnibrief.main")
@@ -31,10 +36,12 @@ def create_app(
     *,
     settings: Settings | None = None,
     llm_settings: LlmSettings | None = None,
+    embedding_settings: EmbeddingSettings | None = None,
     db_health: DatabaseHealthChecker | None = None,
     news_repository: NewsRepository | None = None,
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
     news_curator: ArticleCurator | None = None,
+    news_embedder: ArticleEmbedder | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -45,10 +52,12 @@ def create_app(
         container = build_container(
             settings=resolved_settings,
             llm_settings=llm_settings,
+            embedding_settings=embedding_settings,
             db_health=db_health,
             news_repository=news_repository,
             news_fetchers=news_fetchers,
             news_curator=news_curator,
+            news_embedder=news_embedder,
         )
         app.state.container = container
         if container.db_manager is not None:

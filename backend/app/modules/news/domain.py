@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+SEMANTIC_DEDUP_OVERALL_THRESHOLD = 0.85
+SEMANTIC_DEDUP_RECENT_THRESHOLD = 0.80
+SEMANTIC_DEDUP_RECENT_HOURS = 24
+ARTICLE_EMBEDDING_DIMENSIONS = 768
 
 _TRACKING_PARAM_PREFIXES = ("utm_",)
 _TRACKING_PARAM_NAMES = frozenset(
@@ -252,3 +259,43 @@ def is_within_freshness_window(
     now_utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
     cutoff = now_utc - timedelta(hours=freshness_hours)
     return published_utc >= cutoff
+
+
+def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+    """Compute cosine similarity in [-1.0, 1.0] between two equal-length float vectors."""
+    if len(left) != len(right) or not left:
+        return 0.0
+    dot = 0.0
+    norm_left = 0.0
+    norm_right = 0.0
+    for lv, rv in zip(left, right, strict=True):
+        dot += lv * rv
+        norm_left += lv * lv
+        norm_right += rv * rv
+    if norm_left <= 0.0 or norm_right <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(norm_left) * math.sqrt(norm_right))
+
+
+def is_semantic_duplicate(
+    similarity: float,
+    *,
+    candidate_fetched_at: datetime,
+    existing_published_at: datetime,
+) -> bool:
+    """Apply Stage 2 cosine thresholds: >=0.85 overall or >=0.80 within 24 hours."""
+    tolerance = 1e-6
+    if similarity >= SEMANTIC_DEDUP_OVERALL_THRESHOLD - tolerance:
+        return True
+    fetched_utc = (
+        candidate_fetched_at.replace(tzinfo=UTC)
+        if candidate_fetched_at.tzinfo is None
+        else candidate_fetched_at.astimezone(UTC)
+    )
+    published_utc = (
+        existing_published_at.replace(tzinfo=UTC)
+        if existing_published_at.tzinfo is None
+        else existing_published_at.astimezone(UTC)
+    )
+    within_24h = published_utc >= fetched_utc - timedelta(hours=SEMANTIC_DEDUP_RECENT_HOURS)
+    return within_24h and similarity >= SEMANTIC_DEDUP_RECENT_THRESHOLD - tolerance

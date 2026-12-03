@@ -117,3 +117,29 @@ class LlmSettings(BaseSettings):
         if isinstance(value, str) and value.strip() == "":
             return None
         return value
+
+
+class EmbeddingSettings(BaseSettings):
+    """OpenAI-compatible embedding provider settings bound to `EMBEDDING_*` variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="EMBEDDING_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    api_key: SecretStr | None = None
+    model: str = "gemini-embedding-001"
+    dimensions: int = Field(default=768, ge=1, le=4096)
+    timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    max_concurrency: int = Field(default=4, ge=1, le=16)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_secret_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value

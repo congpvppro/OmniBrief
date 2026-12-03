@@ -1,3 +1,4 @@
+import { Flame } from "lucide-react";
 import type { ArticleSummary } from "./types";
 
 interface ArticleListProps {
@@ -24,6 +25,7 @@ export function ArticleList({
       {articles.map((article) => {
         const isSelected = article.id === selectedArticleId;
         const isHighSignal = article.importance_score >= 7;
+        const additionalSources = Math.max(0, article.signal_heat_count - 1);
 
         return (
           <li key={article.id}>
@@ -45,16 +47,35 @@ export function ArticleList({
                   {article.source_name} · {formatPublishedClock(article.published_at)}
                 </span>
 
-                <span
-                  className="font-mono-tech text-[13px] font-medium px-2 py-0.5 rounded border shrink-0"
-                  style={{
-                    backgroundColor: isHighSignal ? "var(--accent-soft)" : "var(--bg-canvas)",
-                    borderColor: isHighSignal ? "var(--accent)" : "var(--border-hairline)",
-                    color: isHighSignal ? "var(--accent)" : "var(--ink-secondary)",
-                  }}
-                >
-                  {article.importance_score}/10
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {additionalSources > 0 && (
+                    <span
+                      title={`Signal Heat: covered by ${article.signal_heat_count} sources`}
+                      className="inline-flex items-center gap-1 font-mono-tech text-[13px] font-medium px-2 py-0.5 rounded border"
+                      style={{
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--accent)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      <Flame size={13} aria-hidden="true" />
+                      <span>
+                        +{additionalSources} {additionalSources === 1 ? "source" : "sources"}
+                      </span>
+                    </span>
+                  )}
+
+                  <span
+                    className="font-mono-tech text-[13px] font-medium px-2 py-0.5 rounded border"
+                    style={{
+                      backgroundColor: isHighSignal ? "var(--accent-soft)" : "var(--bg-canvas)",
+                      borderColor: isHighSignal ? "var(--accent)" : "var(--border-hairline)",
+                      color: isHighSignal ? "var(--accent)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    {article.importance_score}/10
+                  </span>
+                </div>
               </div>
 
               <h2

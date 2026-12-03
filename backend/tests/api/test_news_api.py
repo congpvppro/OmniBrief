@@ -32,6 +32,7 @@ from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
     FakeDatabaseHealthChecker,
     InMemoryNewsRepository,
+    make_test_embedding_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -218,6 +219,7 @@ async def test_sync_deduplicates_before_llm_curates_and_serves_ranked_daily_brie
     app = create_app(
         settings=make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(api_key=None),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={"rss": FakeRssFetcher(candidates)},

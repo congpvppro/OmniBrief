@@ -10,12 +10,21 @@ import httpx
 from fastapi import Request
 
 from app.core.auth import OwnerAuthService
-from app.core.config import LlmSettings, Settings
+from app.core.config import EmbeddingSettings, LlmSettings, Settings
 from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseManager
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
 from app.modules.news.curation import NewsCurationWorkflow
+from app.modules.news.embeddings import (
+    NewsArticleEmbedder,
+    OpenAICompatibleEmbeddingClient,
+)
 from app.modules.news.fetchers.rss import RssSourceFetcher
-from app.modules.news.ports import ArticleCurator, NewsRepository, SourceFetcher
+from app.modules.news.ports import (
+    ArticleCurator,
+    ArticleEmbedder,
+    NewsRepository,
+    SourceFetcher,
+)
 from app.modules.news.repository import SqlNewsRepository
 from app.modules.news.service import NewsService
 
@@ -36,14 +45,19 @@ def build_container(
     *,
     settings: Settings,
     llm_settings: LlmSettings | None = None,
+    embedding_settings: EmbeddingSettings | None = None,
     db_health: DatabaseHealthChecker | None = None,
     news_repository: NewsRepository | None = None,
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
     news_curator: ArticleCurator | None = None,
+    news_embedder: ArticleEmbedder | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
     resolved_llm = llm_settings if llm_settings is not None else LlmSettings()
+    resolved_embedding = (
+        embedding_settings if embedding_settings is not None else EmbeddingSettings()
+    )
 
     db_manager: DatabaseManager | None = None
     if db_health is None or news_repository is None:
@@ -64,7 +78,7 @@ def build_container(
         resolved_repo = SqlNewsRepository(db_manager.session_factory)
 
     http_client: httpx.AsyncClient | None = None
-    if news_fetchers is None or news_curator is None:
+    if news_fetchers is None or news_curator is None or news_embedder is None:
         http_client = httpx.AsyncClient(follow_redirects=False)
 
     resolved_fetchers: Mapping[str, SourceFetcher]
@@ -93,12 +107,25 @@ def build_container(
             long_summary_min_score=resolved_llm.long_summary_min_score,
         )
 
+    resolved_embedder: ArticleEmbedder
+    if news_embedder is not None:
+        resolved_embedder = news_embedder
+    else:
+        assert http_client is not None
+        embedding_client = OpenAICompatibleEmbeddingClient(
+            settings=resolved_embedding,
+            http_client=http_client,
+        )
+        resolved_embedder = NewsArticleEmbedder(client=embedding_client)
+
     news_service = NewsService(
         repository=resolved_repo,
         fetchers=resolved_fetchers,
         curator=resolved_curator,
         settings=settings,
         llm_settings=resolved_llm,
+        embedder=resolved_embedder,
+        embedding_settings=resolved_embedding,
     )
 
     return AppContainer(
