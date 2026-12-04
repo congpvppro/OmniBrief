@@ -25,6 +25,7 @@ from app.modules.news.ports import CurationInput, CurationResult, FetchedCandida
 from tests.conftest import (
     FakeDatabaseHealthChecker,
     InMemoryNewsRepository,
+    make_test_embedding_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -115,6 +116,7 @@ async def test_sources_routes_require_owner_auth() -> None:
         app = create_app(
             settings=make_test_settings(),
             llm_settings=make_test_llm_settings(),
+            embedding_settings=make_test_embedding_settings(),
             db_health=FakeDatabaseHealthChecker(),
             news_repository=repo,
             news_fetchers={"rss": _PerSourceFetcher()},
@@ -167,6 +169,7 @@ async def test_create_and_update_source_reject_ssrf_urls_with_422(unsafe_url: st
         app = create_app(
             settings=make_test_settings(),
             llm_settings=make_test_llm_settings(),
+            embedding_settings=make_test_embedding_settings(),
             db_health=FakeDatabaseHealthChecker(),
             news_repository=repo,
             news_fetchers={"rss": _PerSourceFetcher()},
@@ -219,6 +222,7 @@ async def test_source_crud_duplicate_url_409_and_sync_effect() -> None:
         app = create_app(
             settings=make_test_settings(),
             llm_settings=make_test_llm_settings(),
+            embedding_settings=make_test_embedding_settings(),
             db_health=FakeDatabaseHealthChecker(),
             news_repository=repo,
             news_fetchers={"rss": _PerSourceFetcher()},

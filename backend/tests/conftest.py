@@ -74,12 +74,18 @@ def make_test_llm_settings(**overrides: object) -> LlmSettings:
     return LlmSettings(**defaults)  # type: ignore[arg-type]
 
 
-def make_test_embedding_settings(**overrides: object) -> EmbeddingSettings:
+def make_test_embedding_settings(
+    api_key: str | SecretStr | None = None,
+    **overrides: object,
+) -> EmbeddingSettings:
     """Build deterministic EmbeddingSettings without reading `.env`."""
+    resolved_key = (
+        api_key if isinstance(api_key, SecretStr) or api_key is None else SecretStr(api_key)
+    )
     defaults: dict[str, object] = {
         "_env_file": None,
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "api_key": SecretStr("emb_test_key"),
+        "api_key": resolved_key,
         "model": "gemini-embedding-001",
         "dimensions": 768,
     }

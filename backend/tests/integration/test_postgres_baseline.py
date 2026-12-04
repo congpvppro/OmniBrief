@@ -13,7 +13,12 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
 from app.main import create_app
-from tests.conftest import DEFAULT_TEST_OWNER_ID, make_test_llm_settings, make_test_settings
+from tests.conftest import (
+    DEFAULT_TEST_OWNER_ID,
+    make_test_embedding_settings,
+    make_test_llm_settings,
+    make_test_settings,
+)
 
 _TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -38,7 +43,11 @@ async def test_alembic_baseline_readiness_and_auth_against_real_postgres() -> No
     await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
 
     settings = make_test_settings(database_url=SecretStr(async_url))
-    app = create_app(settings=settings, llm_settings=make_test_llm_settings())
+    app = create_app(
+        settings=settings,
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+    )
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(

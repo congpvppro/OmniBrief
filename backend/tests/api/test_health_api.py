@@ -9,6 +9,7 @@ from app.main import create_app
 from tests.conftest import (
     FakeDatabaseHealthChecker,
     InMemoryNewsRepository,
+    make_test_embedding_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -18,6 +19,7 @@ def _health_app(checker: FakeDatabaseHealthChecker) -> FastAPI:
     return create_app(
         settings=make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=checker,
         news_repository=InMemoryNewsRepository(),
         news_fetchers={},

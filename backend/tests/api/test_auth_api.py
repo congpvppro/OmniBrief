@@ -16,6 +16,7 @@ from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
     FakeDatabaseHealthChecker,
     InMemoryNewsRepository,
+    make_test_embedding_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -25,6 +26,7 @@ def _auth_app(settings: Settings | None = None) -> FastAPI:
     return create_app(
         settings=settings if settings is not None else make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=InMemoryNewsRepository(),
         news_fetchers={},

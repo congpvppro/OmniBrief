@@ -177,6 +177,7 @@ async def test_stale_running_run_is_recovered_while_fresh_running_run_blocks_ove
     app = create_app(
         settings=make_test_settings(news_sync_timeout_seconds=120.0),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={},
@@ -268,6 +269,7 @@ async def test_retention_purge_keeps_179_days_and_deletes_181_days_with_structur
     app = create_app(
         settings=make_test_settings(news_retention_days=180),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={},
@@ -317,6 +319,7 @@ async def test_sync_executes_180_day_retention_purge_automatically() -> None:
     app = create_app(
         settings=make_test_settings(news_retention_days=180),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={},

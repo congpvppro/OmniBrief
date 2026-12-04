@@ -14,7 +14,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.errors import DatabaseUnavailableError, database_error_detail
+from app.core.errors import AppError, DatabaseUnavailableError, database_error_detail
 from app.core.logging import log_event
 from app.modules.news.domain import (
     SEMANTIC_DEDUP_OVERALL_THRESHOLD,
@@ -115,6 +115,8 @@ class SqlNewsRepository:
                         yield session
                 else:
                     yield session
+        except (AppError, IntegrityError):
+            raise
         except (ConnectionError, TimeoutError, OSError, SQLAlchemyError) as exc:
             log_event(
                 logger,
@@ -365,6 +367,10 @@ class SqlNewsRepository:
                     error_type=type(exc).__name__,
                 )
                 raise DatabaseUnavailableError(database_error_detail(exc)) from exc
+            except BaseException:
+                if lock_session is not None and lock_held:
+                    await self._unlock_session_safely(lock_session)
+                raise
 
             if not lock_held:
                 await stack.aclose()
@@ -413,13 +419,20 @@ class SqlNewsRepository:
             asyncio.CancelledError,
         )
         try:
-            await asyncio.shield(self._unlock_session(lock_session))
-        except cleanup_errors:
+            await self._unlock_session(lock_session)
+        except cleanup_errors as exc:
+            cancelled_exc = exc if isinstance(exc, asyncio.CancelledError) else None
             try:
-                conn = await lock_session.connection()
-                await conn.invalidate()
+                await lock_session.invalidate()
+            except asyncio.CancelledError as inv_exc:
+                if cancelled_exc is None:
+                    cancelled_exc = inv_exc
             except (ConnectionError, TimeoutError, OSError, SQLAlchemyError):
                 pass
+            if cancelled_exc is exc:
+                raise
+            if cancelled_exc is not None:
+                raise cancelled_exc from exc
 
     @staticmethod
     async def _unlock_session(lock_session: AsyncSession) -> None:
@@ -726,11 +739,13 @@ class SqlNewsRepository:
         if source_id is not None:
             filters.append(NewsArticleModel.source_id == source_id)
         if category:
-            filters.append(
-                NewsArticleModel.source_id.in_(
-                    select(SourceModel.id).where(SourceModel.category == category)
-                )
+            source_category_match = NewsArticleModel.source_id.in_(
+                select(SourceModel.id).where(SourceModel.category == category)
             )
+            if category == "Other":
+                filters.append(or_(NewsArticleModel.source_id.is_(None), source_category_match))
+            else:
+                filters.append(source_category_match)
         if tag:
             normalized_tag = tag.strip().lower()
             if normalized_tag:

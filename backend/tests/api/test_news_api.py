@@ -100,6 +100,7 @@ async def test_news_routes_require_owner_auth() -> None:
     app = create_app(
         settings=make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={"rss": FakeRssFetcher([])},
@@ -312,6 +313,7 @@ async def test_sync_returns_503_when_llm_key_missing_and_seeding_is_idempotent()
     app = create_app(
         settings=make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={"rss": FakeRssFetcher([candidate])},
@@ -356,6 +358,7 @@ async def test_news_endpoints_return_503_database_unavailable_when_postgres_refu
     app = create_app(
         settings=make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=sql_repo,
         news_fetchers={"rss": FakeRssFetcher([])},
@@ -408,6 +411,7 @@ async def test_sqlalchemy_errors_map_to_503_problem_details_without_leaking_dsn(
     missing_table_app = create_app(
         settings=make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=_RaisingRepo(
             ProgrammingError("SELECT 1", {}, Exception("relation sources does not exist"))
@@ -418,6 +422,7 @@ async def test_sqlalchemy_errors_map_to_503_problem_details_without_leaking_dsn(
     operational_app = create_app(
         settings=make_test_settings(),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=_RaisingRepo(
             OperationalError("SELECT 1", {}, Exception("postgresql://u:secretpass@db/app"))
@@ -508,6 +513,7 @@ async def test_brief_dates_timezone_bucketing_and_validation() -> None:
     app = create_app(
         settings=make_test_settings(timezone="Asia/Ho_Chi_Minh"),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={},
@@ -646,6 +652,7 @@ async def test_brief_filters_bounds_and_article_detail_sanitization() -> None:
     app = create_app(
         settings=make_test_settings(timezone="Asia/Ho_Chi_Minh"),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=repo,
         news_fetchers={},
@@ -749,3 +756,90 @@ async def test_brief_filters_bounds_and_article_detail_sanitization() -> None:
                     "title": None,
                 }
             ]
+
+
+@pytest.mark.asyncio
+async def test_brief_other_category_includes_orphaned_articles_from_deleted_sources() -> None:
+    src_labs = SourceRecord(
+        id=uuid4(),
+        name="OpenAI News",
+        source_type="rss",
+        url="https://openai.com/news/rss.xml",
+        category="AI Labs",
+        is_enabled=True,
+        config_json={},
+        last_fetched_at=None,
+    )
+    repo = InMemoryNewsRepository([src_labs])
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+
+    active_article = ArticleRecord(
+        id=uuid4(),
+        source_id=src_labs.id,
+        source_type="rss",
+        source_name=src_labs.name,
+        canonical_url="https://openai.com/news/active-source",
+        url_hash=compute_url_hash("https://openai.com/news/active-source"),
+        simhash=101,
+        title="Active Source Article",
+        raw_content="Body active",
+        summary="Tóm tắt bài còn nguồn.",
+        long_summary=None,
+        tags=("llm",),
+        importance_score=8,
+        signal_heat_count=1,
+        related_sources_json=(),
+        metadata_json={},
+        published_at=now,
+        fetched_at=now,
+    )
+    orphaned_article = ArticleRecord(
+        id=uuid4(),
+        source_id=None,
+        source_type="rss",
+        source_name="Deleted Custom Feed",
+        canonical_url="https://deleted.example.com/orphaned-post",
+        url_hash=compute_url_hash("https://deleted.example.com/orphaned-post"),
+        simhash=202,
+        title="Orphaned Deleted-Source Article",
+        raw_content="Body orphaned",
+        summary="Tóm tắt bài từ nguồn đã xóa.",
+        long_summary=None,
+        tags=("custom",),
+        importance_score=7,
+        signal_heat_count=1,
+        related_sources_json=(),
+        metadata_json={},
+        published_at=now - timedelta(minutes=10),
+        fetched_at=now,
+    )
+    repo.articles[active_article.id] = active_article
+    repo.articles[orphaned_article.id] = orphaned_article
+
+    app = create_app(
+        settings=make_test_settings(timezone="Asia/Ho_Chi_Minh"),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo,
+        news_fetchers={},
+        news_curator=RecordingFakeCurator({}),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+
+            all_resp = await cli.get("/api/v1/news/brief", params={"date": "2026-12-03"})
+            assert all_resp.status_code == 200
+            assert set(all_resp.json()["facets"]["categories"]) == {"AI Labs", "Other"}
+
+            other_resp = await cli.get(
+                "/api/v1/news/brief",
+                params={"date": "2026-12-03", "category": "Other"},
+            )
+            assert other_resp.status_code == 200
+            assert other_resp.json()["total"] == 1
+            assert other_resp.json()["articles"][0]["id"] == str(orphaned_article.id)

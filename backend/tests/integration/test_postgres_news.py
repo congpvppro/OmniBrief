@@ -20,7 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.actor import ActorContext
-from app.core.config import EmbeddingSettings, LlmSettings
+from app.core.config import LlmSettings
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
 from app.main import create_app
 from app.modules.news.curation import NewsCurationWorkflow
@@ -41,7 +41,11 @@ from app.modules.news.fetchers.rss import RssSourceFetcher
 from app.modules.news.ports import FetchedCandidate, SourceRecord
 from app.modules.news.public import NewsPublicFacade
 from app.modules.news.service import OutboundSourceUrlValidator
-from tests.conftest import DEFAULT_TEST_OWNER_ID, make_test_settings
+from tests.conftest import (
+    DEFAULT_TEST_OWNER_ID,
+    make_test_embedding_settings,
+    make_test_settings,
+)
 
 _TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -141,7 +145,7 @@ async def test_news_migrations_idempotent_seeding_and_sync_against_real_postgres
         app = create_app(
             settings=settings,
             llm_settings=llm_settings,
-            embedding_settings=EmbeddingSettings(_env_file=None, api_key=None),
+            embedding_settings=make_test_embedding_settings(),
             news_fetchers={"rss": _SingleSourceFetcher()},
             news_curator=curator,
             source_url_validator=OutboundSourceUrlValidator(
@@ -328,14 +332,44 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
           Different perspective touching distributed GPU cluster scheduling.
         </description>
       </item>
+      <item>
+        <title>Anthropic High-Sim Outside 24h</title>
+        <link>https://www.anthropic.com/news/pgvec-high-old-24h</link>
+        <pubDate>{recent_pub}</pubDate>
+        <description>
+          Independent deep dive on distributed GPU cluster kernels matching earlier benchmark.
+        </description>
+      </item>
     </channel></rss>"""
+
+    fallback_openai_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>OpenAI News</title>
+      <item>
+        <title>PGVector No-Key Fallback Release</title>
+        <link>https://openai.com/news/pgvec-no-key-fallback</link>
+        <pubDate>{recent_pub}</pubDate>
+        <description>
+          Stage 1 ingestion works cleanly when EMBEDDING_API_KEY is unset.
+        </description>
+      </item>
+    </channel></rss>"""
+
+    rss_state = {"fallback_phase": False, "embedding_calls": 0}
 
     def transport_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == "https://openai.com/news/rss.xml":
-            return httpx.Response(200, text=openai_rss)
+            return httpx.Response(
+                200,
+                text=fallback_openai_rss if rss_state["fallback_phase"] else openai_rss,
+            )
         if url == "https://www.anthropic.com/news/rss.xml":
-            return httpx.Response(200, text=anthropic_rss)
+            return httpx.Response(
+                200,
+                text="<rss version='2.0'><channel></channel></rss>"
+                if rss_state["fallback_phase"]
+                else anthropic_rss,
+            )
         if url.endswith("/chat/completions"):
             body = json.loads(request.content.decode("utf-8"))
             user_text = body["messages"][1]["content"]
@@ -363,6 +397,22 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                     "summary": "SiblingVec: Anthropic đưa tin về mô hình suy luận.",
                     "long_summary": "- Chi tiết.",
                 }
+            elif "Anthropic High-Sim Outside 24h" in user_text:
+                payload = {
+                    "is_ai_related": True,
+                    "importance_score": 8,
+                    "tags": ["gpu"],
+                    "summary": "HighOldVec: Phân tích chuyên sâu cụm GPU phân tán.",
+                    "long_summary": "- Chi tiết.",
+                }
+            elif "PGVector No-Key Fallback Release" in user_text:
+                payload = {
+                    "is_ai_related": True,
+                    "importance_score": 8,
+                    "tags": ["fallback"],
+                    "summary": "NoKeyVec: Chạy Stage 1 khi không có khóa embedding.",
+                    "long_summary": None,
+                }
             else:
                 payload = {
                     "is_ai_related": True,
@@ -376,6 +426,9 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                 json={"choices": [{"message": {"content": json.dumps(payload)}}]},
             )
         if url.endswith("/embeddings"):
+            if rss_state["fallback_phase"]:
+                raise AssertionError("Embedder must not be called when EMBEDDING_API_KEY is None")
+            rss_state["embedding_calls"] = int(rss_state["embedding_calls"]) + 1
             body = json.loads(request.content.decode("utf-8"))
             text_in = body["input"]
             if "PrimaryVec" in text_in:
@@ -385,6 +438,9 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                 vec = _pg_unit_vec(34.0)
             elif "OldAnchorVec" in text_in:
                 vec = _pg_unit_vec(90.0)
+            elif "HighOldVec" in text_in:
+                # cos(20 deg) ~= 0.940 >= 0.85 against OldAnchorVec (36h old) -> merges > 24h!
+                vec = _pg_unit_vec(70.0)
             else:
                 # cos(34 deg) from 90 deg => 0.829 from OldAnchorVec (36h old, < 0.85)
                 vec = _pg_unit_vec(124.0)
@@ -393,7 +449,7 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
 
     settings = make_test_settings(database_url=SecretStr(async_url))
     llm_settings = LlmSettings(_env_file=None, api_key=SecretStr("gsk_test"))
-    emb_settings = EmbeddingSettings(_env_file=None, api_key=SecretStr("emb_test"))
+    emb_settings = make_test_embedding_settings(api_key="emb_test")
 
     async def _public_dns(_hostname: str) -> list[str]:
         return ["93.184.216.34"]
@@ -444,7 +500,7 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                 assert sync_resp.status_code == 200
                 run_data = sync_resp.json()["run"]
                 assert run_data["curated_count"] == 3
-                assert run_data["deduplicated_count"] == 1
+                assert run_data["deduplicated_count"] == 2
 
                 brief = (await cli.get("/api/v1/news/brief")).json()
                 assert brief["total"] == 3
@@ -453,6 +509,67 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                 )
                 assert primary["signal_heat_count"] == 2
                 assert primary["related_sources"][0]["source_name"] == "Anthropic News"
+
+                old_anchor = next(
+                    a for a in brief["articles"] if a["title"] == "PGVector Older Anchor"
+                )
+                assert old_anchor["signal_heat_count"] == 2
+                assert (
+                    old_anchor["related_sources"][0]["canonical_url"]
+                    == "https://www.anthropic.com/news/pgvec-high-old-24h"
+                )
+
+                mid_old = next(
+                    a for a in brief["articles"] if a["title"] == "Anthropic Mid-Sim Outside 24h"
+                )
+                assert mid_old["signal_heat_count"] == 1
+                assert mid_old["related_sources"] == []
+
+        # Part (b): missing EMBEDDING_API_KEY falls back cleanly to Stage 1 without calling embedder
+        rss_state["fallback_phase"] = True
+        calls_before_fallback = int(rss_state["embedding_calls"])
+        no_key_embedder = NewsArticleEmbedder(
+            client=OpenAICompatibleEmbeddingClient(
+                settings=make_test_embedding_settings(api_key=None),
+                http_client=mock_http,
+            )
+        )
+        fallback_app = create_app(
+            settings=settings,
+            llm_settings=llm_settings,
+            embedding_settings=make_test_embedding_settings(api_key=None),
+            news_fetchers={"rss": _TwoSourceFetcher()},
+            news_curator=curator,
+            news_embedder=no_key_embedder,
+        )
+        async with fallback_app.router.lifespan_context(fallback_app):
+            async with AsyncClient(
+                transport=ASGITransport(app=fallback_app), base_url="http://localhost"
+            ) as cli:
+                login_resp = await cli.post(
+                    "/api/v1/auth/login",
+                    json={
+                        "email": "owner@omnibrief.local",
+                        "password": "correct-horse-battery-staple",
+                    },
+                )
+                assert login_resp.status_code == 200
+
+                fallback_sync = await cli.post("/api/v1/news/sync")
+                assert fallback_sync.status_code == 200
+                fallback_run = fallback_sync.json()["run"]
+                assert fallback_run["status"] == "completed"
+                assert fallback_run["curated_count"] == 1
+                assert int(rss_state["embedding_calls"]) == calls_before_fallback
+
+                brief_after = (await cli.get("/api/v1/news/brief")).json()
+                assert brief_after["total"] == 4
+                fallback_article = next(
+                    a
+                    for a in brief_after["articles"]
+                    if a["title"] == "PGVector No-Key Fallback Release"
+                )
+                assert fallback_article["signal_heat_count"] == 1
 
 
 @pytest.mark.skipif(
@@ -575,7 +692,7 @@ async def test_multi_source_engagement_gates_and_trending_repos_against_real_pos
         app = create_app(
             settings=settings,
             llm_settings=llm_settings,
-            embedding_settings=EmbeddingSettings(_env_file=None, api_key=None),
+            embedding_settings=make_test_embedding_settings(),
             news_fetchers={
                 "hf_papers": HfPapersSourceFetcher(
                     http_client=mock_http,
@@ -711,7 +828,7 @@ async def test_postgres_advisory_sync_lock_and_180_day_retention_purge() -> None
         app = create_app(
             settings=settings,
             llm_settings=llm_settings,
-            embedding_settings=EmbeddingSettings(_env_file=None, api_key=None),
+            embedding_settings=make_test_embedding_settings(),
             news_fetchers={"rss": blocking_fetcher},
             news_curator=curator,
         )

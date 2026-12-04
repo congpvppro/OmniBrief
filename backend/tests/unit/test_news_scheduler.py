@@ -17,6 +17,7 @@ from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
     FakeDatabaseHealthChecker,
     InMemoryNewsRepository,
+    make_test_embedding_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -156,6 +157,7 @@ async def test_fastapi_lifespan_starts_and_stops_scheduler_when_enabled() -> Non
     app = create_app(
         settings=make_test_settings(news_scheduler_enabled=True),
         llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
         db_health=FakeDatabaseHealthChecker(),
         news_repository=InMemoryNewsRepository(),
         news_fetchers={},
