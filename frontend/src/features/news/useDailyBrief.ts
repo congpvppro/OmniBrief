@@ -50,6 +50,7 @@ export function useDailyBrief() {
   const hasLoadedOnceRef = useRef(false);
   const filtersRef = useRef(filters);
   const selectedArticleIdRef = useRef(selectedArticleId);
+  const lastPolledCuratedRef = useRef(0);
 
   filtersRef.current = filters;
   selectedArticleIdRef.current = selectedArticleId;
@@ -148,6 +149,19 @@ export function useDailyBrief() {
         }
 
         setLatestRun(syncPayload.run);
+        if (syncPayload.run.curated_count > lastPolledCuratedRef.current) {
+          lastPolledCuratedRef.current = syncPayload.run.curated_count;
+          const [updatedBrief, updatedDates] = await Promise.all([
+            fetchDailyBrief(filtersRef.current),
+            fetchBriefDates(),
+          ]);
+          if (cancelled || !mountedRef.current) {
+            return;
+          }
+          setBrief(updatedBrief);
+          setBriefDates(updatedDates.dates);
+          setDatesTimezone(updatedDates.timezone);
+        }
       } catch {
         // Ignore transient poll hiccups while a run is active; retry on next tick.
       }
@@ -186,6 +200,7 @@ export function useDailyBrief() {
     try {
       const syncResult = await triggerManualSync();
       if (!mountedRef.current) return;
+      lastPolledCuratedRef.current = syncResult.run.curated_count;
       setLatestRun(syncResult.run);
 
       if (syncResult.already_running && syncResult.run.status === "running") {
@@ -197,7 +212,7 @@ export function useDailyBrief() {
       }
 
       const [updatedBrief, updatedDates] = await Promise.all([
-        fetchDailyBrief(filters),
+        fetchDailyBrief(filtersRef.current),
         fetchBriefDates(),
       ]);
       if (!mountedRef.current) return;

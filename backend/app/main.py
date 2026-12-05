@@ -90,6 +90,7 @@ def create_app(
         finally:
             if container.news_scheduler is not None:
                 await container.news_scheduler.stop()
+            await container.news_service.shutdown()
             if container.http_client is not None:
                 await container.http_client.aclose()
             if container.db_manager is not None:

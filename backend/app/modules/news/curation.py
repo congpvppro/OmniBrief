@@ -98,6 +98,10 @@ class NewsCurationWorkflow:
         self._llm = llm_client
         self._long_summary_min_score = long_summary_min_score
 
+    @property
+    def is_configured(self) -> bool:
+        return bool(getattr(self._llm, "is_configured", True))
+
     async def curate(self, candidate: CurationInput) -> CurationResult:
         """Invoke the LLM curator and enforce schema + threshold invariants."""
         messages = build_curation_messages(candidate)

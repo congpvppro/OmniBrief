@@ -39,6 +39,9 @@ function parseSyncRun(raw: unknown): SyncRun {
     error_summary: typeof raw.error_summary === "string" ? raw.error_summary : null,
     started_at: typeof raw.started_at === "string" ? raw.started_at : "",
     finished_at: typeof raw.finished_at === "string" ? raw.finished_at : null,
+    queued_count: typeof raw.queued_count === "number" ? raw.queued_count : 0,
+    processed_count: typeof raw.processed_count === "number" ? raw.processed_count : 0,
+    progress_stage: typeof raw.progress_stage === "string" ? raw.progress_stage : null,
   };
 }
 
@@ -311,7 +314,14 @@ export async function fetchLatestSyncRun(signal?: AbortSignal): Promise<LatestSy
 }
 
 export async function triggerManualSync(): Promise<SyncRunEnvelope> {
-  return apiRequest("/api/v1/news/sync", { method: "POST" }, parseSyncRunEnvelope);
+  return apiRequest(
+    "/api/v1/news/sync",
+    {
+      method: "POST",
+      body: JSON.stringify({ background: true }),
+    },
+    parseSyncRunEnvelope,
+  );
 }
 
 function parseSourceItem(raw: unknown): SourceItem {

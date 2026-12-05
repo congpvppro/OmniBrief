@@ -279,6 +279,28 @@ class InMemoryNewsRepository:
         self.runs.append(run)
         return run
 
+    async def update_ingestion_run_progress(
+        self,
+        run_id: UUID,
+        *,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
+    ) -> IngestionRunRecord:
+        current = next(r for r in self.runs if r.id == run_id)
+        updated = replace(
+            current,
+            fetched_count=fetched_count,
+            deduplicated_count=deduplicated_count,
+            curated_count=curated_count,
+            dropped_count=dropped_count,
+            failed_count=failed_count,
+        )
+        self.runs = [updated if r.id == run_id else r for r in self.runs]
+        return updated
+
     async def complete_ingestion_run(
         self,
         run_id: UUID,

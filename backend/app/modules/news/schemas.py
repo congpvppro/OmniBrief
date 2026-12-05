@@ -89,6 +89,12 @@ class UpdateSourceRequest(BaseModel):
         return _strip_required(value)
 
 
+class SyncTriggerRequest(BaseModel):
+    """Optional request body controlling synchronous vs background sync execution."""
+
+    background: bool = False
+
+
 class SyncRunResponse(BaseModel):
     """Serialized ingestion sync execution summary."""
 
@@ -103,6 +109,9 @@ class SyncRunResponse(BaseModel):
     error_summary: str | None
     started_at: datetime
     finished_at: datetime | None
+    queued_count: int = 0
+    processed_count: int = 0
+    progress_stage: str | None = None
 
     @classmethod
     def from_record(cls, record: IngestionRunRecord) -> SyncRunResponse:
@@ -118,6 +127,9 @@ class SyncRunResponse(BaseModel):
             error_summary=record.error_summary,
             started_at=record.started_at,
             finished_at=record.finished_at,
+            queued_count=record.queued_count,
+            processed_count=record.processed_count,
+            progress_stage=record.progress_stage,
         )
 
 

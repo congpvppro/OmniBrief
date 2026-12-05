@@ -461,6 +461,32 @@ class SqlNewsRepository:
             await session.flush()
             return _to_run_record(run)
 
+    async def update_ingestion_run_progress(
+        self,
+        run_id: UUID,
+        *,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
+    ) -> IngestionRunRecord:
+        stmt = (
+            update(IngestionRunModel)
+            .where(IngestionRunModel.id == run_id)
+            .values(
+                fetched_count=fetched_count,
+                deduplicated_count=deduplicated_count,
+                curated_count=curated_count,
+                dropped_count=dropped_count,
+                failed_count=failed_count,
+            )
+            .returning(IngestionRunModel)
+        )
+        async with self._session_scope(write=True) as session:
+            updated = (await session.execute(stmt)).scalar_one()
+            return _to_run_record(updated)
+
     async def complete_ingestion_run(
         self,
         run_id: UUID,

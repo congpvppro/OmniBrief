@@ -11,7 +11,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from app.core.config import Settings
+from app.core.config import Settings, normalize_asyncpg_database_url
 from app.infrastructure.database.base import Base
 from app.modules.news import models as news_models  # noqa: F401
 
@@ -26,11 +26,11 @@ target_metadata = Base.metadata
 def _resolve_database_url() -> str:
     configured = config.get_main_option("sqlalchemy.url")
     if configured:
-        return configured
+        return normalize_asyncpg_database_url(configured)
     env_url = os.environ.get("APP_DATABASE_URL")
     if env_url:
-        return env_url
-    return Settings().database_url.get_secret_value()
+        return normalize_asyncpg_database_url(env_url)
+    return normalize_asyncpg_database_url(Settings().database_url.get_secret_value())
 
 
 def run_migrations_offline() -> None:

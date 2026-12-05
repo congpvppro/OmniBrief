@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
+from time import monotonic
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -15,7 +16,13 @@ import httpx
 
 from app.core.actor import ActorContext
 from app.core.config import EmbeddingSettings, LlmSettings, Settings
-from app.core.errors import EmbeddingUpstreamError, LlmNotConfiguredError, LlmUpstreamError
+from app.core.errors import (
+    EmbeddingUpstreamError,
+    LlmNotConfiguredError,
+    LlmRateLimitError,
+    LlmUpstreamError,
+    SyncTimeoutError,
+)
 from app.core.logging import log_event
 from app.infrastructure.http_safety import (
     HostResolver,
@@ -119,6 +126,11 @@ class NewsService:
         embedder: ArticleEmbedder | None = None,
         embedding_settings: EmbeddingSettings | None = None,
         source_url_validator: SourceUrlValidator | None = None,
+        rate_limit_default_cooldown_seconds: float = 15.0,
+        rate_limit_min_cooldown_seconds: float = 5.0,
+        rate_limit_max_cooldown_seconds: float = 45.0,
+        max_rate_limit_rounds: int = 6,
+        curation_reserve_seconds: float = 20.0,
     ) -> None:
         self._repository = repository
         self._fetchers = dict(fetchers)
@@ -132,6 +144,13 @@ class NewsService:
             if source_url_validator is not None
             else OutboundSourceUrlValidator()
         )
+        self._rate_limit_default_cooldown_seconds = rate_limit_default_cooldown_seconds
+        self._rate_limit_min_cooldown_seconds = rate_limit_min_cooldown_seconds
+        self._rate_limit_max_cooldown_seconds = rate_limit_max_cooldown_seconds
+        self._max_rate_limit_rounds = max_rate_limit_rounds
+        self._curation_reserve_seconds = curation_reserve_seconds
+        self._live_progress: dict[UUID, tuple[int, int, str]] = {}
+        self._background_sync_tasks: set[asyncio.Task[None]] = set()
 
     async def seed_default_sources(self) -> int:
         """Populate pre-selected curated AI news and multi-source feeds idempotently."""
@@ -229,6 +248,105 @@ class NewsService:
         except (UnsafeOutboundUrlError, ValueError) as exc:
             raise UnsafeSourceUrlError(str(exc)) from exc
 
+    async def shutdown(self) -> None:
+        """Cancel any active background sync tasks cleanly during application shutdown."""
+        if not self._background_sync_tasks:
+            return
+        tasks = list(self._background_sync_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _attach_live_progress(self, run: IngestionRunRecord) -> IngestionRunRecord:
+        if run.status != "running":
+            return run
+        progress = self._live_progress.get(run.id)
+        if progress is None:
+            return run
+        queued_count, processed_count, stage = progress
+        return replace(
+            run,
+            queued_count=queued_count,
+            processed_count=processed_count,
+            progress_stage=stage,
+        )
+
+    def _compute_rate_limit_cooldown(self, retry_after_seconds: float | None) -> float:
+        base = (
+            retry_after_seconds
+            if retry_after_seconds is not None and retry_after_seconds > 0
+            else self._rate_limit_default_cooldown_seconds
+        )
+        return min(
+            max(base, self._rate_limit_min_cooldown_seconds),
+            self._rate_limit_max_cooldown_seconds,
+        )
+
+    async def start_background_sync(
+        self,
+        *,
+        actor: ActorContext,
+        trigger_type: SyncTriggerType = "manual",
+    ) -> SyncExecutionResult:
+        """Acquire the sync lock immediately and run ingestion/curation in the background."""
+        if not bool(getattr(self._curator, "is_configured", True)):
+            raise LlmNotConfiguredError(
+                "LLM_API_KEY must be configured before curating news articles."
+            )
+
+        loop = asyncio.get_running_loop()
+        ready_future: asyncio.Future[SyncExecutionResult] = loop.create_future()
+
+        async def _runner() -> None:
+            stale_after_seconds = max(self._settings.news_sync_timeout_seconds * 2.0, 300.0)
+            try:
+                async with self._repository.sync_execution_lock(
+                    trigger_type=trigger_type,
+                    stale_after_seconds=stale_after_seconds,
+                ) as acquisition:
+                    if acquisition.acquired:
+                        self._live_progress[acquisition.run.id] = (0, 0, "fetching")
+                    initial_result = SyncExecutionResult(
+                        run=self._attach_live_progress(acquisition.run),
+                        already_running=not acquisition.acquired,
+                    )
+                    if not ready_future.done():
+                        ready_future.set_result(initial_result)
+                    if not acquisition.acquired:
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "news_sync_skipped_already_running",
+                            actor_id=str(actor.user_id),
+                            trigger_type=trigger_type,
+                            active_run_id=str(acquisition.run.id),
+                        )
+                        return
+                    await self._execute_acquired_sync(
+                        actor=actor,
+                        trigger_type=trigger_type,
+                        run=acquisition.run,
+                    )
+            except BaseException as exc:
+                if not ready_future.done():
+                    ready_future.set_exception(exc)
+                    return
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "news_background_sync_failed",
+                    actor_id=str(actor.user_id),
+                    error_type=type(exc).__name__,
+                )
+
+        task = asyncio.create_task(_runner(), name="omnibrief-background-news-sync")
+        self._background_sync_tasks.add(task)
+        task.add_done_callback(self._background_sync_tasks.discard)
+        return await ready_future
+
     async def sync_sources(
         self,
         *,
@@ -250,159 +368,301 @@ class NewsService:
                     trigger_type=trigger_type,
                     active_run_id=str(acquisition.run.id),
                 )
-                return SyncExecutionResult(run=acquisition.run, already_running=True)
+                return SyncExecutionResult(
+                    run=self._attach_live_progress(acquisition.run),
+                    already_running=True,
+                )
 
-            run = acquisition.run
-            now = datetime.now(UTC)
+            return await self._execute_acquired_sync(
+                actor=actor,
+                trigger_type=trigger_type,
+                run=acquisition.run,
+            )
 
-            fetched_count = 0
-            deduplicated_count = 0
-            dropped_count = 0
-            failed_count = 0
-            curated_count = 0
+    async def _curate_one(
+        self, cand: FetchedCandidate
+    ) -> tuple[FetchedCandidate, NewArticleData | None]:
+        result = await self._curator.curate(
+            CurationInput(
+                title=cand.title,
+                source_name=cand.source_name,
+                published_at=cand.published_at,
+                raw_content=cand.raw_content,
+            )
+        )
+        if not result.should_persist:
+            return cand, None
+        return (
+            cand,
+            NewArticleData(
+                source_id=cand.source_id,
+                source_type=cand.source_type,
+                source_name=cand.source_name,
+                canonical_url=cand.canonical_url,
+                url_hash=cand.url_hash,
+                simhash=cand.simhash,
+                title=cand.title,
+                raw_content=cand.raw_content,
+                summary=result.summary,
+                long_summary=result.long_summary,
+                tags=result.tags,
+                importance_score=result.importance_score,
+                published_at=cand.published_at,
+                fetched_at=cand.fetched_at,
+                metadata_json=cand.metadata_json,
+            ),
+        )
 
+    async def _run_curation_chunk(
+        self,
+        chunk: list[FetchedCandidate],
+        *,
+        timeout_seconds: float,
+    ) -> tuple[
+        list[
+            tuple[FetchedCandidate, tuple[FetchedCandidate, NewArticleData | None] | BaseException]
+        ],
+        list[FetchedCandidate],
+    ]:
+        """Run one curation chunk within the deadline, returning outcomes and timed-out items."""
+        tasks_with_cands = [(asyncio.create_task(self._curate_one(cand)), cand) for cand in chunk]
+        all_tasks = [task for task, _ in tasks_with_cands]
+        try:
+            done, pending_tasks = await asyncio.wait(
+                all_tasks,
+                timeout=max(0.001, timeout_seconds),
+            )
+        except asyncio.CancelledError:
+            for task in all_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*all_tasks, return_exceptions=True)
+            raise
+
+        timed_out: list[FetchedCandidate] = []
+        if pending_tasks:
+            for task in pending_tasks:
+                task.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+            timed_out = [cand for task, cand in tasks_with_cands if task in pending_tasks]
+
+        outcomes: list[
+            tuple[FetchedCandidate, tuple[FetchedCandidate, NewArticleData | None] | BaseException]
+        ] = []
+        for task, cand in tasks_with_cands:
+            if task not in done:
+                continue
             try:
-                async with asyncio.timeout(self._settings.news_sync_timeout_seconds):
-                    enabled_types = list(self._fetchers.keys())
-                    sources = await self._repository.list_enabled_sources(
-                        source_types=enabled_types
+                outcomes.append((cand, task.result()))
+            except BaseException as exc:
+                outcomes.append((cand, exc))
+        return outcomes, timed_out
+
+    async def _execute_acquired_sync(
+        self,
+        *,
+        actor: ActorContext,
+        trigger_type: SyncTriggerType,
+        run: IngestionRunRecord,
+    ) -> SyncExecutionResult:
+        """Run fetch, Stage 1 dedup, progressive chunked curation/persistence, and retention."""
+        now = datetime.now(UTC)
+        fetched_count = 0
+        deduplicated_count = 0
+        dropped_count = 0
+        failed_count = 0
+        curated_count = 0
+        self._live_progress[run.id] = (0, 0, "fetching")
+
+        try:
+            async with asyncio.timeout(self._settings.news_sync_timeout_seconds):
+                sync_started = monotonic()
+                reserve = min(
+                    self._curation_reserve_seconds,
+                    self._settings.news_sync_timeout_seconds * 0.25,
+                )
+                curation_deadline = sync_started + max(
+                    0.05, self._settings.news_sync_timeout_seconds - reserve
+                )
+
+                enabled_types = list(self._fetchers.keys())
+                sources = await self._repository.list_enabled_sources(source_types=enabled_types)
+                raw_candidates: list[FetchedCandidate] = []
+                touched_source_ids: list[UUID] = []
+
+                for source in sources:
+                    fetcher = self._fetchers.get(source.source_type)
+                    if fetcher is None:
+                        continue
+                    try:
+                        items = await fetcher.fetch(
+                            source,
+                            max_candidates=self._settings.news_max_candidates_per_source,
+                        )
+                        raw_candidates.extend(items)
+                        touched_source_ids.append(source.id)
+                    except Exception as exc:
+                        failed_count += 1
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "news_source_fetch_failed",
+                            source_id=str(source.id),
+                            source_type=source.source_type,
+                            error_type=type(exc).__name__,
+                        )
+
+                fetched_count = len(raw_candidates)
+                lookback_hours = max(168, self._settings.news_freshness_hours)
+                since_utc = now - timedelta(hours=lookback_hours)
+                recent_fps = await self._repository.list_recent_fingerprints(
+                    since_utc=since_utc,
+                    limit=5000,
+                )
+                seen_url_hashes: set[str] = {fp.url_hash for fp in recent_fps}
+                seen_simhashes: list[int] = [fp.simhash for fp in recent_fps]
+
+                unique_fresh: list[FetchedCandidate] = []
+                for candidate in raw_candidates:
+                    if not is_within_freshness_window(
+                        candidate.published_at,
+                        now=now,
+                        freshness_hours=self._settings.news_freshness_hours,
+                    ):
+                        dropped_count += 1
+                        continue
+
+                    if candidate.url_hash in seen_url_hashes or any(
+                        hamming_distance(candidate.simhash, existing_sim)
+                        <= self._settings.news_simhash_max_distance
+                        for existing_sim in seen_simhashes
+                    ):
+                        deduplicated_count += 1
+                        continue
+
+                    seen_url_hashes.add(candidate.url_hash)
+                    seen_simhashes.append(candidate.simhash)
+                    unique_fresh.append(candidate)
+
+                curation_batch = unique_fresh[: self._settings.news_max_curations_per_run]
+                if len(unique_fresh) > len(curation_batch):
+                    dropped_count += len(unique_fresh) - len(curation_batch)
+
+                queued_count = len(curation_batch)
+                processed_count = 0
+                self._live_progress[run.id] = (queued_count, processed_count, "curating")
+                await self._repository.update_ingestion_run_progress(
+                    run.id,
+                    fetched_count=fetched_count,
+                    deduplicated_count=deduplicated_count,
+                    curated_count=curated_count,
+                    dropped_count=dropped_count,
+                    failed_count=failed_count,
+                )
+
+                pending: list[FetchedCandidate] = list(curation_batch)
+                chunk_size = max(1, min(self._llm_settings.max_concurrency, 4))
+                rate_limit_rounds = 0
+                sources_marked = False
+
+                while pending:
+                    remaining_budget = curation_deadline - monotonic()
+                    if remaining_budget <= 0:
+                        dropped_count += len(pending)
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "news_curation_budget_exhausted",
+                            run_id=str(run.id),
+                            dropped_remaining=len(pending),
+                            curated_so_far=curated_count,
+                        )
+                        break
+
+                    chunk = pending[:chunk_size]
+                    pending = pending[chunk_size:]
+
+                    outcomes, timed_out = await self._run_curation_chunk(
+                        chunk,
+                        timeout_seconds=remaining_budget,
                     )
-                    raw_candidates: list[FetchedCandidate] = []
-                    touched_source_ids: list[UUID] = []
 
-                    for source in sources:
-                        fetcher = self._fetchers.get(source.source_type)
-                        if fetcher is None:
-                            continue
-                        try:
-                            items = await fetcher.fetch(
-                                source,
-                                max_candidates=self._settings.news_max_candidates_per_source,
-                            )
-                            raw_candidates.extend(items)
-                            touched_source_ids.append(source.id)
-                        except Exception as exc:
-                            failed_count += 1
-                            log_event(
-                                logger,
-                                logging.WARNING,
-                                "news_source_fetch_failed",
-                                source_id=str(source.id),
-                                source_type=source.source_type,
-                                error_type=type(exc).__name__,
-                            )
+                    chunk_to_insert: list[NewArticleData] = []
+                    rate_limited_in_chunk: list[FetchedCandidate] = []
+                    max_retry_after: float | None = None
 
-                    fetched_count = len(raw_candidates)
-                    lookback_hours = max(168, self._settings.news_freshness_hours)
-                    since_utc = now - timedelta(hours=lookback_hours)
-                    recent_fps = await self._repository.list_recent_fingerprints(
-                        since_utc=since_utc,
-                        limit=5000,
-                    )
-                    seen_url_hashes: set[str] = {fp.url_hash for fp in recent_fps}
-                    seen_simhashes: list[int] = [fp.simhash for fp in recent_fps]
-
-                    unique_fresh: list[FetchedCandidate] = []
-                    for candidate in raw_candidates:
-                        if not is_within_freshness_window(
-                            candidate.published_at,
-                            now=now,
-                            freshness_hours=self._settings.news_freshness_hours,
-                        ):
-                            dropped_count += 1
-                            continue
-
-                        if candidate.url_hash in seen_url_hashes or any(
-                            hamming_distance(candidate.simhash, existing_sim)
-                            <= self._settings.news_simhash_max_distance
-                            for existing_sim in seen_simhashes
-                        ):
-                            deduplicated_count += 1
-                            continue
-
-                        seen_url_hashes.add(candidate.url_hash)
-                        seen_simhashes.append(candidate.simhash)
-                        unique_fresh.append(candidate)
-
-                    curation_batch = unique_fresh[: self._settings.news_max_curations_per_run]
-                    if len(unique_fresh) > len(curation_batch):
-                        dropped_count += len(unique_fresh) - len(curation_batch)
-
-                    to_insert: list[NewArticleData] = []
-                    semaphore = asyncio.Semaphore(self._llm_settings.max_concurrency)
-
-                    async def _curate_one(
-                        cand: FetchedCandidate,
-                    ) -> tuple[FetchedCandidate, NewArticleData | None]:
-                        async with semaphore:
-                            result = await self._curator.curate(
-                                CurationInput(
-                                    title=cand.title,
-                                    source_name=cand.source_name,
-                                    published_at=cand.published_at,
-                                    raw_content=cand.raw_content,
+                    for cand, outcome in outcomes:
+                        if isinstance(outcome, asyncio.CancelledError):
+                            raise outcome
+                        if isinstance(outcome, LlmNotConfiguredError):
+                            raise outcome
+                        if isinstance(outcome, LlmRateLimitError):
+                            rate_limited_in_chunk.append(cand)
+                            if outcome.retry_after_seconds is not None:
+                                max_retry_after = (
+                                    outcome.retry_after_seconds
+                                    if max_retry_after is None
+                                    else max(max_retry_after, outcome.retry_after_seconds)
                                 )
-                            )
-                            if not result.should_persist:
-                                return cand, None
-                            return (
-                                cand,
-                                NewArticleData(
-                                    source_id=cand.source_id,
-                                    source_type=cand.source_type,
-                                    source_name=cand.source_name,
-                                    canonical_url=cand.canonical_url,
-                                    url_hash=cand.url_hash,
-                                    simhash=cand.simhash,
-                                    title=cand.title,
-                                    raw_content=cand.raw_content,
-                                    summary=result.summary,
-                                    long_summary=result.long_summary,
-                                    tags=result.tags,
-                                    importance_score=result.importance_score,
-                                    published_at=cand.published_at,
-                                    fetched_at=cand.fetched_at,
-                                    metadata_json=cand.metadata_json,
-                                ),
-                            )
-
-                    curation_tasks = [_curate_one(cand) for cand in curation_batch]
-                    results = await asyncio.gather(*curation_tasks, return_exceptions=True)
-                    for item in results:
-                        if isinstance(item, asyncio.CancelledError):
-                            raise item
-                        if isinstance(item, LlmNotConfiguredError):
-                            raise item
-                        if isinstance(item, BaseException):
+                            continue
+                        if isinstance(outcome, BaseException):
                             failed_count += 1
+                            processed_count += 1
                             log_event(
                                 logger,
                                 logging.WARNING,
                                 "news_candidate_curation_failed",
-                                error_type=type(item).__name__,
-                                is_upstream=isinstance(item, LlmUpstreamError),
+                                error_type=type(outcome).__name__,
+                                is_upstream=isinstance(outcome, LlmUpstreamError),
                             )
                             continue
 
-                        _, article_data = item
+                        _, article_data = outcome
+                        processed_count += 1
                         if article_data is None:
                             dropped_count += 1
                         else:
-                            to_insert.append(article_data)
+                            chunk_to_insert.append(article_data)
 
-                    to_insert = await self._attach_embeddings(to_insert)
+                    if chunk_to_insert:
+                        self._live_progress[run.id] = (
+                            queued_count,
+                            processed_count,
+                            "persisting",
+                        )
+                        embedded_chunk = await self._attach_embeddings(chunk_to_insert)
+                        persist_result = await self._repository.insert_articles_and_mark_sources(
+                            articles=embedded_chunk,
+                            touched_source_ids=touched_source_ids if not sources_marked else (),
+                            fetched_at=now,
+                        )
+                        sources_marked = True
+                        curated_count += len(persist_result.inserted)
+                        deduplicated_count += persist_result.merged_count
 
-                    persist_result = await self._repository.insert_articles_and_mark_sources(
-                        articles=to_insert,
-                        touched_source_ids=touched_source_ids,
-                        fetched_at=now,
-                    )
-                    curated_count = len(persist_result.inserted)
-                    deduplicated_count += persist_result.merged_count
+                    if timed_out:
+                        dropped_count += len(timed_out) + len(pending)
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "news_curation_budget_exhausted",
+                            run_id=str(run.id),
+                            dropped_remaining=len(timed_out) + len(pending),
+                            curated_so_far=curated_count,
+                        )
+                        pending = []
+                        await self._repository.update_ingestion_run_progress(
+                            run.id,
+                            fetched_count=fetched_count,
+                            deduplicated_count=deduplicated_count,
+                            curated_count=curated_count,
+                            dropped_count=dropped_count,
+                            failed_count=failed_count,
+                        )
+                        break
 
-                    await self.purge_expired_articles(actor=actor, now=now)
-
-                    completed = await self._repository.complete_ingestion_run(
+                    self._live_progress[run.id] = (queued_count, processed_count, "curating")
+                    await self._repository.update_ingestion_run_progress(
                         run.id,
                         fetched_count=fetched_count,
                         deduplicated_count=deduplicated_count,
@@ -410,54 +670,138 @@ class NewsService:
                         dropped_count=dropped_count,
                         failed_count=failed_count,
                     )
-                    log_event(
-                        logger,
-                        logging.INFO,
-                        "news_sync_completed",
-                        actor_id=str(actor.user_id),
-                        trigger_type=trigger_type,
-                        run_id=str(completed.id),
-                        fetched_count=fetched_count,
-                        deduplicated_count=deduplicated_count,
-                        curated_count=curated_count,
-                        dropped_count=dropped_count,
-                        failed_count=failed_count,
-                    )
-                    return SyncExecutionResult(run=completed, already_running=False)
 
-            except asyncio.CancelledError:
-                await self._safe_fail_run(
+                    if rate_limited_in_chunk:
+                        rate_limit_rounds += 1
+                        cooldown = self._compute_rate_limit_cooldown(max_retry_after)
+                        remaining_after_chunk = curation_deadline - monotonic()
+                        if (
+                            rate_limit_rounds <= self._max_rate_limit_rounds
+                            and remaining_after_chunk > 1.0
+                        ):
+                            pending = [*rate_limited_in_chunk, *pending]
+                            sleep_seconds = min(cooldown, max(0.0, remaining_after_chunk - 0.5))
+                            if sleep_seconds > 0:
+                                self._live_progress[run.id] = (
+                                    queued_count,
+                                    processed_count,
+                                    "cooldown",
+                                )
+                                log_event(
+                                    logger,
+                                    logging.INFO,
+                                    "news_curation_rate_limit_cooldown",
+                                    run_id=str(run.id),
+                                    cooldown_seconds=round(sleep_seconds, 2),
+                                    rate_limit_round=rate_limit_rounds,
+                                    remaining_candidates=len(pending),
+                                )
+                                await asyncio.sleep(sleep_seconds)
+                                self._live_progress[run.id] = (
+                                    queued_count,
+                                    processed_count,
+                                    "curating",
+                                )
+                        else:
+                            failed_count += len(rate_limited_in_chunk) + len(pending)
+                            processed_count += len(rate_limited_in_chunk) + len(pending)
+                            log_event(
+                                logger,
+                                logging.WARNING,
+                                "news_curation_rate_limit_exhausted",
+                                run_id=str(run.id),
+                                failed_rate_limited=len(rate_limited_in_chunk) + len(pending),
+                                rate_limit_rounds=rate_limit_rounds,
+                            )
+                            pending = []
+                            await self._repository.update_ingestion_run_progress(
+                                run.id,
+                                fetched_count=fetched_count,
+                                deduplicated_count=deduplicated_count,
+                                curated_count=curated_count,
+                                dropped_count=dropped_count,
+                                failed_count=failed_count,
+                            )
+                            break
+
+                if not sources_marked and touched_source_ids:
+                    await self._repository.insert_articles_and_mark_sources(
+                        articles=[],
+                        touched_source_ids=touched_source_ids,
+                        fetched_at=now,
+                    )
+
+                await self.purge_expired_articles(actor=actor, now=now)
+
+                completed = await self._repository.complete_ingestion_run(
                     run.id,
-                    error_summary="Sync cancelled during shutdown.",
                     fetched_count=fetched_count,
                     deduplicated_count=deduplicated_count,
                     curated_count=curated_count,
                     dropped_count=dropped_count,
                     failed_count=failed_count,
                 )
-                raise
-            except LlmNotConfiguredError as exc:
-                await self._repository.fail_ingestion_run(
-                    run.id,
-                    error_summary="LLM_API_KEY is not configured.",
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "news_sync_completed",
+                    actor_id=str(actor.user_id),
+                    trigger_type=trigger_type,
+                    run_id=str(completed.id),
                     fetched_count=fetched_count,
                     deduplicated_count=deduplicated_count,
                     curated_count=curated_count,
                     dropped_count=dropped_count,
                     failed_count=failed_count,
                 )
-                raise exc
-            except Exception as exc:
-                await self._repository.fail_ingestion_run(
-                    run.id,
-                    error_summary=type(exc).__name__,
-                    fetched_count=fetched_count,
-                    deduplicated_count=deduplicated_count,
-                    curated_count=curated_count,
-                    dropped_count=dropped_count,
-                    failed_count=failed_count,
-                )
-                raise
+                return SyncExecutionResult(run=completed, already_running=False)
+
+        except asyncio.CancelledError:
+            await self._safe_fail_run(
+                run.id,
+                error_summary="Sync cancelled during shutdown.",
+                fetched_count=fetched_count,
+                deduplicated_count=deduplicated_count,
+                curated_count=curated_count,
+                dropped_count=dropped_count,
+                failed_count=failed_count,
+            )
+            raise
+        except LlmNotConfiguredError as exc:
+            await self._repository.fail_ingestion_run(
+                run.id,
+                error_summary="LLM_API_KEY is not configured.",
+                fetched_count=fetched_count,
+                deduplicated_count=deduplicated_count,
+                curated_count=curated_count,
+                dropped_count=dropped_count,
+                failed_count=failed_count,
+            )
+            raise exc
+        except TimeoutError as exc:
+            await self._repository.fail_ingestion_run(
+                run.id,
+                error_summary="SyncTimeoutError",
+                fetched_count=fetched_count,
+                deduplicated_count=deduplicated_count,
+                curated_count=curated_count,
+                dropped_count=dropped_count,
+                failed_count=failed_count,
+            )
+            raise SyncTimeoutError("News sync exceeded its maximum execution time.") from exc
+        except Exception as exc:
+            await self._repository.fail_ingestion_run(
+                run.id,
+                error_summary=type(exc).__name__,
+                fetched_count=fetched_count,
+                deduplicated_count=deduplicated_count,
+                curated_count=curated_count,
+                dropped_count=dropped_count,
+                failed_count=failed_count,
+            )
+            raise
+        finally:
+            self._live_progress.pop(run.id, None)
 
     async def _safe_fail_run(
         self,
@@ -559,7 +903,8 @@ class NewsService:
 
     async def get_latest_sync_run(self, *, actor: ActorContext) -> IngestionRunRecord | None:
         _ = actor
-        return await self._repository.get_latest_ingestion_run()
+        latest = await self._repository.get_latest_ingestion_run()
+        return self._attach_live_progress(latest) if latest is not None else None
 
     async def list_brief_dates(
         self,

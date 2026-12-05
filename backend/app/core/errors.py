@@ -99,6 +99,23 @@ class LlmUpstreamError(AppError):
     problem_type = "https://omnibrief.local/problems/llm-upstream-error"
 
 
+class LlmRateLimitError(LlmUpstreamError):
+    """Raised when the configured LLM provider rejects a request with HTTP 429."""
+
+    def __init__(self, detail: str, *, retry_after_seconds: float | None = None) -> None:
+        super().__init__(detail)
+        self.retry_after_seconds = retry_after_seconds
+
+
+class SyncTimeoutError(AppError):
+    """Raised when a news ingestion sync exceeds its overall execution timeout."""
+
+    status_code = status.HTTP_504_GATEWAY_TIMEOUT
+    title = "News sync timed out"
+    code = "SYNC_TIMEOUT"
+    problem_type = "https://omnibrief.local/problems/sync-timeout"
+
+
 class EmbeddingUpstreamError(AppError):
     """Raised when the configured embedding provider fails or returns invalid vectors."""
 

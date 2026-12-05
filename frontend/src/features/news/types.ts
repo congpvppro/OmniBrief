@@ -10,6 +10,9 @@ export interface SyncRun {
   error_summary: string | null;
   started_at: string;
   finished_at: string | null;
+  queued_count?: number;
+  processed_count?: number;
+  progress_stage?: string | null;
 }
 
 export interface RelatedSource {

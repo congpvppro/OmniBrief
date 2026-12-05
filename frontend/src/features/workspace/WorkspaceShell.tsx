@@ -59,9 +59,19 @@ function formatRelativeTimestamp(isoTimestamp: string | null, nowMs: number): st
 
 function formatSyncStatus(latestRun: SyncRun | null, isSyncing: boolean, nowMs: number): string {
   if (isSyncing) {
-    return latestRun?.trigger_type === "scheduled"
-      ? "Syncing enabled sources (scheduled)..."
-      : "Syncing enabled sources...";
+    const prefix =
+      latestRun?.trigger_type === "scheduled"
+        ? "Syncing enabled sources (scheduled)"
+        : "Syncing enabled sources";
+    const queuedCount = latestRun?.queued_count ?? 0;
+    const processedCount = latestRun?.processed_count ?? 0;
+    if (latestRun && queuedCount > 0) {
+      if (latestRun.progress_stage === "cooldown") {
+        return `${prefix} · ${processedCount}/${queuedCount} processed (${latestRun.curated_count} saved) · waiting for rate limit...`;
+      }
+      return `${prefix} · ${processedCount}/${queuedCount} processed (${latestRun.curated_count} saved)...`;
+    }
+    return `${prefix}...`;
   }
   if (!latestRun) {
     return "Not synced yet";

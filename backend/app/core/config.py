@@ -3,11 +3,43 @@
 from __future__ import annotations
 
 from typing import Literal
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_SYNC_PG_PREFIXES = (
+    "postgres://",
+    "postgresql://",
+    "postgresql+psycopg://",
+    "postgresql+psycopg2://",
+)
+
+
+def normalize_asyncpg_database_url(raw_url: str) -> str:
+    """Normalize standard PostgreSQL URLs and `sslmode` query params for asyncpg."""
+    normalized = raw_url.strip()
+    for prefix in _SYNC_PG_PREFIXES:
+        if normalized.startswith(prefix):
+            normalized = "postgresql+asyncpg://" + normalized[len(prefix) :]
+            break
+
+    parts = urlsplit(normalized)
+    if not parts.query:
+        return normalized
+
+    params = parse_qsl(parts.query, keep_blank_values=True)
+    has_ssl = any(key == "ssl" for key, _ in params)
+    has_sslmode = any(key == "sslmode" for key, _ in params)
+    if not has_sslmode or has_ssl:
+        return normalized
+
+    rewritten_params = [("ssl" if key == "sslmode" else key, val) for key, val in params]
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(rewritten_params), parts.fragment)
+    )
 
 
 class Settings(BaseSettings):
@@ -44,7 +76,7 @@ class Settings(BaseSettings):
     news_freshness_hours: int = Field(default=72, ge=1, le=720)
     news_max_candidates_per_source: int = Field(default=20, ge=1, le=100)
     news_max_curations_per_run: int = Field(default=40, ge=1, le=200)
-    news_sync_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
+    news_sync_timeout_seconds: float = Field(default=600.0, gt=0, le=1800.0)
     news_simhash_max_distance: int = Field(default=3, ge=0, le=16)
     news_fetch_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
     news_hn_min_points: int = Field(default=50, ge=0, le=10_000)
@@ -54,6 +86,15 @@ class Settings(BaseSettings):
     news_sync_interval_minutes: int = Field(default=180, ge=1, le=10080)
     news_retention_days: int = Field(default=180, ge=1, le=3650)
     news_scheduler_enabled: bool = True
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_asyncpg_database_url(value)
+        if isinstance(value, SecretStr):
+            return SecretStr(normalize_asyncpg_database_url(value.get_secret_value()))
+        return value
 
     @field_validator("timezone")
     @classmethod

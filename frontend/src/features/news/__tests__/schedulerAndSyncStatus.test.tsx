@@ -258,4 +258,134 @@ describe("Ticket 07: Live Sync Polling, Overlap Notice & Relative Last Synced", 
     expect(screen.queryByText(/sync is already in progress/i)).not.toBeInTheDocument();
     expect(screen.getByText(/Last synced just now/i)).toBeInTheDocument();
   });
+
+  it("triggers background Sync Now, shows live chunk progress and cooldown, and refreshes Daily Brief progressively", async () => {
+    let phase: "idle" | "cooldown" | "completed" = "idle";
+    const nowIso = new Date().toISOString();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/auth/me")) {
+        return jsonResponse({
+          user_id: "00000000-0000-0000-0000-000000000001",
+          email: "owner@omnibrief.local",
+          auth_mode: "cookie",
+        });
+      }
+      if (url.endsWith("/api/v1/news/sync") && init?.method === "POST") {
+        expect(JSON.parse(String(init.body))).toEqual({ background: true });
+        phase = "cooldown";
+        return jsonResponse({
+          already_running: false,
+          run: {
+            id: "dddddddd-dddd-dddd-dddd-dddddddddddd",
+            trigger_type: "manual",
+            status: "running",
+            fetched_count: 10,
+            deduplicated_count: 0,
+            curated_count: 0,
+            dropped_count: 0,
+            failed_count: 0,
+            error_summary: null,
+            started_at: nowIso,
+            finished_at: null,
+            queued_count: 4,
+            processed_count: 0,
+            progress_stage: "curating",
+          },
+        });
+      }
+      if (url.endsWith("/api/v1/news/sync/latest")) {
+        if (phase === "idle") {
+          return jsonResponse({ run: null });
+        }
+        if (phase === "cooldown") {
+          return jsonResponse({
+            run: {
+              id: "dddddddd-dddd-dddd-dddd-dddddddddddd",
+              trigger_type: "manual",
+              status: "running",
+              fetched_count: 10,
+              deduplicated_count: 0,
+              curated_count: 1,
+              dropped_count: 0,
+              failed_count: 0,
+              error_summary: null,
+              started_at: nowIso,
+              finished_at: null,
+              queued_count: 4,
+              processed_count: 2,
+              progress_stage: "cooldown",
+            },
+          });
+        }
+        return jsonResponse({
+          run: {
+            id: "dddddddd-dddd-dddd-dddd-dddddddddddd",
+            trigger_type: "manual",
+            status: "completed",
+            fetched_count: 10,
+            deduplicated_count: 1,
+            curated_count: 2,
+            dropped_count: 7,
+            failed_count: 0,
+            error_summary: null,
+            started_at: nowIso,
+            finished_at: new Date().toISOString(),
+            queued_count: 4,
+            processed_count: 4,
+            progress_stage: null,
+          },
+        });
+      }
+      if (url.includes("/api/v1/news/brief/dates")) {
+        return jsonResponse({
+          timezone: "Asia/Ho_Chi_Minh",
+          dates: phase === "idle" ? [] : [{ date: "2026-12-03", count: 1 }],
+        });
+      }
+      if (url.includes("/api/v1/news/brief")) {
+        return jsonResponse({
+          date: "2026-12-03",
+          timezone: "Asia/Ho_Chi_Minh",
+          total: phase === "idle" ? 0 : 1,
+          limit: 50,
+          offset: 0,
+          articles: phase === "idle" ? [] : [SAMPLE_ARTICLE],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const user = userEvent.setup();
+
+    const syncButton = await screen.findByRole("button", { name: /sync now/i });
+    await user.click(syncButton);
+
+    await waitFor(
+      () => {
+        expect(
+          screen.getByText(
+            /Syncing enabled sources · 2\/4 processed \(1 saved\) · waiting for rate limit\.\.\./i,
+          ),
+        ).toBeInTheDocument();
+      },
+      { timeout: 5000 },
+    );
+    expect(screen.getByText("Scheduled Sync Intelligence Update")).toBeInTheDocument();
+
+    await act(async () => {
+      phase = "completed";
+    });
+
+    await waitFor(
+      () => {
+        expect(screen.getByText(/Synced · 2 curated · 1 deduped/i)).toBeInTheDocument();
+      },
+      { timeout: 5000 },
+    );
+    expect(screen.getByRole("button", { name: /sync now/i })).toBeEnabled();
+  });
 });

@@ -6,7 +6,7 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Body, Depends, Query, Response, status
 
 from app.bootstrap import get_news_service
 from app.core.actor import ActorContext
@@ -25,6 +25,7 @@ from app.modules.news.schemas import (
     SourceResponse,
     SyncRunEnvelope,
     SyncRunResponse,
+    SyncTriggerRequest,
     UpdateSourceRequest,
 )
 from app.modules.news.service import NewsService
@@ -36,9 +37,14 @@ router = APIRouter(prefix="/news", tags=["news"])
 async def trigger_manual_sync(
     actor: Annotated[ActorContext, Depends(get_verified_actor)],
     service: Annotated[NewsService, Depends(get_news_service)],
+    payload: Annotated[SyncTriggerRequest | None, Body()] = None,
+    background: Annotated[bool, Query()] = False,
 ) -> SyncRunEnvelope:
-    """Trigger immediate ingestion and AI curation across enabled AI Sources."""
-    result = await service.sync_sources(actor=actor, trigger_type="manual")
+    """Trigger immediate or background ingestion and AI curation across enabled AI Sources."""
+    if background or (payload is not None and payload.background):
+        result = await service.start_background_sync(actor=actor, trigger_type="manual")
+    else:
+        result = await service.sync_sources(actor=actor, trigger_type="manual")
     return SyncRunEnvelope(
         run=SyncRunResponse.from_record(result.run),
         already_running=result.already_running,

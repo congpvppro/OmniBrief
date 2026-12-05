@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from typing import Any, Protocol
 import httpx
 
 from app.core.config import LlmSettings
-from app.core.errors import LlmNotConfiguredError, LlmUpstreamError
+from app.core.errors import LlmNotConfiguredError, LlmRateLimitError, LlmUpstreamError
 from app.core.logging import log_event
 from app.infrastructure.http_safety import RETRYABLE_STATUS_CODES, sleep_backoff
 
@@ -45,12 +46,62 @@ class JsonLlmClient(Protocol):
     ) -> LlmJsonCompletion: ...
 
 
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)", re.IGNORECASE)
+
+
+def _parse_duration_seconds(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        numeric = float(cleaned)
+    except ValueError:
+        numeric = None
+    if numeric is not None:
+        return numeric if numeric >= 0 else None
+
+    matches = _DURATION_TOKEN_RE.findall(cleaned)
+    if not matches:
+        return None
+    total = 0.0
+    consumed = 0
+    for number_str, unit in matches:
+        consumed += len(number_str) + len(unit)
+        val = float(number_str)
+        lowered = unit.lower()
+        if lowered == "ms":
+            total += val / 1000.0
+        elif lowered == "s":
+            total += val
+        elif lowered == "m":
+            total += val * 60.0
+        elif lowered == "h":
+            total += val * 3600.0
+    if consumed != len(cleaned):
+        return None
+    return total
+
+
+def _parse_retry_after_seconds(headers: httpx.Headers) -> float | None:
+    for header_name in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+        parsed = _parse_duration_seconds(headers.get(header_name))
+        if parsed is not None:
+            return parsed
+    return None
+
+
 class OpenAICompatibleLlmClient:
     """Async OpenAI-compatible client targeting Groq by default."""
 
     def __init__(self, *, settings: LlmSettings, http_client: httpx.AsyncClient) -> None:
         self._settings = settings
         self._client = http_client
+
+    @property
+    def is_configured(self) -> bool:
+        return self._settings.api_key is not None
 
     async def complete_json(
         self,
@@ -128,6 +179,24 @@ class OpenAICompatibleLlmClient:
                     error_type=type(exc).__name__,
                 )
                 raise LlmUpstreamError("Failed to reach configured LLM provider.") from exc
+
+            if response.status_code == 429:
+                retry_after = _parse_retry_after_seconds(response.headers)
+                if (
+                    retry_after is not None and retry_after > 5.0
+                ) or attempt >= self._settings.max_retries:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "llm_upstream_http_error",
+                        status_code=response.status_code,
+                        model=self._settings.model,
+                        retry_after_seconds=retry_after,
+                    )
+                    raise LlmRateLimitError(
+                        "LLM provider rate-limited completion request (HTTP 429).",
+                        retry_after_seconds=retry_after,
+                    )
 
             if (
                 response.status_code in RETRYABLE_STATUS_CODES

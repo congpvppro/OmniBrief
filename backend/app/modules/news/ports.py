@@ -161,6 +161,9 @@ class IngestionRunRecord:
     error_summary: str | None
     started_at: datetime
     finished_at: datetime | None
+    queued_count: int = 0
+    processed_count: int = 0
+    progress_stage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -277,6 +280,17 @@ class NewsRepository(Protocol):
 
     async def create_ingestion_run(
         self, *, trigger_type: SyncTriggerType
+    ) -> IngestionRunRecord: ...
+
+    async def update_ingestion_run_progress(
+        self,
+        run_id: UUID,
+        *,
+        fetched_count: int,
+        deduplicated_count: int,
+        curated_count: int,
+        dropped_count: int,
+        failed_count: int,
     ) -> IngestionRunRecord: ...
 
     async def complete_ingestion_run(
