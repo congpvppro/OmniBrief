@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     owner_email: str = "owner@omnibrief.local"
     owner_password: SecretStr
     secret_key: SecretStr
+    credential_encryption_key: SecretStr | None = None
 
     session_cookie_name: str = "omnibrief_session"
     session_ttl_seconds: int = Field(default=604800, ge=300)
@@ -83,6 +84,14 @@ class Settings(BaseSettings):
     news_hn_min_comments: int = Field(default=15, ge=0, le=10_000)
     news_hf_min_upvotes: int = Field(default=5, ge=0, le=10_000)
     news_github_min_stars: int = Field(default=0, ge=0, le=1_000_000)
+    news_reddit_min_score: int = Field(default=50, ge=0, le=100_000)
+    news_reddit_min_comments: int = Field(default=10, ge=0, le=100_000)
+    news_x_min_likes: int = Field(default=25, ge=0, le=1_000_000)
+    news_x_min_reposts: int = Field(default=5, ge=0, le=1_000_000)
+    news_playwright_enabled: bool = True
+    news_playwright_timeout_seconds: float = Field(default=25.0, gt=0, le=120.0)
+    news_playwright_domain_concurrency: int = Field(default=1, ge=1, le=4)
+    news_playwright_min_delay_seconds: float = Field(default=2.0, ge=0.0, le=30.0)
     news_sync_interval_minutes: int = Field(default=180, ge=1, le=10080)
     news_retention_days: int = Field(default=180, ge=1, le=3650)
     news_scheduler_enabled: bool = True
@@ -105,7 +114,7 @@ class Settings(BaseSettings):
             raise ValueError(f"Unknown IANA timezone: {value}") from exc
         return value
 
-    @field_validator("session_cookie_secure", mode="before")
+    @field_validator("session_cookie_secure", "credential_encryption_key", mode="before")
     @classmethod
     def _empty_string_to_none(cls, value: object) -> object:
         if isinstance(value, str) and value.strip() == "":
@@ -117,6 +126,10 @@ class Settings(BaseSettings):
         secret = self.secret_key.get_secret_value()
         if len(secret) < 16:
             raise ValueError("APP_SECRET_KEY must be at least 16 characters")
+        if self.credential_encryption_key is not None:
+            cred_secret = self.credential_encryption_key.get_secret_value()
+            if len(cred_secret) < 16:
+                raise ValueError("APP_CREDENTIAL_ENCRYPTION_KEY must be at least 16 characters")
 
         if self.env == "production":
             if self.dev_auto_login:
@@ -135,6 +148,12 @@ class Settings(BaseSettings):
         if self.session_cookie_secure is not None:
             return self.session_cookie_secure
         return self.env == "production"
+
+    @property
+    def effective_credential_secret(self) -> str:
+        if self.credential_encryption_key is not None:
+            return self.credential_encryption_key.get_secret_value()
+        return self.secret_key.get_secret_value()
 
     @property
     def parsed_cors_origins(self) -> list[str]:

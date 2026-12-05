@@ -1,4 +1,4 @@
-import { ArrowBigUp, Code2, GitFork, MessageSquare, Star } from "lucide-react";
+import { ArrowBigUp, Code2, Eye, FileText, GitFork, Heart, MessageSquare, Repeat2, Star } from "lucide-react";
 import type { ArticleSummary } from "./types";
 
 interface SourceSignalBadgesProps {
@@ -10,6 +10,9 @@ const SOURCE_TYPE_BADGE_LABELS: Record<string, string> = {
   hf_papers: "HF Papers",
   hacker_news: "Hacker News",
   github_trending: "GitHub Trending",
+  youtube: "YouTube",
+  reddit: "Reddit",
+  x_kol: "X Builders",
 };
 
 function formatCount(value: number): string {
@@ -33,8 +36,27 @@ export function SourceSignalBadges({
     (typeof meta.stars === "number" ||
       typeof meta.stars_today === "number" ||
       Boolean(meta.language));
+  const hasYtSignals =
+    article.source_type === "youtube" &&
+    (Boolean(meta.has_transcript) || typeof meta.views === "number");
+  const hasRedditSignals =
+    article.source_type === "reddit" &&
+    (Boolean(meta.subreddit) ||
+      typeof meta.score === "number" ||
+      typeof meta.comments === "number");
+  const hasXSignals =
+    article.source_type === "x_kol" &&
+    (Boolean(meta.handle) || typeof meta.likes === "number" || typeof meta.reposts === "number");
 
-  if (!sourceBadge && !hasHfSignals && !hasHnSignals && !hasGhSignals) {
+  if (
+    !sourceBadge &&
+    !hasHfSignals &&
+    !hasHnSignals &&
+    !hasGhSignals &&
+    !hasYtSignals &&
+    !hasRedditSignals &&
+    !hasXSignals
+  ) {
     return null;
   }
 
@@ -170,6 +192,116 @@ export function SourceSignalBadges({
             <span>{formatCount(meta.forks)} forks</span>
           </span>
         )}
+
+      {article.source_type === "youtube" && meta.has_transcript && (
+        <span
+          className="inline-flex items-center gap-1 font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--accent-soft)",
+            borderColor: "var(--accent)",
+            color: "var(--accent)",
+          }}
+        >
+          <FileText size={13} aria-hidden="true" />
+          <span>Transcript</span>
+        </span>
+      )}
+
+      {article.source_type === "youtube" && typeof meta.views === "number" && meta.views > 0 && (
+        <span
+          className="inline-flex items-center gap-1 font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor: "var(--border-hairline)",
+            color: "var(--ink-muted)",
+          }}
+        >
+          <Eye size={13} aria-hidden="true" />
+          <span>{formatCount(meta.views)} views</span>
+        </span>
+      )}
+
+      {article.source_type === "reddit" && meta.subreddit && (
+        <span
+          className="font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor: "var(--border-hairline)",
+            color: "var(--ink-secondary)",
+          }}
+        >
+          r/{meta.subreddit}
+        </span>
+      )}
+
+      {article.source_type === "reddit" && typeof meta.score === "number" && (
+        <span
+          className="inline-flex items-center gap-1 font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--accent-soft)",
+            borderColor: "var(--accent)",
+            color: "var(--accent)",
+          }}
+        >
+          <ArrowBigUp size={14} aria-hidden="true" />
+          <span>{formatCount(meta.score)} pts</span>
+        </span>
+      )}
+
+      {article.source_type === "reddit" && typeof meta.comments === "number" && (
+        <span
+          className="inline-flex items-center gap-1 font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor: "var(--border-hairline)",
+            color: "var(--ink-muted)",
+          }}
+        >
+          <MessageSquare size={13} aria-hidden="true" />
+          <span>{formatCount(meta.comments)} comments</span>
+        </span>
+      )}
+
+      {article.source_type === "x_kol" && meta.handle && (
+        <span
+          className="font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor: "var(--border-hairline)",
+            color: "var(--ink-secondary)",
+          }}
+        >
+          @{meta.handle}
+        </span>
+      )}
+
+      {article.source_type === "x_kol" && typeof meta.likes === "number" && (
+        <span
+          className="inline-flex items-center gap-1 font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--accent-soft)",
+            borderColor: "var(--accent)",
+            color: "var(--accent)",
+          }}
+        >
+          <Heart size={13} aria-hidden="true" />
+          <span>{formatCount(meta.likes)} likes</span>
+        </span>
+      )}
+
+      {article.source_type === "x_kol" && typeof meta.reposts === "number" && (
+        <span
+          className="inline-flex items-center gap-1 font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderColor: "var(--border-hairline)",
+            color: "var(--ink-muted)",
+          }}
+        >
+          <Repeat2 size={13} aria-hidden="true" />
+          <span>{formatCount(meta.reposts)} reposts</span>
+        </span>
+      )}
     </div>
   );
 }

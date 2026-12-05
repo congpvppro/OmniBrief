@@ -11,9 +11,46 @@ from uuid import UUID
 
 from app.modules.news.domain import DefaultSourceSeed
 
-SourceType = Literal["rss", "hf_papers", "hacker_news", "github_trending"]
+SourceType = Literal[
+    "rss",
+    "hf_papers",
+    "hacker_news",
+    "github_trending",
+    "youtube",
+    "reddit",
+    "x_kol",
+]
+ScraperProvider = Literal["x", "reddit"]
+CredentialStatusType = Literal["connected", "reauth_required", "not_configured"]
 SyncTriggerType = Literal["manual", "scheduled"]
 SyncStatusType = Literal["running", "completed", "failed"]
+
+
+@dataclass(frozen=True)
+class StoredScraperCredential:
+    """Persisted encrypted scraper credential row scoped by Owner and provider."""
+
+    id: UUID
+    owner_id: UUID
+    provider: ScraperProvider
+    encrypted_payload: str
+    cookie_count: int
+    status: str
+    status_detail: str | None
+    last_verified_at: datetime | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ScraperCredentialRecord:
+    """Safe non-secret summary of a scraper provider's authentication status."""
+
+    provider: ScraperProvider
+    status: CredentialStatusType
+    status_detail: str | None
+    cookie_count: int
+    last_verified_at: datetime | None
+    updated_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -242,6 +279,16 @@ class SourceUrlValidator(Protocol):
     async def validate(self, raw_url: str) -> str: ...
 
 
+class ScraperCredentialStore(Protocol):
+    """Port loading decrypted scraper cookies and reporting expired/revoked sessions."""
+
+    async def load_cookies(self, provider: ScraperProvider) -> list[dict[str, object]]: ...
+
+    async def mark_reauth_required(self, provider: ScraperProvider, *, reason: str) -> None: ...
+
+    async def mark_verified(self, provider: ScraperProvider) -> None: ...
+
+
 class NewsRepository(Protocol):
     """Persistence port owned by `news` application services."""
 
@@ -351,3 +398,37 @@ class NewsRepository(Protocol):
     async def search_articles(self, *, query: str, limit: int) -> list[ArticleRecord]: ...
 
     async def list_trending_repos(self, *, limit: int) -> list[ArticleRecord]: ...
+
+    async def list_scraper_credentials(
+        self, *, owner_id: UUID
+    ) -> list[StoredScraperCredential]: ...
+
+    async def get_scraper_credential(
+        self, *, owner_id: UUID, provider: ScraperProvider
+    ) -> StoredScraperCredential | None: ...
+
+    async def upsert_scraper_credential(
+        self,
+        *,
+        owner_id: UUID,
+        provider: ScraperProvider,
+        encrypted_payload: str,
+        cookie_count: int,
+        status: str,
+        status_detail: str | None,
+        last_verified_at: datetime | None,
+    ) -> StoredScraperCredential: ...
+
+    async def update_scraper_credential_status(
+        self,
+        *,
+        owner_id: UUID,
+        provider: ScraperProvider,
+        status: str,
+        status_detail: str | None,
+        last_verified_at: datetime | None = None,
+    ) -> None: ...
+
+    async def delete_scraper_credential(
+        self, *, owner_id: UUID, provider: ScraperProvider
+    ) -> bool: ...

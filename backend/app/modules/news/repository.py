@@ -7,6 +7,7 @@ import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
+from typing import cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, any_, delete, func, or_, select, text, update
@@ -24,7 +25,12 @@ from app.modules.news.domain import (
     canonicalize_url,
 )
 from app.modules.news.errors import DuplicateSourceUrlError
-from app.modules.news.models import IngestionRunModel, NewsArticleModel, SourceModel
+from app.modules.news.models import (
+    IngestionRunModel,
+    NewsArticleModel,
+    ScraperCredentialModel,
+    SourceModel,
+)
 from app.modules.news.ports import (
     ArticleRecord,
     BriefDateCount,
@@ -35,7 +41,9 @@ from app.modules.news.ports import (
     NewSourceData,
     PersistArticlesResult,
     RecentArticleFingerprint,
+    ScraperProvider,
     SourceRecord,
+    StoredScraperCredential,
     SyncRunAcquisition,
     SyncTriggerType,
 )
@@ -96,6 +104,20 @@ def _to_run_record(row: IngestionRunModel) -> IngestionRunRecord:
     )
 
 
+def _to_credential_record(row: ScraperCredentialModel) -> StoredScraperCredential:
+    return StoredScraperCredential(
+        id=row.id,
+        owner_id=row.owner_id,
+        provider=cast(ScraperProvider, row.provider),
+        encrypted_payload=row.encrypted_payload,
+        cookie_count=row.cookie_count,
+        status=row.status,
+        status_detail=row.status_detail,
+        last_verified_at=row.last_verified_at,
+        updated_at=row.updated_at,
+    )
+
+
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -138,7 +160,7 @@ class SqlNewsRepository:
                 "source_type": seed.source_type,
                 "url": canonicalize_url(seed.url),
                 "category": seed.category,
-                "is_enabled": True,
+                "is_enabled": seed.is_enabled,
                 "config_json": {},
                 "last_fetched_at": None,
                 "created_at": now,
@@ -901,3 +923,108 @@ class SqlNewsRepository:
         async with self._session_scope() as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [_to_article_record(row) for row in rows]
+
+    async def list_scraper_credentials(self, *, owner_id: UUID) -> list[StoredScraperCredential]:
+        stmt = (
+            select(ScraperCredentialModel)
+            .where(ScraperCredentialModel.owner_id == owner_id)
+            .order_by(ScraperCredentialModel.provider.asc())
+        )
+        async with self._session_scope() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [_to_credential_record(row) for row in rows]
+
+    async def get_scraper_credential(
+        self, *, owner_id: UUID, provider: ScraperProvider
+    ) -> StoredScraperCredential | None:
+        stmt = select(ScraperCredentialModel).where(
+            ScraperCredentialModel.owner_id == owner_id,
+            ScraperCredentialModel.provider == provider,
+        )
+        async with self._session_scope() as session:
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            return _to_credential_record(row) if row is not None else None
+
+    async def upsert_scraper_credential(
+        self,
+        *,
+        owner_id: UUID,
+        provider: ScraperProvider,
+        encrypted_payload: str,
+        cookie_count: int,
+        status: str,
+        status_detail: str | None,
+        last_verified_at: datetime | None,
+    ) -> StoredScraperCredential:
+        now = datetime.now(UTC)
+        stmt = (
+            pg_insert(ScraperCredentialModel)
+            .values(
+                id=uuid4(),
+                owner_id=owner_id,
+                provider=provider,
+                encrypted_payload=encrypted_payload,
+                cookie_count=cookie_count,
+                status=status,
+                status_detail=status_detail,
+                last_verified_at=last_verified_at,
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                constraint="uq_scraper_credentials_owner_provider",
+                set_={
+                    "encrypted_payload": encrypted_payload,
+                    "cookie_count": cookie_count,
+                    "status": status,
+                    "status_detail": status_detail,
+                    "last_verified_at": last_verified_at,
+                    "updated_at": now,
+                },
+            )
+            .returning(ScraperCredentialModel)
+        )
+        async with self._session_scope(write=True) as session:
+            row = (await session.execute(stmt)).scalar_one()
+            return _to_credential_record(row)
+
+    async def update_scraper_credential_status(
+        self,
+        *,
+        owner_id: UUID,
+        provider: ScraperProvider,
+        status: str,
+        status_detail: str | None,
+        last_verified_at: datetime | None = None,
+    ) -> None:
+        now = datetime.now(UTC)
+        values: dict[str, object] = {
+            "status": status,
+            "status_detail": status_detail,
+            "updated_at": now,
+        }
+        if last_verified_at is not None:
+            values["last_verified_at"] = last_verified_at
+        stmt = (
+            update(ScraperCredentialModel)
+            .where(
+                ScraperCredentialModel.owner_id == owner_id,
+                ScraperCredentialModel.provider == provider,
+            )
+            .values(**values)
+        )
+        async with self._session_scope(write=True) as session:
+            await session.execute(stmt)
+
+    async def delete_scraper_credential(self, *, owner_id: UUID, provider: ScraperProvider) -> bool:
+        stmt = (
+            delete(ScraperCredentialModel)
+            .where(
+                ScraperCredentialModel.owner_id == owner_id,
+                ScraperCredentialModel.provider == provider,
+            )
+            .returning(ScraperCredentialModel.id)
+        )
+        async with self._session_scope(write=True) as session:
+            deleted = (await session.execute(stmt)).scalar_one_or_none()
+            return deleted is not None

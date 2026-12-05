@@ -12,11 +12,15 @@ import type {
   DailyBriefResponse,
   LatestSyncEnvelope,
   RelatedSource,
+  ScraperCredentialItem,
+  ScraperCredentialListResponse,
+  ScraperProvider,
   SourceItem,
   SourceListResponse,
   SyncRun,
   SyncRunEnvelope,
   UpdateSourcePayload,
+  UpsertScraperCredentialPayload,
 } from "./types";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -103,6 +107,29 @@ function parseArticleMetadata(raw: unknown): ArticleMetadata {
   }
   if (Array.isArray(raw.authors)) {
     metadata.authors = raw.authors.filter((a): a is string => typeof a === "string");
+  }
+  if (typeof raw.views === "number" && Number.isFinite(raw.views)) metadata.views = raw.views;
+  if (typeof raw.channel_name === "string" && raw.channel_name.trim()) {
+    metadata.channel_name = raw.channel_name;
+  }
+  if (typeof raw.has_transcript === "boolean") metadata.has_transcript = raw.has_transcript;
+  if (typeof raw.transcript_language === "string" && raw.transcript_language.trim()) {
+    metadata.transcript_language = raw.transcript_language;
+  }
+  if (typeof raw.video_id === "string" && raw.video_id.trim()) metadata.video_id = raw.video_id;
+  if (typeof raw.subreddit === "string" && raw.subreddit.trim()) metadata.subreddit = raw.subreddit;
+  if (typeof raw.score === "number" && Number.isFinite(raw.score)) metadata.score = raw.score;
+  if (typeof raw.fetch_mode === "string" && raw.fetch_mode.trim()) {
+    metadata.fetch_mode = raw.fetch_mode;
+  }
+  if (typeof raw.handle === "string" && raw.handle.trim()) metadata.handle = raw.handle;
+  if (typeof raw.tweet_id === "string" && raw.tweet_id.trim()) metadata.tweet_id = raw.tweet_id;
+  if (typeof raw.likes === "number" && Number.isFinite(raw.likes)) metadata.likes = raw.likes;
+  if (typeof raw.reposts === "number" && Number.isFinite(raw.reposts)) {
+    metadata.reposts = raw.reposts;
+  }
+  if (typeof raw.replies === "number" && Number.isFinite(raw.replies)) {
+    metadata.replies = raw.replies;
   }
   return metadata;
 }
@@ -387,6 +414,65 @@ export async function updateSource(
 export async function deleteSource(sourceId: string): Promise<void> {
   await apiRequest(
     `/api/v1/news/sources/${encodeURIComponent(sourceId)}`,
+    { method: "DELETE" },
+    () => undefined,
+  );
+}
+
+function parseScraperCredentialItem(raw: unknown): ScraperCredentialItem {
+  if (!isRecord(raw) || (raw.provider !== "x" && raw.provider !== "reddit")) {
+    throw new Error("Invalid ScraperCredential contract returned by API.");
+  }
+  const status =
+    raw.status === "connected" || raw.status === "reauth_required"
+      ? raw.status
+      : "not_configured";
+  return {
+    provider: raw.provider,
+    status,
+    status_detail: typeof raw.status_detail === "string" ? raw.status_detail : null,
+    cookie_count: typeof raw.cookie_count === "number" ? raw.cookie_count : 0,
+    last_verified_at: typeof raw.last_verified_at === "string" ? raw.last_verified_at : null,
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : null,
+  };
+}
+
+function parseScraperCredentialListResponse(payload: unknown): ScraperCredentialListResponse {
+  if (!isRecord(payload) || !Array.isArray(payload.credentials)) {
+    throw new Error("Invalid ScraperCredentialList contract returned by API.");
+  }
+  return {
+    credentials: payload.credentials.map(parseScraperCredentialItem),
+  };
+}
+
+export async function fetchScraperCredentials(
+  signal?: AbortSignal,
+): Promise<ScraperCredentialListResponse> {
+  return apiRequest(
+    "/api/v1/news/scraper-credentials",
+    { method: "GET", signal },
+    parseScraperCredentialListResponse,
+  );
+}
+
+export async function saveScraperCredentials(
+  provider: ScraperProvider,
+  payload: UpsertScraperCredentialPayload,
+): Promise<ScraperCredentialItem> {
+  return apiRequest(
+    `/api/v1/news/scraper-credentials/${encodeURIComponent(provider)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+    parseScraperCredentialItem,
+  );
+}
+
+export async function deleteScraperCredentials(provider: ScraperProvider): Promise<void> {
+  await apiRequest(
+    `/api/v1/news/scraper-credentials/${encodeURIComponent(provider)}`,
     { method: "DELETE" },
     () => undefined,
   );

@@ -11,7 +11,7 @@ from fastapi import APIRouter, Body, Depends, Query, Response, status
 from app.bootstrap import get_news_service
 from app.core.actor import ActorContext
 from app.core.auth import get_verified_actor
-from app.modules.news.ports import SourceType
+from app.modules.news.ports import ScraperProvider, SourceType
 from app.modules.news.schemas import (
     ArticleDetailResponse,
     ArticleSummaryResponse,
@@ -21,12 +21,15 @@ from app.modules.news.schemas import (
     CreateSourceRequest,
     DailyBriefResponse,
     LatestSyncRunEnvelope,
+    ScraperCredentialListResponse,
+    ScraperCredentialResponse,
     SourceListResponse,
     SourceResponse,
     SyncRunEnvelope,
     SyncRunResponse,
     SyncTriggerRequest,
     UpdateSourceRequest,
+    UpsertScraperCredentialRequest,
 )
 from app.modules.news.service import NewsService
 
@@ -189,4 +192,43 @@ async def delete_source(
 ) -> Response:
     """Delete a configured AI News Source."""
     await service.delete_source(actor=actor, source_id=source_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/scraper-credentials", response_model=ScraperCredentialListResponse)
+async def list_scraper_credentials(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+) -> ScraperCredentialListResponse:
+    """Return non-secret status for authenticated scraper providers (`ING-04`)."""
+    records = await service.list_scraper_credentials(actor=actor)
+    return ScraperCredentialListResponse(
+        credentials=[ScraperCredentialResponse.from_record(item) for item in records]
+    )
+
+
+@router.put("/scraper-credentials/{provider}", response_model=ScraperCredentialResponse)
+async def save_scraper_credentials(
+    provider: ScraperProvider,
+    payload: UpsertScraperCredentialRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+) -> ScraperCredentialResponse:
+    """Encrypt and store session cookies for the specified scraper provider."""
+    saved = await service.save_scraper_credentials(
+        actor=actor,
+        provider=provider,
+        cookies=payload.to_cookie_dicts(provider),
+    )
+    return ScraperCredentialResponse.from_record(saved)
+
+
+@router.delete("/scraper-credentials/{provider}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_scraper_credentials(
+    provider: ScraperProvider,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+) -> Response:
+    """Remove stored session cookies for the specified scraper provider."""
+    await service.delete_scraper_credentials(actor=actor, provider=provider)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

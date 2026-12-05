@@ -14,12 +14,26 @@ from app.infrastructure.http_safety import (
     safe_http_get,
     sleep_backoff,
 )
+from app.modules.news.ports import ScraperProvider
 
 USER_AGENT = "OmniBrief/0.1 (+https://omnibrief.local)"
 
 
 class SourceFetchError(Exception):
     """Raised when an upstream Source fails after bounded transient retries."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ScraperReauthRequiredError(SourceFetchError):
+    """Raised when authenticated scraper cookies are missing, expired, or rejected."""
+
+    def __init__(self, *, provider: ScraperProvider, reason: str) -> None:
+        super().__init__(reason)
+        self.provider = provider
+        self.reason = reason
 
 
 async def http_get_with_retries(
@@ -48,7 +62,10 @@ async def http_get_with_retries(
                 await sleep_backoff(attempt, response.headers.get("Retry-After"))
                 continue
             if response.status_code >= 400:
-                raise SourceFetchError(f"Upstream Source returned HTTP {response.status_code}.")
+                raise SourceFetchError(
+                    f"Upstream Source returned HTTP {response.status_code}.",
+                    status_code=response.status_code,
+                )
             return response
         except UnsafeOutboundUrlError as exc:
             raise SourceFetchError("Upstream Source URL failed outbound safety check.") from exc

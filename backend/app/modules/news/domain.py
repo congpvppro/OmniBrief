@@ -54,6 +54,7 @@ class DefaultSourceSeed:
     url: str
     category: str
     source_type: str = "rss"
+    is_enabled: bool = True
 
 
 DEFAULT_AI_RSS_SOURCES: tuple[DefaultSourceSeed, ...] = (
@@ -118,10 +119,177 @@ DEFAULT_MULTI_SOURCE_SEEDS: tuple[DefaultSourceSeed, ...] = (
     ),
 )
 
+DEFAULT_PHASE15_SOURCES: tuple[DefaultSourceSeed, ...] = (
+    DefaultSourceSeed(
+        "Andrej Karpathy",
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCXUPKJO5MZQN11PqgIvyuvQ",
+        "AI Video",
+        source_type="youtube",
+        is_enabled=True,
+    ),
+    DefaultSourceSeed(
+        "Two Minute Papers",
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCbfYPyITQ-7l4upoX8nvctg",
+        "AI Video",
+        source_type="youtube",
+        is_enabled=True,
+    ),
+    DefaultSourceSeed(
+        "Yannic Kilcher",
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCZHmQk67mSJgfCCTn7xBfew",
+        "AI Video",
+        source_type="youtube",
+        is_enabled=True,
+    ),
+    DefaultSourceSeed(
+        "r/MachineLearning",
+        "https://www.reddit.com/r/MachineLearning/hot.json",
+        "Reddit Discussions",
+        source_type="reddit",
+        is_enabled=True,
+    ),
+    DefaultSourceSeed(
+        "r/LocalLLaMA",
+        "https://www.reddit.com/r/LocalLLaMA/hot.json",
+        "Reddit Discussions",
+        source_type="reddit",
+        is_enabled=True,
+    ),
+    DefaultSourceSeed(
+        "Andrej Karpathy (X)",
+        "https://x.com/karpathy",
+        "X KOL",
+        source_type="x_kol",
+        is_enabled=False,
+    ),
+    DefaultSourceSeed(
+        "OpenAI (X)",
+        "https://x.com/OpenAI",
+        "X KOL",
+        source_type="x_kol",
+        is_enabled=False,
+    ),
+    DefaultSourceSeed(
+        "Anthropic (X)",
+        "https://x.com/AnthropicAI",
+        "X KOL",
+        source_type="x_kol",
+        is_enabled=False,
+    ),
+)
+
 DEFAULT_NEWS_SOURCES: tuple[DefaultSourceSeed, ...] = (
     *DEFAULT_AI_RSS_SOURCES,
     *DEFAULT_MULTI_SOURCE_SEEDS,
+    *DEFAULT_PHASE15_SOURCES,
 )
+
+
+_YOUTUBE_CHANNEL_PATH_RE = re.compile(r"^/channel/(UC[A-Za-z0-9_-]{10,})/?$")
+_YOUTUBE_CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{10,}$")
+_REDDIT_SHORTHAND_RE = re.compile(r"^/?r/([A-Za-z0-9_]{2,32})/?$")
+_REDDIT_PATH_RE = re.compile(r"^/r/([A-Za-z0-9_]{2,32})(?:/(hot|new|top|rising)(?:\.json)?)?/?$")
+_X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+_X_RESERVED_PATHS = frozenset(
+    {
+        "home",
+        "explore",
+        "notifications",
+        "messages",
+        "search",
+        "settings",
+        "i",
+        "login",
+        "signup",
+        "intent",
+    }
+)
+
+
+def normalize_youtube_source_url(raw_url: str) -> str:
+    """Normalize YouTube channel URLs or Atom feeds into canonical channel feed URLs."""
+    parsed = urlparse(raw_url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or host not in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+    }:
+        raise ValueError(
+            "YouTube Source URL must target youtube.com/channel/UC... "
+            "or /feeds/videos.xml?channel_id=UC..."
+        )
+    if parsed.path == "/feeds/videos.xml":
+        params = dict(parse_qsl(parsed.query, keep_blank_values=False))
+        channel_id = params.get("channel_id", "").strip()
+        if not _YOUTUBE_CHANNEL_ID_RE.match(channel_id):
+            raise ValueError("YouTube feed URL must include a valid UC... channel_id.")
+        return f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    match = _YOUTUBE_CHANNEL_PATH_RE.match(parsed.path)
+    if match:
+        return f"https://www.youtube.com/feeds/videos.xml?channel_id={match.group(1)}"
+    raise ValueError(
+        "YouTube Source URL must use /channel/UC... or /feeds/videos.xml?channel_id=UC..."
+    )
+
+
+def normalize_reddit_source_url(raw_url: str) -> str:
+    """Normalize `r/sub` shorthands or Reddit URLs into canonical JSON listing URLs."""
+    trimmed = raw_url.strip()
+    shorthand = _REDDIT_SHORTHAND_RE.match(trimmed)
+    if shorthand:
+        return f"https://www.reddit.com/r/{shorthand.group(1)}/hot.json"
+
+    parsed = urlparse(trimmed)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or host not in {
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+    }:
+        raise ValueError("Reddit Source URL must be `r/<subreddit>` or a reddit.com/r/... URL.")
+
+    match = _REDDIT_PATH_RE.match(parsed.path)
+    if not match:
+        raise ValueError(
+            "Reddit Source URL must target a valid subreddit listing (/r/<subreddit>)."
+        )
+    subreddit = match.group(1)
+    listing = match.group(2) or "hot"
+    return f"https://www.reddit.com/r/{subreddit}/{listing}.json"
+
+
+def normalize_x_kol_source_url(raw_url: str) -> str:
+    """Normalize `@handle` or x.com/twitter.com profile URLs into canonical https://x.com/<handle>."""
+    trimmed = raw_url.strip()
+    if trimmed.startswith("@"):
+        handle = trimmed[1:]
+        if not _X_HANDLE_RE.match(handle) or handle.lower() in _X_RESERVED_PATHS:
+            raise ValueError("X handle must be 1-15 letters, digits, or underscores.")
+        return f"https://x.com/{handle}"
+
+    parsed = urlparse(trimmed)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"http", "https"} or host not in {
+        "x.com",
+        "www.x.com",
+        "twitter.com",
+        "www.twitter.com",
+    }:
+        raise ValueError("X Source URL must be `@handle` or an x.com/<handle> profile URL.")
+
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if len(segments) != 1:
+        raise ValueError(
+            "X Source URL must point directly to a single user profile (`x.com/<handle>`)."
+        )
+    handle = segments[0]
+    if not _X_HANDLE_RE.match(handle) or handle.lower() in _X_RESERVED_PATHS:
+        raise ValueError("X Source URL contains an invalid or reserved handle.")
+    return f"https://x.com/{handle}"
 
 
 def canonicalize_url(raw_url: str) -> str:

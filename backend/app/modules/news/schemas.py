@@ -13,7 +13,10 @@ from app.modules.news.ports import (
     BriefDateCount,
     BriefFacets,
     BriefSourceFacet,
+    CredentialStatusType,
     IngestionRunRecord,
+    ScraperCredentialRecord,
+    ScraperProvider,
     SourceRecord,
 )
 
@@ -59,12 +62,12 @@ class SourceListResponse(BaseModel):
 
 
 class CreateSourceRequest(BaseModel):
-    """Payload for registering a custom RSS Source."""
+    """Payload for registering a custom AI News Source."""
 
     name: str = Field(min_length=1, max_length=200)
     url: str = Field(min_length=1, max_length=2048)
     category: str = Field(default="Custom RSS", min_length=1, max_length=64)
-    source_type: Literal["rss"] = "rss"
+    source_type: Literal["rss", "youtube", "reddit", "x_kol"] = "rss"
     is_enabled: bool = True
 
     @field_validator("name", "url", "category")
@@ -93,6 +96,84 @@ class SyncTriggerRequest(BaseModel):
     """Optional request body controlling synchronous vs background sync execution."""
 
     background: bool = False
+
+
+class ScraperCookieInput(BaseModel):
+    """Single authenticated cookie item submitted for scraper authentication."""
+
+    name: str = Field(min_length=1, max_length=200)
+    value: str = Field(min_length=1, max_length=4096)
+    domain: str | None = Field(default=None, max_length=255)
+    path: str = Field(default="/", min_length=1, max_length=255)
+    secure: bool | None = None
+    httpOnly: bool | None = None
+    sameSite: Literal["Strict", "Lax", "None"] | None = None
+
+
+class UpsertScraperCredentialRequest(BaseModel):
+    """Write-only payload accepting X cookie fields or a structured cookie list."""
+
+    auth_token: str | None = Field(default=None, max_length=4096)
+    ct0: str | None = Field(default=None, max_length=4096)
+    cookies: list[ScraperCookieInput] | None = Field(default=None, max_length=50)
+
+    def to_cookie_dicts(self, provider: ScraperProvider) -> list[dict[str, object]]:
+        """Normalize incoming credential formats into Playwright-compatible cookie dicts."""
+        if self.cookies is not None and len(self.cookies) > 0:
+            return [item.model_dump(exclude_none=True) for item in self.cookies]
+        if provider == "x" and (self.auth_token is not None or self.ct0 is not None):
+            items: list[dict[str, object]] = []
+            if self.auth_token and self.auth_token.strip():
+                items.append(
+                    {
+                        "name": "auth_token",
+                        "value": self.auth_token.strip(),
+                        "domain": ".x.com",
+                        "path": "/",
+                        "secure": True,
+                        "httpOnly": True,
+                    }
+                )
+            if self.ct0 and self.ct0.strip():
+                items.append(
+                    {
+                        "name": "ct0",
+                        "value": self.ct0.strip(),
+                        "domain": ".x.com",
+                        "path": "/",
+                        "secure": True,
+                    }
+                )
+            return items
+        return []
+
+
+class ScraperCredentialResponse(BaseModel):
+    """Non-secret status summary for a scraper authentication provider (`ING-04`)."""
+
+    provider: ScraperProvider
+    status: CredentialStatusType
+    status_detail: str | None = None
+    cookie_count: int = 0
+    last_verified_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    @classmethod
+    def from_record(cls, record: ScraperCredentialRecord) -> ScraperCredentialResponse:
+        return cls(
+            provider=record.provider,
+            status=record.status,
+            status_detail=record.status_detail,
+            cookie_count=record.cookie_count,
+            last_verified_at=record.last_verified_at,
+            updated_at=record.updated_at,
+        )
+
+
+class ScraperCredentialListResponse(BaseModel):
+    """Configured and unconfigured scraper auth provider summaries."""
+
+    credentials: list[ScraperCredentialResponse]
 
 
 class SyncRunResponse(BaseModel):

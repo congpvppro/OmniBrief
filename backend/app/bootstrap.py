@@ -11,6 +11,8 @@ from fastapi import Request
 
 from app.core.auth import OwnerAuthService
 from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.crypto import SecretBox
+from app.infrastructure.browser.playwright_runner import BrowserPageFetcher, PlaywrightBrowserRunner
 from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseManager
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
 from app.modules.news.curation import NewsCurationWorkflow
@@ -21,7 +23,10 @@ from app.modules.news.embeddings import (
 from app.modules.news.fetchers.github_trending import GithubTrendingSourceFetcher
 from app.modules.news.fetchers.hacker_news import HackerNewsSourceFetcher
 from app.modules.news.fetchers.hf_papers import HfPapersSourceFetcher
+from app.modules.news.fetchers.reddit import RedditSourceFetcher
 from app.modules.news.fetchers.rss import RssSourceFetcher
+from app.modules.news.fetchers.x_kol import XKolSourceFetcher
+from app.modules.news.fetchers.youtube import YoutubeSourceFetcher
 from app.modules.news.ports import (
     ArticleCurator,
     ArticleEmbedder,
@@ -30,7 +35,11 @@ from app.modules.news.ports import (
     SourceUrlValidator,
 )
 from app.modules.news.repository import SqlNewsRepository
-from app.modules.news.service import NewsService, OutboundSourceUrlValidator
+from app.modules.news.service import (
+    NewsService,
+    OutboundSourceUrlValidator,
+    OwnerScraperCredentialStore,
+)
 from app.workers.news_scheduler import NewsSyncScheduler
 
 
@@ -45,6 +54,7 @@ class AppContainer:
     news_scheduler: NewsSyncScheduler | None = None
     db_manager: DatabaseManager | None = None
     http_client: httpx.AsyncClient | None = None
+    browser_runner: BrowserPageFetcher | None = None
 
 
 def build_container(
@@ -59,6 +69,7 @@ def build_container(
     news_embedder: ArticleEmbedder | None = None,
     source_url_validator: SourceUrlValidator | None = None,
     news_scheduler: NewsSyncScheduler | None = None,
+    browser_fetcher: BrowserPageFetcher | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -94,6 +105,27 @@ def build_container(
     ):
         http_client = httpx.AsyncClient(follow_redirects=False)
 
+    secret_box = SecretBox(settings.effective_credential_secret)
+    credential_store = OwnerScraperCredentialStore(
+        repository=resolved_repo,
+        secret_box=secret_box,
+        owner_id=settings.owner_id,
+    )
+
+    owned_browser_runner: BrowserPageFetcher | None = None
+    resolved_browser_fetcher: BrowserPageFetcher | None = browser_fetcher
+    if (
+        resolved_browser_fetcher is None
+        and news_fetchers is None
+        and settings.news_playwright_enabled
+    ):
+        owned_browser_runner = PlaywrightBrowserRunner(
+            timeout_seconds=settings.news_playwright_timeout_seconds,
+            domain_concurrency=settings.news_playwright_domain_concurrency,
+            min_delay_seconds=settings.news_playwright_min_delay_seconds,
+        )
+        resolved_browser_fetcher = owned_browser_runner
+
     resolved_fetchers: Mapping[str, SourceFetcher]
     if news_fetchers is not None:
         resolved_fetchers = news_fetchers
@@ -119,6 +151,24 @@ def build_container(
                 http_client=http_client,
                 timeout_seconds=settings.news_fetch_timeout_seconds,
                 min_stars=settings.news_github_min_stars,
+            ),
+            "youtube": YoutubeSourceFetcher(
+                http_client=http_client,
+                timeout_seconds=settings.news_fetch_timeout_seconds,
+            ),
+            "reddit": RedditSourceFetcher(
+                http_client=http_client,
+                timeout_seconds=settings.news_fetch_timeout_seconds,
+                min_score=settings.news_reddit_min_score,
+                min_comments=settings.news_reddit_min_comments,
+                browser_fetcher=resolved_browser_fetcher,
+                credential_store=credential_store,
+            ),
+            "x_kol": XKolSourceFetcher(
+                browser_fetcher=resolved_browser_fetcher,
+                credential_store=credential_store,
+                min_likes=settings.news_x_min_likes,
+                min_reposts=settings.news_x_min_reposts,
             ),
         }
 
@@ -165,6 +215,7 @@ def build_container(
         embedder=resolved_embedder,
         embedding_settings=resolved_embedding,
         source_url_validator=resolved_validator,
+        secret_box=secret_box,
     )
 
     resolved_scheduler: NewsSyncScheduler | None = None
@@ -189,6 +240,7 @@ def build_container(
         news_scheduler=resolved_scheduler,
         db_manager=db_manager,
         http_client=http_client,
+        browser_runner=owned_browser_runner,
     )
 
 
