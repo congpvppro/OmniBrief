@@ -50,3 +50,30 @@ class InvalidTimezoneError(AppError):
     title = "Invalid timezone"
     code = "INVALID_TIMEZONE"
     problem_type = "https://omnibrief.local/problems/invalid-timezone"
+
+
+class InvalidScraperCredentialError(AppError):
+    """Raised when submitted scraper cookies or credentials fail validation."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    title = "Invalid scraper credentials"
+    code = "INVALID_SCRAPER_CREDENTIALS"
+    problem_type = "https://omnibrief.local/problems/invalid-scraper-credentials"
+
+
+class InteractiveLoginUnavailableError(AppError):
+    """Raised when headed interactive browser login cannot be launched in this environment."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Interactive login unavailable"
+    code = "INTERACTIVE_LOGIN_UNAVAILABLE"
+    problem_type = "https://omnibrief.local/problems/interactive-login-unavailable"
+
+
+class InteractiveLoginFailedError(AppError):
+    """Raised when an interactive browser login attempt closes, times out, or conflicts."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Interactive login failed"
+    code = "INTERACTIVE_LOGIN_FAILED"
+    problem_type = "https://omnibrief.local/problems/interactive-login-failed"

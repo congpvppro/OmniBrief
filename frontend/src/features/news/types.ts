@@ -36,6 +36,19 @@ export interface ArticleMetadata {
   arxiv_url?: string;
   repo_full_name?: string;
   authors?: string[];
+  views?: number;
+  channel_name?: string;
+  has_transcript?: boolean;
+  transcript_language?: string;
+  video_id?: string;
+  subreddit?: string;
+  score?: number;
+  fetch_mode?: string;
+  handle?: string;
+  tweet_id?: string;
+  likes?: number;
+  reposts?: number;
+  replies?: number;
 }
 
 export interface ArticleSummary {
@@ -130,10 +143,13 @@ export interface SourceListResponse {
   total: number;
 }
 
+export type ConfigurableSourceType = "rss" | "youtube" | "reddit" | "x_kol";
+
 export interface CreateSourcePayload {
   name: string;
   url: string;
   category?: string;
+  source_type?: ConfigurableSourceType;
 }
 
 export interface UpdateSourcePayload {
@@ -141,4 +157,33 @@ export interface UpdateSourcePayload {
   url?: string;
   category?: string;
   is_enabled?: boolean;
+}
+
+export type ScraperProvider = "x" | "reddit";
+export type CredentialStatus = "connected" | "reauth_required" | "not_configured";
+
+export interface ScraperCredentialItem {
+  provider: ScraperProvider;
+  status: CredentialStatus;
+  status_detail: string | null;
+  cookie_count: number;
+  last_verified_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ScraperCredentialListResponse {
+  credentials: ScraperCredentialItem[];
+}
+
+export interface ScraperCookieInput {
+  name: string;
+  value: string;
+  domain?: string;
+  path?: string;
+}
+
+export interface UpsertScraperCredentialPayload {
+  auth_token?: string;
+  ct0?: string;
+  cookies?: ScraperCookieInput[];
 }

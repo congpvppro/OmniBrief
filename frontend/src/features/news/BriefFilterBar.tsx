@@ -22,6 +22,9 @@ const SOURCE_TYPE_OPTIONS: ReadonlyArray<{ sourceType: string; label: string }> 
   { sourceType: "hf_papers", label: "HF Papers" },
   { sourceType: "hacker_news", label: "Hacker News" },
   { sourceType: "github_trending", label: "GitHub Trending" },
+  { sourceType: "youtube", label: "YouTube" },
+  { sourceType: "reddit", label: "Reddit" },
+  { sourceType: "x_kol", label: "X Builders" },
 ];
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -88,6 +91,10 @@ export function BriefFilterBar({
 
   const visibleSourceTypes = SOURCE_TYPE_OPTIONS.filter((opt) =>
     facets.source_types.includes(opt.sourceType),
+  );
+  const visibleSourceTypeLabels = new Set(visibleSourceTypes.map((opt) => opt.label));
+  const visibleCategories = facets.categories.filter(
+    (category) => !visibleSourceTypeLabels.has(category),
   );
   const isAllCategories = !filters.category && !filters.sourceType;
 
@@ -274,7 +281,7 @@ export function BriefFilterBar({
       </div>
 
       {/* Category & Source Type Pills */}
-      {(facets.categories.length > 0 || visibleSourceTypes.length > 0) && (
+      {(visibleCategories.length > 0 || visibleSourceTypes.length > 0) && (
         <div
           role="group"
           aria-label="Source categories"
@@ -320,7 +327,7 @@ export function BriefFilterBar({
             );
           })}
 
-          {visibleSourceTypes.length > 0 && facets.categories.length > 0 && (
+          {visibleSourceTypes.length > 0 && visibleCategories.length > 0 && (
             <span
               aria-hidden="true"
               className="w-px h-5 mx-1"
@@ -328,7 +335,7 @@ export function BriefFilterBar({
             />
           )}
 
-          {facets.categories.map((category) => {
+          {visibleCategories.map((category) => {
             const isSelected = filters.category === category;
             return (
               <button

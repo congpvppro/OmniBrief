@@ -15,6 +15,7 @@ from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
     DEFAULT_MULTI_SOURCE_SEEDS,
     DEFAULT_NEWS_SOURCES,
+    DEFAULT_PHASE15_SOURCES,
     canonicalize_url,
     compute_simhash,
     compute_url_hash,
@@ -80,8 +81,13 @@ def test_settings_and_bootstrap_wire_all_four_source_fetchers_and_seeds() -> Non
         "hacker_news",
         "github_trending",
     }
-    assert len(DEFAULT_NEWS_SOURCES) == len(DEFAULT_AI_RSS_SOURCES) + len(
-        DEFAULT_MULTI_SOURCE_SEEDS
+    assert {seed.source_type for seed in DEFAULT_PHASE15_SOURCES} == {
+        "youtube",
+        "reddit",
+        "x_kol",
+    }
+    assert len(DEFAULT_NEWS_SOURCES) == (
+        len(DEFAULT_AI_RSS_SOURCES) + len(DEFAULT_MULTI_SOURCE_SEEDS) + len(DEFAULT_PHASE15_SOURCES)
     )
 
     container = build_container(
@@ -96,6 +102,9 @@ def test_settings_and_bootstrap_wire_all_four_source_fetchers_and_seeds() -> Non
         "hf_papers",
         "hacker_news",
         "github_trending",
+        "youtube",
+        "reddit",
+        "x_kol",
     }
 
 

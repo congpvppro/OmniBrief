@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from time import monotonic
@@ -16,6 +16,7 @@ import httpx
 
 from app.core.actor import ActorContext
 from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.crypto import CredentialDecryptionError, SecretBox
 from app.core.errors import (
     EmbeddingUpstreamError,
     LlmNotConfiguredError,
@@ -24,6 +25,10 @@ from app.core.errors import (
     SyncTimeoutError,
 )
 from app.core.logging import log_event
+from app.infrastructure.browser.x_interactive_login import (
+    InteractiveDisplayUnavailableError,
+    XInteractiveLoginPort,
+)
 from app.infrastructure.http_safety import (
     HostResolver,
     UnsafeOutboundUrlError,
@@ -35,30 +40,41 @@ from app.modules.news.domain import (
     canonicalize_url,
     hamming_distance,
     is_within_freshness_window,
+    normalize_reddit_source_url,
+    normalize_x_kol_source_url,
+    normalize_youtube_source_url,
     sanitize_article_body,
 )
 from app.modules.news.errors import (
     ArticleNotFoundError,
+    InteractiveLoginFailedError,
+    InteractiveLoginUnavailableError,
+    InvalidScraperCredentialError,
     InvalidTimezoneError,
     SourceNotFoundError,
     UnsafeSourceUrlError,
 )
+from app.modules.news.fetchers.common import ScraperReauthRequiredError
 from app.modules.news.ports import (
     ArticleCurator,
     ArticleEmbedder,
     ArticleRecord,
     BriefDateCount,
     BriefFacets,
+    CredentialStatusType,
     CurationInput,
     FetchedCandidate,
     IngestionRunRecord,
     NewArticleData,
     NewSourceData,
     NewsRepository,
+    ScraperCredentialRecord,
+    ScraperProvider,
     SourceFetcher,
     SourceRecord,
     SourceType,
     SourceUrlValidator,
+    StoredScraperCredential,
     SyncExecutionResult,
     SyncTriggerType,
 )
@@ -112,6 +128,131 @@ class OutboundSourceUrlValidator:
         return checked
 
 
+class OwnerScraperCredentialStore:
+    """Repository-backed encrypted cookie store bound to the configured Owner (`ING-04`)."""
+
+    def __init__(
+        self,
+        *,
+        repository: NewsRepository,
+        secret_box: SecretBox,
+        owner_id: UUID,
+    ) -> None:
+        self._repository = repository
+        self._secret_box = secret_box
+        self._owner_id = owner_id
+
+    async def load_cookies(self, provider: ScraperProvider) -> list[dict[str, object]]:
+        stored = await self._repository.get_scraper_credential(
+            owner_id=self._owner_id,
+            provider=provider,
+        )
+        if stored is None:
+            return []
+        try:
+            payload = self._secret_box.decrypt_json(stored.encrypted_payload)
+        except CredentialDecryptionError:
+            await self.mark_reauth_required(
+                provider,
+                reason="Stored scraper credentials could not be decrypted; please re-save cookies.",
+            )
+            return []
+        raw_cookies = payload.get("cookies")
+        if not isinstance(raw_cookies, list):
+            return []
+        return [dict(item) for item in raw_cookies if isinstance(item, dict)]
+
+    async def mark_reauth_required(self, provider: ScraperProvider, *, reason: str) -> None:
+        await self._repository.update_scraper_credential_status(
+            owner_id=self._owner_id,
+            provider=provider,
+            status="reauth_required",
+            status_detail=reason[:500],
+        )
+
+    async def mark_verified(self, provider: ScraperProvider) -> None:
+        await self._repository.update_scraper_credential_status(
+            owner_id=self._owner_id,
+            provider=provider,
+            status="connected",
+            status_detail=None,
+            last_verified_at=datetime.now(UTC),
+        )
+
+
+def _normalize_cookie_payload(
+    provider: ScraperProvider,
+    cookies: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    default_domain = ".x.com" if provider == "x" else ".reddit.com"
+    normalized: list[dict[str, object]] = []
+    for raw in cookies:
+        raw_name = raw.get("name")
+        raw_value = raw.get("value")
+        if not isinstance(raw_name, str) or not isinstance(raw_value, str):
+            raise InvalidScraperCredentialError("Each cookie must specify string name and value.")
+        name = raw_name.strip()
+        value = raw_value.strip()
+        if not name or not value:
+            raise InvalidScraperCredentialError("Cookie name and value must not be blank.")
+        domain = raw.get("domain")
+        resolved_domain = (
+            domain.strip() if isinstance(domain, str) and domain.strip() else default_domain
+        )
+        path = raw.get("path")
+        resolved_path = path.strip() if isinstance(path, str) and path.strip() else "/"
+        entry: dict[str, object] = {
+            "name": name,
+            "value": value,
+            "domain": resolved_domain,
+            "path": resolved_path,
+        }
+        if isinstance(raw.get("secure"), bool):
+            entry["secure"] = raw["secure"]
+        if isinstance(raw.get("httpOnly"), bool):
+            entry["httpOnly"] = raw["httpOnly"]
+        same_site = raw.get("sameSite")
+        if isinstance(same_site, str) and same_site in {"Strict", "Lax", "None"}:
+            entry["sameSite"] = same_site
+        normalized.append(entry)
+
+    if not normalized:
+        raise InvalidScraperCredentialError("At least one cookie must be provided.")
+    if provider == "x":
+        names = {str(item["name"]) for item in normalized}
+        if not {"auth_token", "ct0"}.issubset(names):
+            raise InvalidScraperCredentialError(
+                "X credentials require both `auth_token` and `ct0` cookies."
+            )
+    return normalized
+
+
+def _to_public_credential_summary(
+    provider: ScraperProvider,
+    stored: StoredScraperCredential | None,
+) -> ScraperCredentialRecord:
+    if stored is None:
+        return ScraperCredentialRecord(
+            provider=provider,
+            status="not_configured",
+            status_detail=None,
+            cookie_count=0,
+            last_verified_at=None,
+            updated_at=None,
+        )
+    status: CredentialStatusType = (
+        "reauth_required" if stored.status == "reauth_required" else "connected"
+    )
+    return ScraperCredentialRecord(
+        provider=provider,
+        status=status,
+        status_detail=stored.status_detail,
+        cookie_count=stored.cookie_count,
+        last_verified_at=stored.last_verified_at,
+        updated_at=stored.updated_at,
+    )
+
+
 class NewsService:
     """Authoritative business boundary for AI News ingestion, curation, and retrieval."""
 
@@ -126,6 +267,8 @@ class NewsService:
         embedder: ArticleEmbedder | None = None,
         embedding_settings: EmbeddingSettings | None = None,
         source_url_validator: SourceUrlValidator | None = None,
+        secret_box: SecretBox | None = None,
+        interactive_x_login: XInteractiveLoginPort | None = None,
         rate_limit_default_cooldown_seconds: float = 15.0,
         rate_limit_min_cooldown_seconds: float = 5.0,
         rate_limit_max_cooldown_seconds: float = 45.0,
@@ -144,6 +287,13 @@ class NewsService:
             if source_url_validator is not None
             else OutboundSourceUrlValidator()
         )
+        self._secret_box = (
+            secret_box
+            if secret_box is not None
+            else SecretBox(settings.effective_credential_secret)
+        )
+        self._interactive_x_login = interactive_x_login
+        self._interactive_login_lock = asyncio.Lock()
         self._rate_limit_default_cooldown_seconds = rate_limit_default_cooldown_seconds
         self._rate_limit_min_cooldown_seconds = rate_limit_min_cooldown_seconds
         self._rate_limit_max_cooldown_seconds = rate_limit_max_cooldown_seconds
@@ -172,7 +322,9 @@ class NewsService:
         is_enabled: bool = True,
     ) -> SourceRecord:
         """Validate custom Source URL against SSRF, canonicalize it, and persist."""
-        canonical_url = await self._validate_and_canonicalize_source_url(url)
+        canonical_url = await self._validate_and_canonicalize_source_url(
+            url, source_type=source_type
+        )
         created = await self._repository.create_source(
             NewSourceData(
                 name=name.strip(),
@@ -192,6 +344,114 @@ class NewsService:
             source_type=created.source_type,
         )
         return created
+
+    async def list_scraper_credentials(
+        self, *, actor: ActorContext
+    ) -> list[ScraperCredentialRecord]:
+        """List non-secret authentication state for supported cookie-gated providers."""
+        stored_items = await self._repository.list_scraper_credentials(owner_id=actor.user_id)
+        by_provider = {item.provider: item for item in stored_items}
+        providers: tuple[ScraperProvider, ...] = ("x", "reddit")
+        return [
+            _to_public_credential_summary(provider, by_provider.get(provider))
+            for provider in providers
+        ]
+
+    async def save_scraper_credentials(
+        self,
+        *,
+        actor: ActorContext,
+        provider: ScraperProvider,
+        cookies: Sequence[Mapping[str, object]],
+    ) -> ScraperCredentialRecord:
+        """Encrypt and persist scraper cookies for the authenticated Owner (`ING-04`)."""
+        normalized_cookies = _normalize_cookie_payload(provider, cookies)
+        encrypted_payload = self._secret_box.encrypt_json({"cookies": normalized_cookies})
+        stored = await self._repository.upsert_scraper_credential(
+            owner_id=actor.user_id,
+            provider=provider,
+            encrypted_payload=encrypted_payload,
+            cookie_count=len(normalized_cookies),
+            status="connected",
+            status_detail=None,
+            last_verified_at=None,
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "news_scraper_credentials_saved",
+            actor_id=str(actor.user_id),
+            provider=provider,
+            cookie_count=len(normalized_cookies),
+        )
+        return _to_public_credential_summary(provider, stored)
+
+    async def delete_scraper_credentials(
+        self,
+        *,
+        actor: ActorContext,
+        provider: ScraperProvider,
+    ) -> None:
+        """Delete encrypted scraper cookies for the specified provider."""
+        await self._repository.delete_scraper_credential(owner_id=actor.user_id, provider=provider)
+        log_event(
+            logger,
+            logging.INFO,
+            "news_scraper_credentials_deleted",
+            actor_id=str(actor.user_id),
+            provider=provider,
+        )
+
+    async def start_interactive_x_login(
+        self,
+        *,
+        actor: ActorContext,
+        timeout_seconds: float = 180.0,
+    ) -> ScraperCredentialRecord:
+        """Open a headed local browser to log into X and save encrypted cookies."""
+        if self._settings.env == "production" or self._interactive_x_login is None:
+            raise InteractiveLoginUnavailableError(
+                "Interactive browser sign-in is only available in local development when "
+                "Playwright is enabled."
+            )
+        if self._interactive_login_lock.locked():
+            raise InteractiveLoginFailedError(
+                "An interactive X browser sign-in window is already open."
+            )
+
+        async with self._interactive_login_lock:
+            log_event(
+                logger,
+                logging.INFO,
+                "news_interactive_x_login_started",
+                actor_id=str(actor.user_id),
+            )
+            try:
+                cookies = await self._interactive_x_login.capture(timeout_seconds=timeout_seconds)
+            except InteractiveDisplayUnavailableError as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "news_interactive_x_login_unavailable",
+                    actor_id=str(actor.user_id),
+                    error_type=type(exc).__name__,
+                )
+                raise InteractiveLoginUnavailableError(str(exc)) from exc
+            except (TimeoutError, RuntimeError) as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "news_interactive_x_login_failed",
+                    actor_id=str(actor.user_id),
+                    error_type=type(exc).__name__,
+                    cause_type=type(exc.__cause__).__name__ if exc.__cause__ is not None else None,
+                )
+                raise InteractiveLoginFailedError(str(exc)) from exc
+            return await self.save_scraper_credentials(
+                actor=actor,
+                provider="x",
+                cookies=cookies,
+            )
 
     async def update_source(
         self,
@@ -240,11 +500,24 @@ class NewsService:
             source_id=str(source_id),
         )
 
-    async def _validate_and_canonicalize_source_url(self, raw_url: str) -> str:
+    async def _validate_and_canonicalize_source_url(
+        self,
+        raw_url: str,
+        *,
+        source_type: SourceType = "rss",
+    ) -> str:
         cleaned = raw_url.strip()
         try:
-            await self._source_url_validator.validate(cleaned)
-            return canonicalize_url(cleaned)
+            if source_type == "youtube":
+                target = normalize_youtube_source_url(cleaned)
+            elif source_type == "reddit":
+                target = normalize_reddit_source_url(cleaned)
+            elif source_type == "x_kol":
+                target = normalize_x_kol_source_url(cleaned)
+            else:
+                target = cleaned
+            await self._source_url_validator.validate(target)
+            return canonicalize_url(target)
         except (UnsafeOutboundUrlError, ValueError) as exc:
             raise UnsafeSourceUrlError(str(exc)) from exc
 
@@ -501,6 +774,16 @@ class NewsService:
                         )
                         raw_candidates.extend(items)
                         touched_source_ids.append(source.id)
+                    except ScraperReauthRequiredError as exc:
+                        failed_count += 1
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "news_source_reauth_required",
+                            source_id=str(source.id),
+                            source_type=source.source_type,
+                            provider=exc.provider,
+                        )
                     except Exception as exc:
                         failed_count += 1
                         log_event(

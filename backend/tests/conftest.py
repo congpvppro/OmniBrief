@@ -30,7 +30,9 @@ from app.modules.news.ports import (
     NewSourceData,
     PersistArticlesResult,
     RecentArticleFingerprint,
+    ScraperProvider,
     SourceRecord,
+    StoredScraperCredential,
     SyncRunAcquisition,
     SyncTriggerType,
 )
@@ -121,6 +123,7 @@ class InMemoryNewsRepository:
         self.articles: dict[UUID, ArticleRecord] = {}
         self.embeddings: dict[UUID, tuple[float, ...]] = {}
         self.runs: list[IngestionRunRecord] = []
+        self.scraper_credentials: dict[tuple[UUID, ScraperProvider], StoredScraperCredential] = {}
         self._sync_lock_held: bool = False
 
     async def seed_default_sources(self, seeds: Sequence[DefaultSourceSeed]) -> int:
@@ -137,7 +140,7 @@ class InMemoryNewsRepository:
                 source_type=seed.source_type,
                 url=canonical,
                 category=seed.category,
-                is_enabled=True,
+                is_enabled=seed.is_enabled,
                 config_json={},
                 last_fetched_at=None,
             )
@@ -593,3 +596,68 @@ class InMemoryNewsRepository:
             reverse=True,
         )
         return repos[:limit]
+
+    async def list_scraper_credentials(self, *, owner_id: UUID) -> list[StoredScraperCredential]:
+        items = [
+            cred
+            for (cred_owner_id, _), cred in self.scraper_credentials.items()
+            if cred_owner_id == owner_id
+        ]
+        return sorted(items, key=lambda item: item.provider)
+
+    async def get_scraper_credential(
+        self, *, owner_id: UUID, provider: ScraperProvider
+    ) -> StoredScraperCredential | None:
+        return self.scraper_credentials.get((owner_id, provider))
+
+    async def upsert_scraper_credential(
+        self,
+        *,
+        owner_id: UUID,
+        provider: ScraperProvider,
+        encrypted_payload: str,
+        cookie_count: int,
+        status: str,
+        status_detail: str | None,
+        last_verified_at: datetime | None,
+    ) -> StoredScraperCredential:
+        now = datetime.now(UTC)
+        existing = self.scraper_credentials.get((owner_id, provider))
+        cred = StoredScraperCredential(
+            id=existing.id if existing is not None else uuid4(),
+            owner_id=owner_id,
+            provider=provider,
+            encrypted_payload=encrypted_payload,
+            cookie_count=cookie_count,
+            status=status,
+            status_detail=status_detail,
+            last_verified_at=last_verified_at,
+            updated_at=now,
+        )
+        self.scraper_credentials[(owner_id, provider)] = cred
+        return cred
+
+    async def update_scraper_credential_status(
+        self,
+        *,
+        owner_id: UUID,
+        provider: ScraperProvider,
+        status: str,
+        status_detail: str | None,
+        last_verified_at: datetime | None = None,
+    ) -> None:
+        existing = self.scraper_credentials.get((owner_id, provider))
+        if existing is None:
+            return
+        self.scraper_credentials[(owner_id, provider)] = replace(
+            existing,
+            status=status,
+            status_detail=status_detail,
+            last_verified_at=(
+                last_verified_at if last_verified_at is not None else existing.last_verified_at
+            ),
+            updated_at=datetime.now(UTC),
+        )
+
+    async def delete_scraper_credential(self, *, owner_id: UUID, provider: ScraperProvider) -> bool:
+        return self.scraper_credentials.pop((owner_id, provider), None) is not None

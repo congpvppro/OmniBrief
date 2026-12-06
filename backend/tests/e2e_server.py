@@ -13,9 +13,12 @@ import httpx
 import uvicorn
 from fastapi import APIRouter, Query
 
+from app.core.crypto import SecretBox
+from app.infrastructure.browser.playwright_runner import BrowserFetchResult
 from app.main import create_app
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
+    DEFAULT_MULTI_SOURCE_SEEDS,
     DEFAULT_NEWS_SOURCES,
     canonicalize_url,
     compute_simhash,
@@ -24,6 +27,9 @@ from app.modules.news.domain import (
 from app.modules.news.fetchers.github_trending import GithubTrendingSourceFetcher
 from app.modules.news.fetchers.hacker_news import HackerNewsSourceFetcher
 from app.modules.news.fetchers.hf_papers import HfPapersSourceFetcher
+from app.modules.news.fetchers.reddit import RedditSourceFetcher
+from app.modules.news.fetchers.x_kol import XKolSourceFetcher
+from app.modules.news.fetchers.youtube import TranscriptResult, YoutubeSourceFetcher
 from app.modules.news.ports import (
     ArticleRecord,
     CurationInput,
@@ -32,7 +38,7 @@ from app.modules.news.ports import (
     IngestionRunRecord,
     SourceRecord,
 )
-from app.modules.news.service import OutboundSourceUrlValidator
+from app.modules.news.service import OutboundSourceUrlValidator, OwnerScraperCredentialStore
 from tests.conftest import (
     FakeDatabaseHealthChecker,
     InMemoryNewsRepository,
@@ -171,6 +177,30 @@ class _DeterministicE2ECurator:
                 tags=("open-source", "python"),
                 summary="Repo Python trending triển khai KV cache hiệu năng cao cho mô hình lớn.",
                 long_summary="- Hỗ trợ CUDA và tích hợp trực tiếp với vLLM.",
+            )
+        if "Tokenization Deep Dive" in candidate.title:
+            return CurationResult(
+                is_ai_related=True,
+                importance_score=9,
+                tags=("youtube", "tokenizer"),
+                summary="Video phân tích cơ chế tokenization và thuật toán BPE cho LLM.",
+                long_summary="- Trình bày trực quan qua transcript tự động.",
+            )
+        if "FlashAttention-4" in candidate.title:
+            return CurationResult(
+                is_ai_related=True,
+                importance_score=8,
+                tags=("reddit", "kernels"),
+                summary="Cộng đồng Reddit thảo luận tối ưu warp cho FlashAttention-4.",
+                long_summary="- So sánh băng thông bộ nhớ trên GPU thế hệ mới.",
+            )
+        if "Minimalist LLM training recipes" in candidate.title:
+            return CurationResult(
+                is_ai_related=True,
+                importance_score=9,
+                tags=("x-builders", "training"),
+                summary="@karpathy chia sẻ công thức huấn luyện LLM tinh gọn và hiệu quả.",
+                long_summary="- Tối ưu quy trình tiền huấn luyện với ít tham số hơn.",
             )
         if "Custom RSS" in candidate.title:
             return CurationResult(
@@ -367,6 +397,138 @@ class _ScenarioMultiSourceFetcher:
         return await self._inner.fetch(source, max_candidates=max_candidates)  # type: ignore[attr-defined, no-any-return]
 
 
+class _ScenarioPhase15Fetcher:
+    """Delegate to Phase 1.5 fetchers only when `scenario == 'phase15'`."""
+
+    def __init__(self, state: dict[str, str], inner: object) -> None:
+        self._state = state
+        self._inner = inner
+
+    async def fetch(self, source: SourceRecord, *, max_candidates: int) -> list[FetchedCandidate]:
+        if self._state.get("scenario") != "phase15":
+            return []
+        return await self._inner.fetch(source, max_candidates=max_candidates)  # type: ignore[attr-defined, no-any-return]
+
+
+class _E2EPhase15TranscriptLoader:
+    async def fetch_transcript(self, video_id: str) -> TranscriptResult | None:
+        if video_id == "yt_e2e_1":
+            return TranscriptResult(
+                text="Full transcript explaining byte pair encoding and UTF-8 token merges.",
+                language="en",
+            )
+        return None
+
+
+class _E2EPhase15BrowserFetcher:
+    async def fetch_page(
+        self,
+        url: str,
+        *,
+        cookies: Sequence[dict[str, object]] | Sequence[object] = (),
+        wait_selector: str | None = None,
+        scroll_steps: int = 0,
+    ) -> BrowserFetchResult:
+        _ = (wait_selector, scroll_steps)
+        now = datetime.now(UTC)
+        now_iso = now.isoformat().replace("+00:00", "Z")
+        now_ts = int(now.timestamp())
+        if "old.reddit.com/r/MachineLearning" in url:
+            old_html = f"""
+            <html><body>
+              <div class="thing" data-permalink="/r/MachineLearning/comments/e2e/fa4/"
+                   data-url="https://example.com/flashattention-4"
+                   data-score="412" data-comments-count="55" data-timestamp="{now_ts * 1000}">
+                <a class="title">FlashAttention-4 Warp Specialization</a>
+                <a class="comments">55 comments</a>
+              </div>
+            </body></html>
+            """
+            return BrowserFetchResult(
+                url=url,
+                final_url=url,
+                status_code=200,
+                html=old_html,
+                text="FlashAttention-4 Warp Specialization",
+            )
+        if "x.com/karpathy" in url:
+            cookie_map = {
+                str(c.get("name")): str(c.get("value")) for c in cookies if isinstance(c, dict)
+            }
+            has_valid_auth = (
+                cookie_map.get("auth_token") == "valid-auth"
+                and cookie_map.get("ct0") == "valid-ct0"
+            )
+            if has_valid_auth:
+                tweet_html = f"""
+                <html><body>
+                  <article data-testid="tweet">
+                    <a href="/karpathy/status/1900001"><time datetime="{now_iso}"></time></a>
+                    <div data-testid="tweetText">Minimalist LLM training recipes published.</div>
+                    <button data-testid="retweet">610</button>
+                    <button data-testid="like">4.2K</button>
+                  </article>
+                </body></html>
+                """
+                return BrowserFetchResult(
+                    url=url,
+                    final_url=url,
+                    status_code=200,
+                    html=tweet_html,
+                    text="Minimalist LLM training recipes published.",
+                )
+            return BrowserFetchResult(
+                url=url,
+                final_url="https://x.com/i/flow/login",
+                status_code=200,
+                html="<html><body>Sign in to X</body></html>",
+                text="Sign in to X",
+            )
+        return BrowserFetchResult(url=url, final_url=url, status_code=404, html="", text="")
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _e2e_phase15_transport(request: httpx.Request) -> httpx.Response:
+    url = str(request.url)
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    if "youtube.com/feeds/videos.xml" in url and "UCXUPKJO5MZQN11PqgIvyuvQ" in url:
+        atom_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom"
+              xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+              xmlns:media="http://search.yahoo.com/mrss/">
+          <title>Andrej Karpathy</title>
+          <entry>
+            <yt:videoId>yt_e2e_1</yt:videoId>
+            <title>Tokenization Deep Dive</title>
+            <link rel="alternate" href="https://www.youtube.com/watch?v=yt_e2e_1"/>
+            <published>{now_iso}</published>
+            <media:group>
+              <media:description>Walkthrough video.</media:description>
+              <media:community><media:statistics views="125400"/></media:community>
+            </media:group>
+          </entry>
+        </feed>"""
+        return httpx.Response(200, text=atom_xml)
+    if "reddit.com/r/MachineLearning/hot.json" in url:
+        return httpx.Response(403, text="Forbidden")
+    if "reddit.com/r/LocalLLaMA/hot.json" in url:
+        return httpx.Response(200, json={"data": {"children": []}})
+    if "youtube.com/feeds/videos.xml" in url:
+        return httpx.Response(200, text='<feed xmlns="http://www.w3.org/2005/Atom"></feed>')
+    return httpx.Response(404)
+
+
+class _E2EInteractiveXLogin:
+    async def capture(self, *, timeout_seconds: float = 180.0) -> list[dict[str, object]]:
+        _ = timeout_seconds
+        return [
+            {"name": "auth_token", "value": "valid-auth", "domain": ".x.com", "path": "/"},
+            {"name": "ct0", "value": "valid-ct0", "domain": ".x.com", "path": "/"},
+        ]
+
+
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
@@ -376,11 +538,23 @@ def build_e2e_app() -> object:
     multi_source_client = httpx.AsyncClient(
         transport=httpx.MockTransport(_e2e_multi_source_transport)
     )
+    phase15_client = httpx.AsyncClient(transport=httpx.MockTransport(_e2e_phase15_transport))
     url_validator = OutboundSourceUrlValidator(
         http_client=probe_client,
         host_resolver=_e2e_dns_resolver,
     )
-    settings = make_test_settings(env="development", dev_auto_login=False)
+    settings = make_test_settings(
+        env="development",
+        dev_auto_login=False,
+        news_playwright_enabled=False,
+    )
+    phase15_secret_box = SecretBox(settings.effective_credential_secret)
+    phase15_cred_store = OwnerScraperCredentialStore(
+        repository=repo,
+        secret_box=phase15_secret_box,
+        owner_id=settings.owner_id,
+    )
+    phase15_browser = _E2EPhase15BrowserFetcher()
 
     app = create_app(
         settings=settings,
@@ -415,10 +589,39 @@ def build_e2e_app() -> object:
                     host_resolver=_e2e_dns_resolver,
                 ),
             ),
+            "youtube": _ScenarioPhase15Fetcher(
+                state,
+                YoutubeSourceFetcher(
+                    http_client=phase15_client,
+                    transcript_loader=_E2EPhase15TranscriptLoader(),
+                    host_resolver=_e2e_dns_resolver,
+                ),
+            ),
+            "reddit": _ScenarioPhase15Fetcher(
+                state,
+                RedditSourceFetcher(
+                    http_client=phase15_client,
+                    min_score=settings.news_reddit_min_score,
+                    min_comments=settings.news_reddit_min_comments,
+                    host_resolver=_e2e_dns_resolver,
+                    browser_fetcher=phase15_browser,
+                    credential_store=phase15_cred_store,
+                ),
+            ),
+            "x_kol": _ScenarioPhase15Fetcher(
+                state,
+                XKolSourceFetcher(
+                    browser_fetcher=phase15_browser,
+                    credential_store=phase15_cred_store,
+                    min_likes=settings.news_x_min_likes,
+                    min_reposts=settings.news_x_min_reposts,
+                ),
+            ),
         },
         news_curator=_DeterministicE2ECurator(),
         news_embedder=_DeterministicE2EEmbedder(state),
         source_url_validator=url_validator,
+        interactive_x_login=_E2EInteractiveXLogin(),
     )
 
     test_router = APIRouter(prefix="/api/v1/test")
@@ -430,7 +633,13 @@ def build_e2e_app() -> object:
         repo.embeddings.clear()
         repo.runs.clear()
         repo.sources.clear()
-        seeds = DEFAULT_NEWS_SOURCES if scenario == "multi_source" else DEFAULT_AI_RSS_SOURCES
+        repo.scraper_credentials.clear()
+        if scenario == "phase15":
+            seeds = DEFAULT_NEWS_SOURCES
+        elif scenario == "multi_source":
+            seeds = (*DEFAULT_AI_RSS_SOURCES, *DEFAULT_MULTI_SOURCE_SEEDS)
+        else:
+            seeds = DEFAULT_AI_RSS_SOURCES
         await repo.seed_default_sources(seeds)
         return {"status": "reset", "scenario": scenario}
 
