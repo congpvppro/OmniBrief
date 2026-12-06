@@ -3,6 +3,7 @@ import type {
   EmailConnection,
   EmailConnectionStatus,
   EmailDetail,
+  EmailFeedbackKind,
   EmailItem,
   EmailListResponse,
   EmailStats,
@@ -12,8 +13,10 @@ import type {
   EmailSyncRunEnvelope,
   EmailSyncStatus,
   EmailSyncTriggerType,
+  EmailTray,
   EmailTriageState,
   LatestEmailSyncRunEnvelope,
+  MarkTrayHandledResponse,
   OAuthStartResponse,
 } from "./types";
 
@@ -150,6 +153,14 @@ function parseEmailItem(raw: unknown): EmailItem {
     gmail_is_unread: Boolean(raw.gmail_is_unread),
     is_read: Boolean(raw.is_read),
     tray: typeof raw.tray === "string" ? raw.tray : null,
+    effective_tray:
+      typeof raw.effective_tray === "string"
+        ? raw.effective_tray
+        : typeof raw.tray === "string"
+          ? raw.tray
+          : null,
+    predicted_tray: typeof raw.predicted_tray === "string" ? raw.predicted_tray : null,
+    corrected_tray: typeof raw.corrected_tray === "string" ? raw.corrected_tray : null,
     topic: typeof raw.topic === "string" ? raw.topic : null,
     urgency: typeof raw.urgency === "number" ? raw.urgency : null,
     is_handled: Boolean(raw.is_handled),
@@ -308,11 +319,46 @@ export async function fetchLatestEmailSync(
   );
 }
 
+function parseMarkTrayHandledResponse(raw: unknown): MarkTrayHandledResponse {
+  if (
+    !isRecord(raw) ||
+    typeof raw.tray !== "string" ||
+    typeof raw.count !== "number" ||
+    !Array.isArray(raw.email_ids)
+  ) {
+    throw new Error("Invalid MarkTrayHandledResponse contract returned by API.");
+  }
+  return {
+    tray: raw.tray as EmailTray,
+    count: raw.count,
+    email_ids: raw.email_ids.filter((id): id is string => typeof id === "string"),
+  };
+}
+
 export async function fetchEmails(
-  params: { query?: string; limit?: number; offset?: number },
+  params: {
+    tray?: string;
+    topic?: string | null;
+    includeHandled?: boolean;
+    handledOnly?: boolean;
+    query?: string;
+    limit?: number;
+    offset?: number;
+  },
   signal?: AbortSignal,
 ): Promise<EmailListResponse> {
   const search = new URLSearchParams();
+  if (params.tray && params.tray !== "all") {
+    search.set("tray", params.tray);
+  }
+  if (params.topic) {
+    search.set("topic", params.topic);
+  }
+  if (params.handledOnly) {
+    search.set("handled_only", "true");
+  } else if (params.includeHandled) {
+    search.set("include_handled", "true");
+  }
   if (params.query && params.query.trim()) {
     search.set("q", params.query.trim());
   }
@@ -322,6 +368,40 @@ export async function fetchEmails(
     `/api/v1/email/emails?${search.toString()}`,
     { method: "GET", signal },
     parseEmailListResponse,
+  );
+}
+
+export async function markEmailRead(emailId: string, isRead = true): Promise<EmailItem> {
+  return apiRequest(
+    `/api/v1/email/emails/${encodeURIComponent(emailId)}/read`,
+    {
+      method: "POST",
+      body: JSON.stringify({ is_read: isRead }),
+    },
+    parseEmailItem,
+  );
+}
+
+export async function submitEmailFeedback(
+  emailId: string,
+  kind: EmailFeedbackKind,
+  value: string | null,
+): Promise<EmailItem> {
+  return apiRequest(
+    `/api/v1/email/emails/${encodeURIComponent(emailId)}/feedback`,
+    {
+      method: "POST",
+      body: JSON.stringify({ kind, value }),
+    },
+    parseEmailItem,
+  );
+}
+
+export async function markTrayAllHandled(tray: EmailTray): Promise<MarkTrayHandledResponse> {
+  return apiRequest(
+    `/api/v1/email/trays/${encodeURIComponent(tray)}/mark-all-handled`,
+    { method: "POST" },
+    parseMarkTrayHandledResponse,
   );
 }
 
