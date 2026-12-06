@@ -77,3 +77,30 @@ class EmailNotFoundError(AppError):
     title = "Email not found"
     code = "EMAIL_NOT_FOUND"
     problem_type = "https://omnibrief.local/problems/email-not-found"
+
+
+class GmailUnauthorizedError(AppError):
+    """Internal/domain signal when Gmail REST API returns HTTP 401 for an access token."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Gmail access token unauthorized"
+    code = "GMAIL_UNAUTHORIZED"
+    problem_type = "https://omnibrief.local/problems/gmail-unauthorized"
+
+
+class GmailHistoryExpiredError(AppError):
+    """Internal/domain signal when Gmail `history.list` returns 404 for expired `historyId`."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Gmail history cursor expired"
+    code = "GMAIL_HISTORY_EXPIRED"
+    problem_type = "https://omnibrief.local/problems/gmail-history-expired"
+
+
+class GmailApiError(AppError):
+    """Raised when the Gmail REST API fails after bounded retries or rejects a request."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    title = "Gmail API request failed"
+    code = "GMAIL_API_UPSTREAM_ERROR"
+    problem_type = "https://omnibrief.local/problems/gmail-api-upstream-error"

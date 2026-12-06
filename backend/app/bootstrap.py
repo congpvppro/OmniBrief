@@ -26,8 +26,9 @@ from app.infrastructure.browser.x_interactive_login import (
 )
 from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseManager
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
+from app.modules.email.gmail_client import HttpGmailClient
 from app.modules.email.oauth import HttpGmailOAuthClient
-from app.modules.email.ports import EmailRepository, GmailOAuthClient
+from app.modules.email.ports import EmailRepository, GmailClient, GmailOAuthClient
 from app.modules.email.repository import SqlEmailRepository
 from app.modules.email.service import EmailService
 from app.modules.news.curation import NewsCurationWorkflow
@@ -95,6 +96,7 @@ def build_container(
     interactive_x_login: XInteractiveLoginPort | None = None,
     email_repository: EmailRepository | None = None,
     gmail_oauth_client: GmailOAuthClient | None = None,
+    gmail_client: GmailClient | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -139,6 +141,7 @@ def build_container(
         or news_embedder is None
         or source_url_validator is None
         or gmail_oauth_client is None
+        or gmail_client is None
     ):
         http_client = httpx.AsyncClient(follow_redirects=False)
 
@@ -288,11 +291,24 @@ def build_container(
             http_client=http_client,
         )
 
+    resolved_gmail_client: GmailClient
+    if gmail_client is not None:
+        resolved_gmail_client = gmail_client
+    else:
+        assert http_client is not None
+        resolved_gmail_client = HttpGmailClient(
+            http_client=http_client,
+            rate_per_min=settings.email_gmail_rate_per_min,
+            timeout_seconds=resolved_gmail_oauth.timeout_seconds,
+        )
+
     email_service = EmailService(
         repository=resolved_email_repo,
         oauth_client=resolved_oauth_client,
         gmail_oauth_settings=resolved_gmail_oauth,
         secret_box=secret_box,
+        gmail_client=resolved_gmail_client,
+        settings=settings,
     )
 
     return AppContainer(

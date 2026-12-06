@@ -20,14 +20,29 @@ from app.core.config import (
     Settings,
 )
 from app.infrastructure.database.session import DatabaseHealthStatus
-from app.modules.email.domain import GMAIL_READONLY_SCOPE, ConnectionStatus
-from app.modules.email.errors import GmailInvalidGrantError, GmailOAuthScopeError
+from app.modules.email.domain import (
+    GMAIL_READONLY_SCOPE,
+    ConnectionStatus,
+    EmailSyncPhase,
+    EmailSyncTriggerType,
+)
+from app.modules.email.errors import (
+    GmailHistoryExpiredError,
+    GmailInvalidGrantError,
+    GmailOAuthScopeError,
+)
 from app.modules.email.ports import (
     EmailConnectionRecord,
     EmailSummaryRecord,
+    EmailSyncAcquisition,
+    EmailSyncRunRecord,
+    GmailHistoryPage,
+    GmailMessageListPage,
+    GmailProfile,
     OAuthExchangeResult,
     OAuthRefreshResult,
     OAuthTokenBundle,
+    UpsertEmailData,
 )
 from app.modules.news.domain import (
     DefaultSourceSeed,
@@ -727,7 +742,9 @@ class InMemoryEmailRepository:
     def __init__(self) -> None:
         self.connections: dict[UUID, EmailConnectionRecord] = {}
         self.emails: dict[UUID, EmailSummaryRecord] = {}
+        self.sync_runs: list[EmailSyncRunRecord] = []
         self.sync_run_ids: dict[UUID, list[UUID]] = {}
+        self._sync_locks_held: set[UUID] = set()
 
     async def get_connection(self, *, owner_id: UUID) -> EmailConnectionRecord | None:
         return self.connections.get(owner_id)
@@ -782,6 +799,34 @@ class InMemoryEmailRepository:
         self.connections[owner_id] = updated
         return updated
 
+    async def update_connection_sync_checkpoint(
+        self,
+        *,
+        owner_id: UUID,
+        last_history_id: str | None,
+        last_synced_at: datetime,
+        gmail_address: str | None = None,
+    ) -> EmailConnectionRecord | None:
+        existing = self.connections.get(owner_id)
+        if existing is None:
+            return None
+        updated = replace(
+            existing,
+            last_history_id=(
+                last_history_id if last_history_id is not None else existing.last_history_id
+            ),
+            last_synced_at=last_synced_at,
+            gmail_address=(
+                gmail_address
+                if gmail_address and not existing.gmail_address
+                else existing.gmail_address
+            ),
+            last_error=None,
+            updated_at=datetime.now(UTC),
+        )
+        self.connections[owner_id] = updated
+        return updated
+
     async def disconnect_connection(
         self,
         *,
@@ -792,6 +837,7 @@ class InMemoryEmailRepository:
             to_remove = [eid for eid, item in self.emails.items() if item.owner_id == owner_id]
             for eid in to_remove:
                 self.emails.pop(eid, None)
+            self.sync_runs = [r for r in self.sync_runs if r.owner_id != owner_id]
             self.sync_run_ids.pop(owner_id, None)
 
         existing = self.connections.get(owner_id)
@@ -810,6 +856,240 @@ class InMemoryEmailRepository:
         )
         self.connections[owner_id] = updated
         return updated
+
+    @asynccontextmanager
+    async def sync_execution_lock(
+        self,
+        *,
+        owner_id: UUID,
+        trigger_type: EmailSyncTriggerType,
+        stale_after_seconds: float,
+    ) -> AsyncIterator[EmailSyncAcquisition]:
+        now = datetime.now(UTC)
+        stale_cutoff = now - timedelta(seconds=stale_after_seconds)
+
+        if owner_id in self._sync_locks_held:
+            active = next(
+                (
+                    r
+                    for r in reversed(self.sync_runs)
+                    if r.owner_id == owner_id and r.status == "running"
+                ),
+                None,
+            )
+            if active is not None:
+                yield EmailSyncAcquisition(run=active, acquired=False)
+                return
+
+        active_fresh: EmailSyncRunRecord | None = None
+        updated_runs: list[EmailSyncRunRecord] = []
+        for run in self.sync_runs:
+            if run.owner_id == owner_id and run.status == "running":
+                if run.started_at >= stale_cutoff:
+                    active_fresh = run
+                    updated_runs.append(run)
+                else:
+                    updated_runs.append(
+                        replace(
+                            run,
+                            status="failed",
+                            phase="done",
+                            error_summary="Recovered stale running email sync.",
+                            finished_at=now,
+                        )
+                    )
+            else:
+                updated_runs.append(run)
+        self.sync_runs = updated_runs
+
+        if active_fresh is not None:
+            yield EmailSyncAcquisition(run=active_fresh, acquired=False)
+            return
+
+        self._sync_locks_held.add(owner_id)
+        created = EmailSyncRunRecord(
+            id=uuid4(),
+            owner_id=owner_id,
+            trigger_type=trigger_type,
+            status="running",
+            phase="listing",
+            fetched_count=0,
+            total_count=0,
+            started_at=now,
+            finished_at=None,
+            error_summary=None,
+        )
+        self.sync_runs.append(created)
+        self.sync_run_ids.setdefault(owner_id, []).append(created.id)
+        try:
+            yield EmailSyncAcquisition(run=created, acquired=True)
+        finally:
+            self._sync_locks_held.discard(owner_id)
+
+    async def update_sync_run_progress(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        phase: EmailSyncPhase,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            phase=phase,
+            fetched_count=fetched_count,
+            total_count=total_count,
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def complete_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            status="completed",
+            phase="done",
+            fetched_count=fetched_count,
+            total_count=total_count,
+            finished_at=datetime.now(UTC),
+            error_summary=None,
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def fail_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        error_summary: str,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            status="failed",
+            phase="done",
+            fetched_count=fetched_count,
+            total_count=total_count,
+            finished_at=datetime.now(UTC),
+            error_summary=error_summary[:500],
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def get_latest_sync_run(self, *, owner_id: UUID) -> EmailSyncRunRecord | None:
+        owner_runs = [r for r in self.sync_runs if r.owner_id == owner_id]
+        return owner_runs[-1] if owner_runs else None
+
+    async def get_oldest_received_at(self, *, owner_id: UUID) -> datetime | None:
+        owner_dates = [e.received_at for e in self.emails.values() if e.owner_id == owner_id]
+        return min(owner_dates) if owner_dates else None
+
+    async def upsert_emails(
+        self,
+        *,
+        owner_id: UUID,
+        emails: Sequence[UpsertEmailData],
+    ) -> int:
+        if not emails:
+            return 0
+        existing_by_msg_id = {
+            e.gmail_message_id: eid for eid, e in self.emails.items() if e.owner_id == owner_id
+        }
+        for item in emails:
+            existing_id = existing_by_msg_id.get(item.gmail_message_id)
+            if existing_id is not None:
+                prev = self.emails[existing_id]
+                self.emails[existing_id] = replace(
+                    prev,
+                    thread_id=item.thread_id,
+                    from_name=item.from_name,
+                    from_email=item.from_email,
+                    from_domain=item.from_domain,
+                    subject=item.subject,
+                    snippet=item.snippet,
+                    body_clean=item.body_clean,
+                    received_at=item.received_at,
+                    has_unsubscribe=item.has_unsubscribe,
+                    is_reply_to_me=item.is_reply_to_me,
+                    gmail_is_unread=item.gmail_is_unread,
+                    synced_at=item.synced_at,
+                )
+            else:
+                new_id = uuid4()
+                self.emails[new_id] = EmailSummaryRecord(
+                    id=new_id,
+                    owner_id=owner_id,
+                    gmail_message_id=item.gmail_message_id,
+                    thread_id=item.thread_id,
+                    from_name=item.from_name,
+                    from_email=item.from_email,
+                    from_domain=item.from_domain,
+                    subject=item.subject,
+                    snippet=item.snippet,
+                    body_clean=item.body_clean,
+                    received_at=item.received_at,
+                    is_read=False,
+                    tray=None,
+                    topic=None,
+                    urgency=None,
+                    is_handled=False,
+                    has_unsubscribe=item.has_unsubscribe,
+                    is_reply_to_me=item.is_reply_to_me,
+                    gmail_is_unread=item.gmail_is_unread,
+                    synced_at=item.synced_at,
+                )
+                existing_by_msg_id[item.gmail_message_id] = new_id
+        return len(emails)
+
+    async def list_emails(
+        self,
+        *,
+        owner_id: UUID,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[EmailSummaryRecord], int]:
+        needle = query.strip().lower() if query else ""
+        matches = [
+            item
+            for item in self.emails.values()
+            if item.owner_id == owner_id
+            and (
+                not needle
+                or needle in item.subject.lower()
+                or needle in item.from_name.lower()
+                or needle in item.from_email.lower()
+                or needle in item.snippet.lower()
+                or needle in item.body_clean.lower()
+            )
+        ]
+        matches.sort(key=lambda item: item.received_at, reverse=True)
+        bounded_limit = max(1, min(limit, 100))
+        bounded_offset = max(0, offset)
+        return matches[bounded_offset : bounded_offset + bounded_limit], len(matches)
+
+    async def get_email_by_id(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+    ) -> EmailSummaryRecord | None:
+        item = self.emails.get(email_id)
+        if item is None or item.owner_id != owner_id:
+            return None
+        return item
 
     async def search_emails(
         self,
@@ -906,3 +1186,71 @@ class FakeGmailOAuthClient:
 
     async def revoke_token(self, *, token: str) -> None:
         self.revoked_tokens.append(token)
+
+
+class FakeGmailClient:
+    """Deterministic fake at the GmailClient port for API and E2E sync tests."""
+
+    def __init__(self) -> None:
+        self.profile = GmailProfile(email_address="owner.inbox@gmail.com", history_id="100")
+        self.inbox_message_ids: list[str] = []
+        self.older_message_ids: list[str] = []
+        self.new_history_message_ids: list[str] = []
+        self.new_history_id: str | None = "110"
+        self.expire_history_404: bool = False
+        self.messages: dict[str, dict[str, object]] = {}
+        self.sent_thread_ids: set[str] = set()
+
+    async def get_profile(self, *, access_token: str) -> GmailProfile:
+        _ = access_token
+        return self.profile
+
+    async def list_messages(
+        self,
+        *,
+        access_token: str,
+        query: str,
+        max_results: int,
+        page_token: str | None = None,
+    ) -> GmailMessageListPage:
+        _ = (access_token, page_token)
+        source = (
+            self.older_message_ids
+            if query.startswith("in:inbox before:")
+            else self.inbox_message_ids
+        )
+        return GmailMessageListPage(
+            message_ids=tuple(source[:max_results]),
+            next_page_token=None,
+        )
+
+    async def get_message(self, *, access_token: str, message_id: str) -> dict[str, object]:
+        _ = access_token
+        return self.messages[message_id]
+
+    async def list_sent_thread_ids(
+        self,
+        *,
+        access_token: str,
+        thread_ids: Sequence[str] | None = None,
+    ) -> set[str]:
+        _ = access_token
+        if thread_ids is None:
+            return set(self.sent_thread_ids)
+        return self.sent_thread_ids.intersection(set(thread_ids))
+
+    async def list_history(
+        self,
+        *,
+        access_token: str,
+        start_history_id: str,
+        page_token: str | None = None,
+    ) -> GmailHistoryPage:
+        _ = (access_token, start_history_id, page_token)
+        if self.expire_history_404:
+            raise GmailHistoryExpiredError("History cursor expired.")
+        return GmailHistoryPage(
+            added_message_ids=tuple(self.new_history_message_ids),
+            latest_history_id=self.new_history_id,
+            next_page_token=None,
+        )

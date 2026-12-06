@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
-from app.modules.email.domain import ConnectionStatus, TopicName, TrayName
+from app.modules.email.domain import (
+    ConnectionStatus,
+    EmailSyncPhase,
+    EmailSyncStatus,
+    EmailSyncTriggerType,
+    TopicName,
+    TrayName,
+)
 
 
 @dataclass(frozen=True)
@@ -76,6 +85,118 @@ class EmailSummaryRecord:
     topic: TopicName | None
     urgency: int | None
     is_handled: bool
+    has_unsubscribe: bool = False
+    is_reply_to_me: bool = False
+    gmail_is_unread: bool = False
+    synced_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class UpsertEmailData:
+    """Normalized Email record ready for idempotent persistence."""
+
+    gmail_message_id: str
+    thread_id: str
+    from_name: str
+    from_email: str
+    from_domain: str
+    subject: str
+    snippet: str
+    body_clean: str
+    received_at: datetime
+    has_unsubscribe: bool
+    is_reply_to_me: bool
+    gmail_is_unread: bool
+    synced_at: datetime
+
+
+@dataclass(frozen=True)
+class EmailSyncRunRecord:
+    """Persisted Gmail sync run progress and terminal outcome scoped by `owner_id`."""
+
+    id: UUID
+    owner_id: UUID
+    trigger_type: EmailSyncTriggerType
+    status: EmailSyncStatus
+    phase: EmailSyncPhase
+    fetched_count: int
+    total_count: int
+    started_at: datetime
+    finished_at: datetime | None
+    error_summary: str | None
+
+
+@dataclass(frozen=True)
+class EmailSyncAcquisition:
+    """Result of attempting to acquire the per-owner Gmail sync run lock."""
+
+    run: EmailSyncRunRecord
+    acquired: bool
+
+
+@dataclass(frozen=True)
+class EmailSyncExecutionResult:
+    """Outcome returned by `EmailService` sync trigger methods."""
+
+    run: EmailSyncRunRecord
+    already_running: bool = False
+
+
+@dataclass(frozen=True)
+class GmailProfile:
+    """Gmail `users.getProfile` response subset."""
+
+    email_address: str | None
+    history_id: str | None
+
+
+@dataclass(frozen=True)
+class GmailMessageListPage:
+    """Gmail `users.messages.list` page containing message IDs and next cursor."""
+
+    message_ids: tuple[str, ...]
+    next_page_token: str | None = None
+
+
+@dataclass(frozen=True)
+class GmailHistoryPage:
+    """Gmail `users.history.list` page containing added inbox message IDs."""
+
+    added_message_ids: tuple[str, ...]
+    latest_history_id: str | None = None
+    next_page_token: str | None = None
+
+
+class GmailClient(Protocol):
+    """Strictly read-only Gmail REST adapter using only the 5 permitted methods."""
+
+    async def get_profile(self, *, access_token: str) -> GmailProfile: ...
+
+    async def list_messages(
+        self,
+        *,
+        access_token: str,
+        query: str,
+        max_results: int,
+        page_token: str | None = None,
+    ) -> GmailMessageListPage: ...
+
+    async def get_message(self, *, access_token: str, message_id: str) -> dict[str, object]: ...
+
+    async def list_sent_thread_ids(
+        self,
+        *,
+        access_token: str,
+        thread_ids: Sequence[str] | None = None,
+    ) -> set[str]: ...
+
+    async def list_history(
+        self,
+        *,
+        access_token: str,
+        start_history_id: str,
+        page_token: str | None = None,
+    ) -> GmailHistoryPage: ...
 
 
 class GmailOAuthClient(Protocol):
@@ -120,12 +241,85 @@ class EmailRepository(Protocol):
         update_tokens: bool = False,
     ) -> EmailConnectionRecord | None: ...
 
+    async def update_connection_sync_checkpoint(
+        self,
+        *,
+        owner_id: UUID,
+        last_history_id: str | None,
+        last_synced_at: datetime,
+        gmail_address: str | None = None,
+    ) -> EmailConnectionRecord | None: ...
+
     async def disconnect_connection(
         self,
         *,
         owner_id: UUID,
         purge_data: bool,
     ) -> EmailConnectionRecord | None: ...
+
+    def sync_execution_lock(
+        self,
+        *,
+        owner_id: UUID,
+        trigger_type: EmailSyncTriggerType,
+        stale_after_seconds: float,
+    ) -> AbstractAsyncContextManager[EmailSyncAcquisition]: ...
+
+    async def update_sync_run_progress(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        phase: EmailSyncPhase,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord: ...
+
+    async def complete_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord: ...
+
+    async def fail_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        error_summary: str,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord: ...
+
+    async def get_latest_sync_run(self, *, owner_id: UUID) -> EmailSyncRunRecord | None: ...
+
+    async def get_oldest_received_at(self, *, owner_id: UUID) -> datetime | None: ...
+
+    async def upsert_emails(
+        self,
+        *,
+        owner_id: UUID,
+        emails: Sequence[UpsertEmailData],
+    ) -> int: ...
+
+    async def list_emails(
+        self,
+        *,
+        owner_id: UUID,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[EmailSummaryRecord], int]: ...
+
+    async def get_email_by_id(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+    ) -> EmailSummaryRecord | None: ...
 
     async def search_emails(
         self,

@@ -88,6 +88,12 @@ describe("Phase 2 Emails Connection Lifecycle & Workspace Tab", () => {
           oauth_configured: true,
         });
       }
+      if (url.endsWith("/api/v1/email/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      if (url.includes("/api/v1/email/emails?")) {
+        return jsonResponse({ emails: [], total: 0, limit: 50, offset: 0 });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -120,6 +126,12 @@ describe("Phase 2 Emails Connection Lifecycle & Workspace Tab", () => {
           last_error: null,
           oauth_configured: true,
         });
+      }
+      if (url.endsWith("/api/v1/email/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      if (url.includes("/api/v1/email/emails?")) {
+        return jsonResponse({ emails: [], total: 0, limit: 50, offset: 0 });
       }
       if (url.endsWith("/api/v1/email/disconnect")) {
         const parsed = JSON.parse(String(init?.body ?? "{}"));

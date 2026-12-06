@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
@@ -15,6 +16,13 @@ from app.modules.email.domain import OAUTH_COOKIE_NAME, OAUTH_STATE_TTL_SECONDS
 from app.modules.email.schemas import (
     DisconnectGmailRequest,
     EmailConnectionResponse,
+    EmailDetailResponse,
+    EmailItemResponse,
+    EmailListResponse,
+    EmailSyncRunEnvelope,
+    EmailSyncRunResponse,
+    EmailSyncTriggerRequest,
+    LatestEmailSyncRunEnvelope,
     OAuthStartResponse,
 )
 from app.modules.email.service import EmailService
@@ -112,3 +120,66 @@ async def disconnect_gmail(
     purge_data = payload.purge_data if payload is not None else False
     view = await service.disconnect(actor=actor, purge_data=purge_data)
     return EmailConnectionResponse.from_view(view)
+
+
+@router.post("/sync", response_model=EmailSyncRunEnvelope)
+async def trigger_email_sync(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+    payload: Annotated[EmailSyncTriggerRequest | None, Body()] = None,
+    background: Annotated[bool, Query()] = False,
+) -> EmailSyncRunEnvelope:
+    """Trigger immediate or background read-only Gmail sync (`initial`, `new`, or `older`)."""
+    mode = payload.mode if payload is not None else "initial"
+    run_background = background or (payload is not None and payload.background)
+    result = await service.sync_emails(actor=actor, mode=mode, background=run_background)
+    return EmailSyncRunEnvelope(
+        run=EmailSyncRunResponse.from_record(result.run),
+        already_running=result.already_running,
+    )
+
+
+@router.get("/sync/latest", response_model=LatestEmailSyncRunEnvelope)
+async def get_latest_email_sync(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> LatestEmailSyncRunEnvelope:
+    """Return the Owner's most recent Gmail sync run status."""
+    run = await service.get_latest_sync_run(actor=actor)
+    return LatestEmailSyncRunEnvelope(
+        run=EmailSyncRunResponse.from_record(run) if run is not None else None
+    )
+
+
+@router.get("/emails", response_model=EmailListResponse)
+async def list_emails(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+) -> EmailListResponse:
+    """List synced Emails for the verified Owner ordered newest first."""
+    records, total = await service.list_emails(
+        actor=actor,
+        query=q,
+        limit=limit,
+        offset=offset,
+    )
+    return EmailListResponse(
+        emails=[EmailItemResponse.from_record(item) for item in records],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/emails/{email_id}", response_model=EmailDetailResponse)
+async def get_email_detail(
+    email_id: UUID,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> EmailDetailResponse:
+    """Return sanitized plain-text Email detail scoped strictly to the verified Owner."""
+    record = await service.get_email_detail(actor=actor, email_id=email_id)
+    return EmailDetailResponse.from_detail_record(record)
