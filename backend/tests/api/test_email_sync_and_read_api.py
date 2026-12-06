@@ -15,12 +15,15 @@ from app.main import create_app
 from app.modules.email.ports import GmailHistoryPage, GmailProfile
 from tests.conftest import (
     FakeDatabaseHealthChecker,
+    FakeEmailClassifier,
     FakeGmailClient,
     FakeGmailOAuthClient,
     InMemoryEmailRepository,
     InMemoryNewsRepository,
+    make_test_email_settings,
     make_test_embedding_settings,
     make_test_gmail_oauth_settings,
+    make_test_jev_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -155,6 +158,9 @@ async def test_email_sync_modes_pagination_sanitization_and_404() -> None:
         email_repository=email_repo,
         gmail_oauth_client=FakeGmailOAuthClient(),
         gmail_client=gmail_client,
+        jev_settings=make_test_jev_settings(api_key=None),
+        email_settings=make_test_email_settings(),
+        email_classifier=FakeEmailClassifier(is_configured=False),
     )
 
     async with app.router.lifespan_context(app):
@@ -268,6 +274,9 @@ async def test_email_sync_background_and_concurrent_lock() -> None:
         email_repository=email_repo,
         gmail_oauth_client=FakeGmailOAuthClient(),
         gmail_client=slow_client,
+        jev_settings=make_test_jev_settings(api_key=None),
+        email_settings=make_test_email_settings(),
+        email_classifier=FakeEmailClassifier(is_configured=False),
     )
 
     async with app.router.lifespan_context(app):

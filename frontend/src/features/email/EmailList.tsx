@@ -95,8 +95,76 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
                 {email.snippet}
               </p>
 
-              {(email.is_reply_to_me || email.has_unsubscribe) && (
+              {(email.tray ||
+                email.topic ||
+                email.urgency !== null ||
+                email.is_personal !== null ||
+                email.low_confidence ||
+                email.is_reply_to_me ||
+                email.has_unsubscribe) && (
                 <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+                  {email.tray && (
+                    <span
+                      className="font-mono-tech text-[12px] px-2 py-0.5 rounded border"
+                      style={{
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--accent)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      {email.tray}
+                    </span>
+                  )}
+                  {email.topic && (
+                    <span
+                      className="font-mono-tech text-[12px] px-2 py-0.5 rounded border"
+                      style={{
+                        backgroundColor: "var(--bg-canvas)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {email.topic}
+                    </span>
+                  )}
+                  {email.urgency !== null && (
+                    <span
+                      className="font-mono-tech text-[12px] px-2 py-0.5 rounded border"
+                      style={{
+                        backgroundColor:
+                          email.urgency >= 4 ? "var(--danger-soft)" : "var(--bg-canvas)",
+                        borderColor:
+                          email.urgency >= 4 ? "var(--danger)" : "var(--border-hairline)",
+                        color: email.urgency >= 4 ? "var(--danger)" : "var(--ink-muted)",
+                      }}
+                    >
+                      U{email.urgency}
+                    </span>
+                  )}
+                  {email.is_personal !== null && (
+                    <span
+                      className="font-mono-tech text-[12px] px-2 py-0.5 rounded border"
+                      style={{
+                        backgroundColor: "var(--bg-canvas)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      {email.is_personal >= 0.6 ? "Human" : "Automated"}
+                    </span>
+                  )}
+                  {email.low_confidence && (
+                    <span
+                      className="font-mono-tech text-[12px] px-2 py-0.5 rounded border"
+                      style={{
+                        backgroundColor: "var(--danger-soft)",
+                        borderColor: "var(--danger)",
+                        color: "var(--danger)",
+                      }}
+                    >
+                      Low confidence
+                    </span>
+                  )}
                   {email.is_reply_to_me && (
                     <span
                       className="inline-flex items-center gap-1 font-mono-tech text-[12px] px-2 py-0.5 rounded border"

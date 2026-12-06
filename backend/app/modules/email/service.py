@@ -26,7 +26,9 @@ from app.modules.email.domain import (
     generate_pkce_verifier,
     sanitize_oauth_error_message,
 )
+from app.modules.email.drainer import EmailTriageDrainer
 from app.modules.email.errors import (
+    ClassifierNotConfiguredError,
     EmailNotFoundError,
     GmailApiError,
     GmailHistoryExpiredError,
@@ -41,9 +43,11 @@ from app.modules.email.oauth import OAuthStateCookieCodec
 from app.modules.email.ports import (
     EmailConnectionRecord,
     EmailRepository,
+    EmailStatsRecord,
     EmailSummaryRecord,
     EmailSyncExecutionResult,
     EmailSyncRunRecord,
+    EmailTriageStateRecord,
     GmailClient,
     GmailHistoryPage,
     GmailMessageListPage,
@@ -122,6 +126,7 @@ class EmailService:
         secret_box: SecretBox,
         gmail_client: GmailClient | None = None,
         settings: Settings | None = None,
+        drainer: EmailTriageDrainer | None = None,
     ) -> None:
         self._repository = repository
         self._oauth_client = oauth_client
@@ -129,6 +134,7 @@ class EmailService:
         self._secret_box = secret_box
         self._gmail_client = gmail_client
         self._settings = settings
+        self._drainer = drainer
         self._state_codec = OAuthStateCookieCodec(secret_box)
         self._background_sync_tasks: set[asyncio.Task[None]] = set()
 
@@ -419,6 +425,16 @@ class EmailService:
         """Return the latest Gmail sync run status for the verified Owner."""
         return await self._repository.get_latest_sync_run(owner_id=actor.user_id)
 
+    async def start_triage(self, *, actor: ActorContext) -> EmailTriageStateRecord:
+        """Kick the durable background Triage drainer for the verified Owner."""
+        if self._drainer is None:
+            raise ClassifierNotConfiguredError("Email triage drainer is not configured.")
+        return await self._drainer.start(owner_id=actor.user_id, wake_if_sleeping=True)
+
+    async def get_stats(self, *, actor: ActorContext) -> EmailStatsRecord:
+        """Return per-Tray counts, agreement %, token spend, and drainer state for Owner."""
+        return await self._repository.get_email_stats(owner_id=actor.user_id)
+
     async def sync_emails(
         self,
         *,
@@ -518,7 +534,9 @@ class EmailService:
         return await ready_future
 
     async def shutdown(self) -> None:
-        """Cancel and await any running background email sync tasks on shutdown."""
+        """Cancel and await running background sync and triage drainer tasks on shutdown."""
+        if self._drainer is not None:
+            await self._drainer.shutdown()
         if not self._background_sync_tasks:
             return
         tasks = list(self._background_sync_tasks)
@@ -847,6 +865,13 @@ class EmailService:
                 fetched_count=fetched_count,
                 total_count=total_count,
             )
+            if self._drainer is not None and self._drainer.is_enabled:
+                pending = await self._repository.count_pending_triage_emails(owner_id=actor.user_id)
+                if pending > 0:
+                    await self._drainer.start(
+                        owner_id=actor.user_id,
+                        wake_if_sleeping=False,
+                    )
             return completed
         except GmailReauthRequiredError as exc:
             await self._repository.fail_sync_run(

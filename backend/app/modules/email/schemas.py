@@ -16,7 +16,12 @@ from app.modules.email.domain import (
     TopicName,
     TrayName,
 )
-from app.modules.email.ports import EmailSummaryRecord, EmailSyncRunRecord
+from app.modules.email.ports import (
+    EmailStatsRecord,
+    EmailSummaryRecord,
+    EmailSyncRunRecord,
+    EmailTriageStateRecord,
+)
 from app.modules.email.service import EmailConnectionView
 
 
@@ -122,6 +127,10 @@ class EmailItemResponse(BaseModel):
     topic: TopicName | None
     urgency: int | None
     is_handled: bool
+    is_personal: float | None = None
+    low_confidence: bool = False
+    is_calibrated: bool | None = None
+    tray_probs: dict[str, float] | None = None
 
     @classmethod
     def from_record(cls, record: EmailSummaryRecord) -> EmailItemResponse:
@@ -143,6 +152,10 @@ class EmailItemResponse(BaseModel):
             topic=record.topic,
             urgency=record.urgency,
             is_handled=record.is_handled,
+            is_personal=record.is_personal,
+            low_confidence=record.low_confidence,
+            is_calibrated=record.is_calibrated,
+            tray_probs=dict(record.tray_probs) if record.tray_probs is not None else None,
         )
 
 
@@ -172,6 +185,10 @@ class EmailDetailResponse(EmailItemResponse):
             topic=record.topic,
             urgency=record.urgency,
             is_handled=record.is_handled,
+            is_personal=record.is_personal,
+            low_confidence=record.low_confidence,
+            is_calibrated=record.is_calibrated,
+            tray_probs=dict(record.tray_probs) if record.tray_probs is not None else None,
             body_clean=record.body_clean,
             synced_at=record.synced_at,
         )
@@ -184,3 +201,79 @@ class EmailListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class EmailTriageStateResponse(BaseModel):
+    """Serialized durable Triage drainer state and rate-limit cooldown metadata."""
+
+    active: bool
+    rate_limited: bool
+    next_retry_at: datetime | None
+    last_tick_at: datetime | None
+    run_started_at: datetime | None
+    run_finished_at: datetime | None
+    run_classified: int
+    run_failed: int
+    run_total: int
+    run_input_tokens: int
+    last_error: str | None
+    updated_at: datetime
+
+    @classmethod
+    def from_record(cls, record: EmailTriageStateRecord) -> EmailTriageStateResponse:
+        return cls(
+            active=record.active,
+            rate_limited=record.rate_limited,
+            next_retry_at=record.next_retry_at,
+            last_tick_at=record.last_tick_at,
+            run_started_at=record.run_started_at,
+            run_finished_at=record.run_finished_at,
+            run_classified=record.run_classified,
+            run_failed=record.run_failed,
+            run_total=record.run_total,
+            run_input_tokens=record.run_input_tokens,
+            last_error=record.last_error,
+            updated_at=record.updated_at,
+        )
+
+
+class EmailStatsResponse(BaseModel):
+    """Aggregated Email Tray counts, agreement %, token spend, and drainer state."""
+
+    needs_reply: int
+    updates: int
+    promotional: int
+    sales: int
+    spam: int
+    pending: int
+    done: int
+    classified: int
+    corrected: int
+    agreement: float | None
+    estimated_usd: float
+    total_input_tokens: int
+    latest_sync_run: EmailSyncRunResponse | None
+    triage: EmailTriageStateResponse
+
+    @classmethod
+    def from_record(cls, record: EmailStatsRecord) -> EmailStatsResponse:
+        return cls(
+            needs_reply=record.needs_reply,
+            updates=record.updates,
+            promotional=record.promotional,
+            sales=record.sales,
+            spam=record.spam,
+            pending=record.pending,
+            done=record.done,
+            classified=record.classified,
+            corrected=record.corrected,
+            agreement=record.agreement,
+            estimated_usd=record.estimated_usd,
+            total_input_tokens=record.total_input_tokens,
+            latest_sync_run=(
+                EmailSyncRunResponse.from_record(record.latest_sync_run)
+                if record.latest_sync_run is not None
+                else None
+            ),
+            triage=EmailTriageStateResponse.from_record(record.triage),
+        )

@@ -104,3 +104,57 @@ class GmailApiError(AppError):
     title = "Gmail API request failed"
     code = "GMAIL_API_UPSTREAM_ERROR"
     problem_type = "https://omnibrief.local/problems/gmail-api-upstream-error"
+
+
+class ClassifierError(AppError):
+    """Base error raised when email triage classification fails."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    title = "Email classification failed"
+    code = "EMAIL_CLASSIFIER_ERROR"
+    problem_type = "https://omnibrief.local/problems/email-classifier-error"
+
+
+class ClassifierNotConfiguredError(ClassifierError):
+    """Raised when the configured email classifier provider lacks an API key."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    title = "Email classifier not configured"
+    code = "EMAIL_CLASSIFIER_NOT_CONFIGURED"
+    problem_type = "https://omnibrief.local/problems/email-classifier-not-configured"
+
+
+class ClassifierAuthError(ClassifierError):
+    """Raised when the classifier provider rejects credentials (HTTP 401/403)."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    title = "Email classifier authentication failed"
+    code = "EMAIL_CLASSIFIER_AUTH_ERROR"
+    problem_type = "https://omnibrief.local/problems/email-classifier-auth-error"
+
+
+class ClassifierRateLimitError(ClassifierError):
+    """Raised when the classifier provider enforces rate limiting (HTTP 429)."""
+
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    title = "Email classifier rate-limited"
+    code = "EMAIL_CLASSIFIER_RATE_LIMITED"
+    problem_type = "https://omnibrief.local/problems/email-classifier-rate-limited"
+
+    def __init__(
+        self,
+        detail: str = "Email classifier rate-limited (HTTP 429).",
+        *,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(detail)
+        self.retry_after_seconds = retry_after_seconds
+
+
+class ClassifierOutputError(ClassifierError):
+    """Raised when the classifier provider returns malformed or invalid structured output."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    title = "Email classifier returned invalid output"
+    code = "EMAIL_CLASSIFIER_OUTPUT_ERROR"
+    problem_type = "https://omnibrief.local/problems/email-classifier-output-error"

@@ -16,6 +16,7 @@ from app.modules.email.domain import (
     EmailSyncTriggerType,
     TopicName,
     TrayName,
+    TriageProviderName,
 )
 
 
@@ -89,6 +90,92 @@ class EmailSummaryRecord:
     is_reply_to_me: bool = False
     gmail_is_unread: bool = False
     synced_at: datetime | None = None
+    is_personal: float | None = None
+    low_confidence: bool = False
+    is_calibrated: bool | None = None
+    tray_probs: dict[str, float] | None = None
+    classification_model: str | None = None
+    classification_provider: TriageProviderName | None = None
+
+
+@dataclass(frozen=True)
+class EmailTriageInput:
+    """Normalized plain-text Email fields evaluated by an `EmailClassifier`."""
+
+    from_name: str
+    from_email: str
+    from_domain: str
+    subject: str
+    body_clean: str
+    snippet: str
+    received_at: datetime
+    has_unsubscribe: bool = False
+    is_reply_to_me: bool = False
+    email_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class TriageResult:
+    """4-dimension Email Triage outcome produced by `JevEmailClassifier` or LLM fallback."""
+
+    tray: TrayName
+    tray_probs: dict[str, float]
+    topic: TopicName
+    urgency: int
+    is_personal: float
+    low_confidence: bool
+    is_calibrated: bool
+    model: str
+    provider: TriageProviderName
+    input_tokens: int | None = None
+
+
+class EmailClassifier(Protocol):
+    """Port evaluating a single Email into Tray, Topic, urgency, and is_personal."""
+
+    @property
+    def is_configured(self) -> bool: ...
+
+    async def classify(self, email: EmailTriageInput) -> TriageResult: ...
+
+
+@dataclass(frozen=True)
+class EmailTriageStateRecord:
+    """Persisted durable background Triage drainer state scoped by `owner_id`."""
+
+    owner_id: UUID
+    active: bool
+    rate_limited: bool
+    next_retry_at: datetime | None
+    last_tick_at: datetime | None
+    run_started_at: datetime | None
+    run_finished_at: datetime | None
+    run_classified: int
+    run_failed: int
+    run_total: int
+    run_input_tokens: int
+    last_error: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class EmailStatsRecord:
+    """Aggregated inbox Tray counts, agreement %, token spend, and drainer state."""
+
+    needs_reply: int
+    updates: int
+    promotional: int
+    sales: int
+    spam: int
+    pending: int
+    done: int
+    classified: int
+    corrected: int
+    agreement: float | None
+    estimated_usd: float
+    total_input_tokens: int
+    latest_sync_run: EmailSyncRunRecord | None
+    triage: EmailTriageStateRecord
 
 
 @dataclass(frozen=True)
@@ -335,3 +422,31 @@ class EmailRepository(Protocol):
         owner_id: UUID,
         thread_id: str,
     ) -> list[EmailSummaryRecord]: ...
+
+    async def count_pending_triage_emails(self, *, owner_id: UUID) -> int: ...
+
+    async def list_unclassified_emails(
+        self,
+        *,
+        owner_id: UUID,
+        limit: int = 5,
+    ) -> list[EmailSummaryRecord]: ...
+
+    async def save_email_classification(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        result: TriageResult,
+        classified_at: datetime,
+    ) -> None: ...
+
+    async def get_triage_state(self, *, owner_id: UUID) -> EmailTriageStateRecord | None: ...
+
+    async def upsert_triage_state(
+        self,
+        *,
+        state: EmailTriageStateRecord,
+    ) -> EmailTriageStateRecord: ...
+
+    async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord: ...

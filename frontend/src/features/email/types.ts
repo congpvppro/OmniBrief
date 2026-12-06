@@ -57,6 +57,10 @@ export interface EmailItem {
   topic: string | null;
   urgency: number | null;
   is_handled: boolean;
+  is_personal: number | null;
+  low_confidence: boolean;
+  is_calibrated: boolean | null;
+  tray_probs: Record<string, number> | null;
 }
 
 export interface EmailDetail extends EmailItem {
@@ -69,4 +73,36 @@ export interface EmailListResponse {
   total: number;
   limit: number;
   offset: number;
+}
+
+export interface EmailTriageState {
+  active: boolean;
+  rate_limited: boolean;
+  next_retry_at: string | null;
+  last_tick_at: string | null;
+  run_started_at: string | null;
+  run_finished_at: string | null;
+  run_classified: number;
+  run_failed: number;
+  run_total: number;
+  run_input_tokens: number;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface EmailStats {
+  needs_reply: number;
+  updates: number;
+  promotional: number;
+  sales: number;
+  spam: number;
+  pending: number;
+  done: number;
+  classified: number;
+  corrected: number;
+  agreement: number | null;
+  estimated_usd: number;
+  total_input_tokens: number;
+  latest_sync_run: EmailSyncRun | null;
+  triage: EmailTriageState;
 }

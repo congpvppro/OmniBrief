@@ -5,12 +5,14 @@ import type {
   EmailDetail,
   EmailItem,
   EmailListResponse,
+  EmailStats,
   EmailSyncMode,
   EmailSyncPhase,
   EmailSyncRun,
   EmailSyncRunEnvelope,
   EmailSyncStatus,
   EmailSyncTriggerType,
+  EmailTriageState,
   LatestEmailSyncRunEnvelope,
   OAuthStartResponse,
 } from "./types";
@@ -109,6 +111,19 @@ function parseLatestEmailSyncRunEnvelope(raw: unknown): LatestEmailSyncRunEnvelo
   };
 }
 
+function parseTrayProbs(raw: unknown): Record<string, number> | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      result[key] = value;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 function parseEmailItem(raw: unknown): EmailItem {
   if (
     !isRecord(raw) ||
@@ -138,6 +153,77 @@ function parseEmailItem(raw: unknown): EmailItem {
     topic: typeof raw.topic === "string" ? raw.topic : null,
     urgency: typeof raw.urgency === "number" ? raw.urgency : null,
     is_handled: Boolean(raw.is_handled),
+    is_personal: typeof raw.is_personal === "number" ? raw.is_personal : null,
+    low_confidence: Boolean(raw.low_confidence),
+    is_calibrated: typeof raw.is_calibrated === "boolean" ? raw.is_calibrated : null,
+    tray_probs: parseTrayProbs(raw.tray_probs),
+  };
+}
+
+function parseEmailTriageState(raw: unknown): EmailTriageState {
+  if (
+    !isRecord(raw) ||
+    typeof raw.active !== "boolean" ||
+    typeof raw.rate_limited !== "boolean" ||
+    typeof raw.run_classified !== "number" ||
+    typeof raw.run_failed !== "number" ||
+    typeof raw.run_total !== "number" ||
+    typeof raw.run_input_tokens !== "number" ||
+    typeof raw.updated_at !== "string"
+  ) {
+    throw new Error("Invalid EmailTriageState contract returned by API.");
+  }
+  return {
+    active: raw.active,
+    rate_limited: raw.rate_limited,
+    next_retry_at: typeof raw.next_retry_at === "string" ? raw.next_retry_at : null,
+    last_tick_at: typeof raw.last_tick_at === "string" ? raw.last_tick_at : null,
+    run_started_at: typeof raw.run_started_at === "string" ? raw.run_started_at : null,
+    run_finished_at: typeof raw.run_finished_at === "string" ? raw.run_finished_at : null,
+    run_classified: raw.run_classified,
+    run_failed: raw.run_failed,
+    run_total: raw.run_total,
+    run_input_tokens: raw.run_input_tokens,
+    last_error: typeof raw.last_error === "string" ? raw.last_error : null,
+    updated_at: raw.updated_at,
+  };
+}
+
+function parseEmailStats(raw: unknown): EmailStats {
+  if (
+    !isRecord(raw) ||
+    typeof raw.needs_reply !== "number" ||
+    typeof raw.updates !== "number" ||
+    typeof raw.promotional !== "number" ||
+    typeof raw.sales !== "number" ||
+    typeof raw.spam !== "number" ||
+    typeof raw.pending !== "number" ||
+    typeof raw.done !== "number" ||
+    typeof raw.classified !== "number" ||
+    typeof raw.corrected !== "number" ||
+    typeof raw.estimated_usd !== "number" ||
+    typeof raw.total_input_tokens !== "number"
+  ) {
+    throw new Error("Invalid EmailStats contract returned by API.");
+  }
+  return {
+    needs_reply: raw.needs_reply,
+    updates: raw.updates,
+    promotional: raw.promotional,
+    sales: raw.sales,
+    spam: raw.spam,
+    pending: raw.pending,
+    done: raw.done,
+    classified: raw.classified,
+    corrected: raw.corrected,
+    agreement: typeof raw.agreement === "number" ? raw.agreement : null,
+    estimated_usd: raw.estimated_usd,
+    total_input_tokens: raw.total_input_tokens,
+    latest_sync_run:
+      raw.latest_sync_run === null || raw.latest_sync_run === undefined
+        ? null
+        : parseEmailSyncRun(raw.latest_sync_run),
+    triage: parseEmailTriageState(raw.triage),
   };
 }
 
@@ -247,5 +333,21 @@ export async function fetchEmailDetail(
     `/api/v1/email/emails/${encodeURIComponent(emailId)}`,
     { method: "GET", signal },
     parseEmailDetail,
+  );
+}
+
+export async function fetchEmailStats(signal?: AbortSignal): Promise<EmailStats> {
+  return apiRequest(
+    "/api/v1/email/stats",
+    { method: "GET", signal },
+    parseEmailStats,
+  );
+}
+
+export async function startEmailTriage(): Promise<EmailTriageState> {
+  return apiRequest(
+    "/api/v1/email/triage/start",
+    { method: "POST" },
+    parseEmailTriageState,
   );
 }

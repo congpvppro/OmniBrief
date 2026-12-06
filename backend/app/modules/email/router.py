@@ -19,9 +19,11 @@ from app.modules.email.schemas import (
     EmailDetailResponse,
     EmailItemResponse,
     EmailListResponse,
+    EmailStatsResponse,
     EmailSyncRunEnvelope,
     EmailSyncRunResponse,
     EmailSyncTriggerRequest,
+    EmailTriageStateResponse,
     LatestEmailSyncRunEnvelope,
     OAuthStartResponse,
 )
@@ -183,3 +185,23 @@ async def get_email_detail(
     """Return sanitized plain-text Email detail scoped strictly to the verified Owner."""
     record = await service.get_email_detail(actor=actor, email_id=email_id)
     return EmailDetailResponse.from_detail_record(record)
+
+
+@router.post("/triage/start", response_model=EmailTriageStateResponse)
+async def start_email_triage(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> EmailTriageStateResponse:
+    """Start or wake the background Email Triage drainer for the verified Owner."""
+    state = await service.start_triage(actor=actor)
+    return EmailTriageStateResponse.from_record(state)
+
+
+@router.get("/stats", response_model=EmailStatsResponse)
+async def get_email_stats(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> EmailStatsResponse:
+    """Return per-Tray counts, agreement %, estimated spend, and drainer status."""
+    stats = await service.get_stats(actor=actor)
+    return EmailStatsResponse.from_record(stats)
