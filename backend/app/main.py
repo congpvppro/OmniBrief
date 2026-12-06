@@ -11,7 +11,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.bootstrap import build_container
-from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.config import (
+    EmailSettings,
+    EmbeddingSettings,
+    GmailOAuthSettings,
+    JevSettings,
+    LlmSettings,
+    Settings,
+)
 from app.core.errors import (
     DatabaseUnavailableError,
     TraceIdMiddleware,
@@ -22,6 +29,8 @@ from app.infrastructure.browser.playwright_runner import BrowserPageFetcher
 from app.infrastructure.browser.x_interactive_login import XInteractiveLoginPort
 from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
+from app.modules.email.ports import EmailRepository, GmailOAuthClient
+from app.modules.email.router import router as email_router
 from app.modules.health.router import router as health_router
 from app.modules.news.ports import (
     ArticleCurator,
@@ -41,6 +50,9 @@ def create_app(
     settings: Settings | None = None,
     llm_settings: LlmSettings | None = None,
     embedding_settings: EmbeddingSettings | None = None,
+    gmail_oauth_settings: GmailOAuthSettings | None = None,
+    jev_settings: JevSettings | None = None,
+    email_settings: EmailSettings | None = None,
     db_health: DatabaseHealthChecker | None = None,
     news_repository: NewsRepository | None = None,
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
@@ -50,6 +62,8 @@ def create_app(
     news_scheduler: NewsSyncScheduler | None = None,
     browser_fetcher: BrowserPageFetcher | None = None,
     interactive_x_login: XInteractiveLoginPort | None = None,
+    email_repository: EmailRepository | None = None,
+    gmail_oauth_client: GmailOAuthClient | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -61,6 +75,9 @@ def create_app(
             settings=resolved_settings,
             llm_settings=llm_settings,
             embedding_settings=embedding_settings,
+            gmail_oauth_settings=gmail_oauth_settings,
+            jev_settings=jev_settings,
+            email_settings=email_settings,
             db_health=db_health,
             news_repository=news_repository,
             news_fetchers=news_fetchers,
@@ -70,9 +87,11 @@ def create_app(
             news_scheduler=news_scheduler,
             browser_fetcher=browser_fetcher,
             interactive_x_login=interactive_x_login,
+            email_repository=email_repository,
+            gmail_oauth_client=gmail_oauth_client,
         )
         app.state.container = container
-        if container.db_manager is not None:
+        if container.db_manager is not None and news_repository is None:
             try:
                 inserted = await container.news_service.seed_default_sources()
                 if inserted > 0:
@@ -124,5 +143,6 @@ def create_app(
     api_v1.include_router(health_router)
     api_v1.include_router(auth_router)
     api_v1.include_router(news_router)
+    api_v1.include_router(email_router)
     app.include_router(api_v1)
     return app

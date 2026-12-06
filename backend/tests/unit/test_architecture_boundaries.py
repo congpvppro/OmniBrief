@@ -45,3 +45,30 @@ def test_news_public_facade_does_not_leak_orm_or_repository_internals() -> None:
         if any(mod == item or mod.startswith(f"{item}.") for item in forbidden)
     ]
     assert violations == [], f"public.py must only depend on contracts/services: {violations}"
+
+
+def test_email_domain_remains_framework_and_sdk_free() -> None:
+    imports = _imported_modules(_BACKEND_APP / "modules" / "email" / "domain.py")
+    forbidden_prefixes = ("fastapi", "sqlalchemy", "httpx", "pydantic")
+    violations = [
+        mod
+        for mod in imports
+        if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden_prefixes)
+    ]
+    assert violations == [], f"email/domain.py must not import frameworks/ORMs/SDKs: {violations}"
+
+
+def test_email_public_facade_does_not_leak_orm_or_repository_internals() -> None:
+    imports = _imported_modules(_BACKEND_APP / "modules" / "email" / "public.py")
+    forbidden = {
+        "app.modules.email.models",
+        "app.modules.email.repository",
+        "sqlalchemy",
+        "fastapi",
+    }
+    violations = [
+        mod
+        for mod in imports
+        if any(mod == item or mod.startswith(f"{item}.") for item in forbidden)
+    ]
+    assert violations == [], f"email/public.py must only depend on contracts/services: {violations}"

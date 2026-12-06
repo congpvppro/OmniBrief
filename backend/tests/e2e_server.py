@@ -11,11 +11,15 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import uvicorn
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import RedirectResponse
+from pydantic import SecretStr
 
 from app.core.crypto import SecretBox
 from app.infrastructure.browser.playwright_runner import BrowserFetchResult
 from app.main import create_app
+from app.modules.email.domain import GMAIL_READONLY_SCOPE
+from app.modules.email.ports import EmailSummaryRecord
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
     DEFAULT_MULTI_SOURCE_SEEDS,
@@ -40,9 +44,13 @@ from app.modules.news.ports import (
 )
 from app.modules.news.service import OutboundSourceUrlValidator, OwnerScraperCredentialStore
 from tests.conftest import (
+    DEFAULT_TEST_OWNER_ID,
     FakeDatabaseHealthChecker,
+    FakeGmailOAuthClient,
+    InMemoryEmailRepository,
     InMemoryNewsRepository,
     make_test_embedding_settings,
+    make_test_gmail_oauth_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -532,6 +540,8 @@ class _E2EInteractiveXLogin:
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
+    email_repo = InMemoryEmailRepository()
+    email_oauth_client = FakeGmailOAuthClient()
     state = {"scenario": "baseline"}
     asyncio.run(repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES))
     probe_client = httpx.AsyncClient(transport=httpx.MockTransport(_e2e_mock_transport))
@@ -548,6 +558,13 @@ def build_e2e_app() -> object:
         dev_auto_login=False,
         news_playwright_enabled=False,
     )
+    gmail_oauth_settings = make_test_gmail_oauth_settings(
+        client_id="e2e-gmail-client",
+        client_secret=SecretStr("e2e-gmail-secret"),
+        auth_url="http://127.0.0.1:5174/api/v1/test/email/mock-google-consent",
+        redirect_uri="http://127.0.0.1:5174/api/v1/email/oauth/callback",
+        frontend_redirect_url="http://127.0.0.1:5174/?tab=emails",
+    )
     phase15_secret_box = SecretBox(settings.effective_credential_secret)
     phase15_cred_store = OwnerScraperCredentialStore(
         repository=repo,
@@ -560,8 +577,11 @@ def build_e2e_app() -> object:
         settings=settings,
         llm_settings=make_test_llm_settings(),
         embedding_settings=make_test_embedding_settings(api_key=None),
+        gmail_oauth_settings=gmail_oauth_settings,
         db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True),
         news_repository=repo,
+        email_repository=email_repo,
+        gmail_oauth_client=email_oauth_client,
         news_fetchers={
             "rss": _DeterministicE2EFetcher(state),
             "hf_papers": _ScenarioMultiSourceFetcher(
@@ -634,6 +654,14 @@ def build_e2e_app() -> object:
         repo.runs.clear()
         repo.sources.clear()
         repo.scraper_credentials.clear()
+        email_repo.connections.clear()
+        email_repo.emails.clear()
+        email_repo.sync_run_ids.clear()
+        email_oauth_client.exchanged_codes.clear()
+        email_oauth_client.refreshed_tokens.clear()
+        email_oauth_client.revoked_tokens.clear()
+        email_oauth_client.exchange_counter = 0
+        email_oauth_client.fail_refresh_invalid_grant = False
         if scenario == "phase15":
             seeds = DEFAULT_NEWS_SOURCES
         elif scenario == "multi_source":
@@ -642,6 +670,67 @@ def build_e2e_app() -> object:
             seeds = DEFAULT_AI_RSS_SOURCES
         await repo.seed_default_sources(seeds)
         return {"status": "reset", "scenario": scenario}
+
+    @test_router.get("/email/mock-google-consent")
+    async def mock_google_consent(
+        redirect_uri: str = Query(),
+        state: str = Query(),
+        scope: str = Query(),
+        access_type: str = Query(default=""),
+        prompt: str = Query(default=""),
+        code_challenge_method: str = Query(default=""),
+    ) -> RedirectResponse:
+        if (
+            scope != GMAIL_READONLY_SCOPE
+            or access_type != "offline"
+            or prompt != "consent"
+            or code_challenge_method != "S256"
+        ):
+            raise HTTPException(status_code=400, detail="Invalid OAuth consent parameters.")
+        return RedirectResponse(
+            url=f"{redirect_uri}?code=e2e-gmail-auth-code&state={state}",
+            status_code=302,
+        )
+
+    @test_router.post("/email/set-needs-reauth")
+    async def set_email_needs_reauth() -> dict[str, object]:
+        email_id = uuid4()
+        email_repo.emails[email_id] = EmailSummaryRecord(
+            id=email_id,
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            gmail_message_id="e2e-msg-1",
+            thread_id="e2e-thread-1",
+            from_name="Recruiter",
+            from_email="recruiter@example.com",
+            from_domain="example.com",
+            subject="Interview invitation for Staff Engineer",
+            snippet="Can we meet Thursday?",
+            body_clean="Can we meet Thursday?",
+            received_at=datetime.now(UTC),
+            is_read=False,
+            tray="needs_reply",
+            topic="career",
+            urgency=5,
+            is_handled=False,
+        )
+        await email_repo.update_connection_status(
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            status="needs_reauth",
+            last_error=(
+                "Gmail authorization expired or was revoked. "
+                "Reconnect Gmail to resume background sync."
+            ),
+        )
+        return {"status": "needs_reauth", "email_count": len(email_repo.emails)}
+
+    @test_router.get("/email/state")
+    async def get_email_test_state() -> dict[str, object]:
+        conn = email_repo.connections.get(DEFAULT_TEST_OWNER_ID)
+        return {
+            "status": conn.status if conn is not None else "disconnected",
+            "email_count": len(email_repo.emails),
+            "revoked_count": len(email_oauth_client.revoked_tokens),
+        }
 
     @test_router.post("/start-background-sync")
     async def start_background_sync() -> dict[str, str]:

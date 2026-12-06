@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { OwnerSession } from "../../shared/api/types";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
+import { EmailWorkspace } from "../email/EmailWorkspace";
 import { ArticleList } from "../news/ArticleList";
 import { ArticleReaderPane } from "../news/ArticleReaderPane";
 import { BriefFilterBar } from "../news/BriefFilterBar";
@@ -27,11 +28,20 @@ interface WorkspaceShellProps {
   errorMessage?: string | null;
 }
 
+type ActiveModuleTab = "news" | "emails";
+
 const UPCOMING_PHASES = [
-  { label: "Emails", phase: "Phase 2", Icon: Mail },
   { label: "Jobs", phase: "Phase 3", Icon: Briefcase },
   { label: "Assistant", phase: "Phase 4", Icon: MessageSquare },
 ] as const;
+
+function readInitialTab(): ActiveModuleTab {
+  if (typeof window === "undefined") {
+    return "news";
+  }
+  const params = new URLSearchParams(window.location.search);
+  return params.get("tab") === "emails" ? "emails" : "news";
+}
 
 function formatRelativeTimestamp(isoTimestamp: string | null, nowMs: number): string | null {
   if (!isoTimestamp) {
@@ -84,14 +94,7 @@ function formatSyncStatus(latestRun: SyncRun | null, isSyncing: boolean, nowMs: 
   return `Synced · ${latestRun.curated_count} curated · ${latestRun.deduplicated_count} deduped${lastSyncedSuffix}`;
 }
 
-export function WorkspaceShell({
-  actor,
-  theme,
-  onToggleTheme,
-  onSignOut,
-  isSigningOut,
-  errorMessage = null,
-}: WorkspaceShellProps) {
+function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | null }) {
   const {
     brief,
     briefDates,
@@ -144,130 +147,7 @@ export function WorkspaceShell({
   const hasNextPage = currentOffset + articles.length < articleCount;
 
   return (
-    <div
-      className="min-h-screen flex flex-col lg:grid lg:grid-cols-[248px_minmax(0,1fr)_minmax(340px,42%)]"
-      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-primary)" }}
-    >
-      <a className="skip-link" href="#main-content">
-        Skip to content
-      </a>
-
-      {/* Left Navigation Rail */}
-      <aside
-        aria-label="Workspace navigation"
-        className="flex flex-col justify-between border-b lg:border-b-0 lg:border-r p-4"
-        style={{
-          backgroundColor: "var(--bg-rail)",
-          borderColor: "var(--border-hairline)",
-        }}
-      >
-        <div className="space-y-6">
-          <div className="flex items-center justify-between px-1.5 pt-1">
-            <div className="flex items-center gap-2.5">
-              <span
-                aria-hidden="true"
-                className="inline-block w-2.5 h-2.5 rounded-xs"
-                style={{ backgroundColor: "var(--accent)" }}
-              />
-              <span className="text-[15px] font-semibold tracking-tight">OmniBrief</span>
-            </div>
-            <span
-              className="font-mono-tech text-[13px] px-2 py-0.5 rounded border"
-              style={{
-                borderColor: "var(--border-hairline)",
-                color: "var(--ink-muted)",
-              }}
-            >
-              Phase 1
-            </span>
-          </div>
-
-          <nav aria-label="Primary modules" className="space-y-5">
-            <div>
-              <p
-                className="text-[13px] font-medium px-2.5 mb-2"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                Intelligence
-              </p>
-              <button
-                type="button"
-                aria-current="page"
-                className="w-full flex items-center justify-between px-2.5 py-2.5 rounded-md border text-[14px] font-medium text-left"
-                style={{
-                  backgroundColor: "var(--accent-soft)",
-                  borderColor: "var(--border-hairline)",
-                  color: "var(--ink-primary)",
-                }}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Newspaper size={16} aria-hidden="true" style={{ color: "var(--accent)" }} />
-                  <span>Daily Brief</span>
-                </span>
-              </button>
-            </div>
-
-            <div>
-              <p
-                className="text-[13px] font-medium px-2.5 mb-2"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                Upcoming
-              </p>
-              <ul className="space-y-1 list-none p-0 m-0">
-                {UPCOMING_PHASES.map(({ label, phase, Icon }) => (
-                  <li key={label}>
-                    <button
-                      type="button"
-                      disabled
-                      aria-disabled="true"
-                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-md text-[14px] text-left opacity-50 cursor-not-allowed"
-                      style={{ color: "var(--ink-muted)" }}
-                    >
-                      <span className="flex items-center gap-2.5">
-                        <Icon size={15} aria-hidden="true" />
-                        <span>{label}</span>
-                      </span>
-                      <span className="font-mono-tech text-[13px]">{phase}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </nav>
-        </div>
-
-        <div
-          className="pt-4 mt-6 border-t space-y-3"
-          style={{ borderColor: "var(--border-hairline)" }}
-        >
-          <div className="px-1.5">
-            <p className="text-[13px] font-medium truncate" title={actor.email}>
-              {actor.email}
-            </p>
-            <p className="font-mono-tech text-[13px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
-              Session: {actor.auth_mode}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <ThemeToggleButton theme={theme} onToggle={onToggleTheme} className="flex-1 px-2.5" />
-
-            <button
-              type="button"
-              onClick={() => void onSignOut()}
-              disabled={isSigningOut}
-              aria-label="Sign out"
-              className="ob-btn ob-btn-secondary min-h-[38px] px-3 text-[13px]"
-            >
-              <LogOut size={15} aria-hidden="true" />
-              <span>Sign out</span>
-            </button>
-          </div>
-        </div>
-      </aside>
-
-      {/* Center Daily Brief Column */}
+    <>
       <main id="main-content" className="flex flex-col min-w-0">
         <header
           className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
@@ -482,7 +362,6 @@ export function WorkspaceShell({
         </section>
       </main>
 
-      {/* Right Focused Article Reader Pane */}
       <ArticleReaderPane
         article={selectedArticle}
         timezone={datesTimezone}
@@ -490,10 +369,207 @@ export function WorkspaceShell({
         onSelectTag={(clickedTag) => setTag(filters.tag === clickedTag ? null : clickedTag)}
       />
 
-      <SourcesModal
-        isOpen={isSourcesOpen}
-        onClose={handleCloseSources}
-      />
+      <SourcesModal isOpen={isSourcesOpen} onClose={handleCloseSources} />
+    </>
+  );
+}
+
+export function WorkspaceShell({
+  actor,
+  theme,
+  onToggleTheme,
+  onSignOut,
+  isSigningOut,
+  errorMessage = null,
+}: WorkspaceShellProps) {
+  const [activeTab, setActiveTab] = useState<ActiveModuleTab>(readInitialTab);
+
+  const selectTab = useCallback((tab: ActiveModuleTab) => {
+    setActiveTab(tab);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (tab === "emails") {
+        url.searchParams.set("tab", "emails");
+      } else {
+        url.searchParams.delete("tab");
+      }
+      window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+    }
+  }, []);
+
+  return (
+    <div
+      className="min-h-screen flex flex-col lg:grid lg:grid-cols-[248px_minmax(0,1fr)_minmax(340px,42%)]"
+      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-primary)" }}
+    >
+      <a className="skip-link" href="#main-content">
+        Skip to content
+      </a>
+
+      {/* Left Navigation Rail */}
+      <aside
+        aria-label="Workspace navigation"
+        className="flex flex-col justify-between border-b lg:border-b-0 lg:border-r p-4"
+        style={{
+          backgroundColor: "var(--bg-rail)",
+          borderColor: "var(--border-hairline)",
+        }}
+      >
+        <div className="space-y-6">
+          <div className="flex items-center justify-between px-1.5 pt-1">
+            <div className="flex items-center gap-2.5">
+              <span
+                aria-hidden="true"
+                className="inline-block w-2.5 h-2.5 rounded-xs"
+                style={{ backgroundColor: "var(--accent)" }}
+              />
+              <span className="text-[15px] font-semibold tracking-tight">OmniBrief</span>
+            </div>
+            <span
+              className="font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+              style={{
+                borderColor: "var(--border-hairline)",
+                color: "var(--ink-muted)",
+              }}
+            >
+              Phase 2
+            </span>
+          </div>
+
+          <nav aria-label="Primary modules" className="space-y-5">
+            <div className="space-y-1">
+              <p
+                className="text-[13px] font-medium px-2.5 mb-2"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                Intelligence
+              </p>
+              <button
+                type="button"
+                aria-current={activeTab === "news" ? "page" : undefined}
+                onClick={() => selectTab("news")}
+                className="w-full flex items-center justify-between px-2.5 py-2.5 rounded-md border text-[14px] font-medium text-left cursor-pointer"
+                style={
+                  activeTab === "news"
+                    ? {
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--ink-primary)",
+                      }
+                    : {
+                        backgroundColor: "transparent",
+                        borderColor: "transparent",
+                        color: "var(--ink-secondary)",
+                      }
+                }
+              >
+                <span className="flex items-center gap-2.5">
+                  <Newspaper
+                    size={16}
+                    aria-hidden="true"
+                    style={{ color: activeTab === "news" ? "var(--accent)" : "var(--ink-muted)" }}
+                  />
+                  <span>Daily Brief</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                aria-current={activeTab === "emails" ? "page" : undefined}
+                onClick={() => selectTab("emails")}
+                className="w-full flex items-center justify-between px-2.5 py-2.5 rounded-md border text-[14px] font-medium text-left cursor-pointer"
+                style={
+                  activeTab === "emails"
+                    ? {
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--ink-primary)",
+                      }
+                    : {
+                        backgroundColor: "transparent",
+                        borderColor: "transparent",
+                        color: "var(--ink-secondary)",
+                      }
+                }
+              >
+                <span className="flex items-center gap-2.5">
+                  <Mail
+                    size={16}
+                    aria-hidden="true"
+                    style={{
+                      color: activeTab === "emails" ? "var(--accent)" : "var(--ink-muted)",
+                    }}
+                  />
+                  <span>Emails</span>
+                </span>
+              </button>
+            </div>
+
+            <div>
+              <p
+                className="text-[13px] font-medium px-2.5 mb-2"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                Upcoming
+              </p>
+              <ul className="space-y-1 list-none p-0 m-0">
+                {UPCOMING_PHASES.map(({ label, phase, Icon }) => (
+                  <li key={label}>
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-md text-[14px] text-left opacity-50 cursor-not-allowed"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Icon size={15} aria-hidden="true" />
+                        <span>{label}</span>
+                      </span>
+                      <span className="font-mono-tech text-[13px]">{phase}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </nav>
+        </div>
+
+        <div
+          className="pt-4 mt-6 border-t space-y-3"
+          style={{ borderColor: "var(--border-hairline)" }}
+        >
+          <div className="px-1.5">
+            <p className="text-[13px] font-medium truncate" title={actor.email}>
+              {actor.email}
+            </p>
+            <p className="font-mono-tech text-[13px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
+              Session: {actor.auth_mode}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <ThemeToggleButton theme={theme} onToggle={onToggleTheme} className="flex-1 px-2.5" />
+
+            <button
+              type="button"
+              onClick={() => void onSignOut()}
+              disabled={isSigningOut}
+              aria-label="Sign out"
+              className="ob-btn ob-btn-secondary min-h-[38px] px-3 text-[13px]"
+            >
+              <LogOut size={15} aria-hidden="true" />
+              <span>Sign out</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {activeTab === "emails" ? (
+        <EmailWorkspace errorMessage={errorMessage} />
+      ) : (
+        <DailyBriefWorkspace errorMessage={errorMessage} />
+      )}
     </div>
   );
 }
