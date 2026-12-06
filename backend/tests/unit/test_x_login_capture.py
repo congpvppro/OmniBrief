@@ -6,9 +6,11 @@ import importlib.util
 from pathlib import Path
 from types import ModuleType
 
+import playwright.async_api as playwright_async_api
 import pytest
 
 from app.core.crypto import SecretBox
+from app.infrastructure.browser import x_interactive_login
 from app.modules.news.domain import DEFAULT_PHASE15_SOURCES
 from tests.conftest import DEFAULT_TEST_OWNER_ID, InMemoryNewsRepository, make_test_settings
 
@@ -146,3 +148,215 @@ async def test_persist_captured_x_cookies_encrypts_and_optionally_enables_x_sour
     expected_x_count = sum(1 for seed in DEFAULT_PHASE15_SOURCES if seed.source_type == "x_kol")
     assert enabled_second == expected_x_count
     assert all(src.is_enabled for src in repo.sources.values() if src.source_type == "x_kol")
+
+
+class _FakePage:
+    def __init__(self, *, close_on_poll: int | None = None) -> None:
+        self._closed = False
+        self._close_on_poll = close_on_poll
+        self._polls = 0
+        self.brought_to_front = False
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    async def goto(self, url: str, **kwargs: object) -> None:
+        _ = (url, kwargs)
+
+    async def bring_to_front(self) -> None:
+        self.brought_to_front = True
+
+
+class _FakeContext:
+    def __init__(
+        self,
+        *,
+        pages: list[_FakePage] | None = None,
+        cookies_fn: object = None,
+    ) -> None:
+        self.pages: list[_FakePage] = pages if pages is not None else [_FakePage()]
+        self._cookies_fn = cookies_fn
+        self._poll_count = 0
+
+    async def new_page(self) -> _FakePage:
+        return self.pages[0]
+
+    async def cookies(self, urls: list[str] | None = None) -> list[dict[str, object]]:
+        _ = urls
+        self._poll_count += 1
+        for page in self.pages:
+            if page._close_on_poll is not None and self._poll_count >= page._close_on_poll:
+                page._closed = True
+        if callable(self._cookies_fn):
+            return list(self._cookies_fn(self._poll_count, self.pages))
+        return []
+
+    async def close(self) -> None:
+        for page in self.pages:
+            page._closed = True
+
+
+class _FakeBrowser:
+    def __init__(self, context: _FakeContext) -> None:
+        self._context = context
+        self.closed = False
+
+    async def new_context(self, **kwargs: object) -> _FakeContext:
+        _ = kwargs
+        return self._context
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _make_fake_playwright_ctx(
+    context: _FakeContext,
+    *,
+    fail_chrome_channel: bool = False,
+) -> tuple[object, list[dict[str, object]]]:
+    launch_calls: list[dict[str, object]] = []
+    browser = _FakeBrowser(context)
+
+    class _FakeChromium:
+        async def launch(self, **kwargs: object) -> _FakeBrowser:
+            launch_calls.append(dict(kwargs))
+            if fail_chrome_channel and kwargs.get("channel") == "chrome":
+                raise playwright_async_api.Error("Chrome channel not installed")
+            return browser
+
+    class _FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = _FakeChromium()
+
+    class _FakeAsyncPlaywrightCM:
+        async def __aenter__(self) -> _FakePlaywright:
+            return _FakePlaywright()
+
+        async def __aexit__(self, *args: object) -> None:
+            _ = args
+
+    return (lambda: _FakeAsyncPlaywrightCM()), launch_calls
+
+
+def test_is_interactive_desktop_name_classification() -> None:
+    assert x_interactive_login.is_interactive_desktop_name(None) is True
+    assert x_interactive_login.is_interactive_desktop_name("") is True
+    assert x_interactive_login.is_interactive_desktop_name("Default") is True
+    assert x_interactive_login.is_interactive_desktop_name(r"WinSta0\Default") is True
+    assert x_interactive_login.is_interactive_desktop_name("exebox-ABC") is False
+    assert x_interactive_login.is_interactive_desktop_name(r"WinSta0\exebox-ABC") is False
+    assert x_interactive_login.is_interactive_desktop_name("Service-0x0-3e7$") is False
+
+
+def test_ensure_interactive_display_available_rejects_isolated_desktop_and_headless_linux() -> None:
+    # Windows isolated desktop -> raises InteractiveDisplayUnavailableError
+    with pytest.raises(x_interactive_login.InteractiveDisplayUnavailableError):
+        x_interactive_login.ensure_interactive_display_available(
+            platform="win32",
+            windows_desktop="exebox-YT6QJ634",
+        )
+
+    # Windows interactive desktops -> succeeds
+    x_interactive_login.ensure_interactive_display_available(
+        platform="win32",
+        windows_desktop="Default",
+    )
+    x_interactive_login.ensure_interactive_display_available(
+        platform="win32",
+        windows_desktop="",
+    )
+
+    # Linux headless without DISPLAY/WAYLAND_DISPLAY -> raises InteractiveDisplayUnavailableError
+    with pytest.raises(x_interactive_login.InteractiveDisplayUnavailableError):
+        x_interactive_login.ensure_interactive_display_available(
+            platform="linux",
+            env={},
+        )
+
+    # Linux with DISPLAY -> succeeds
+    x_interactive_login.ensure_interactive_display_available(
+        platform="linux",
+        env={"DISPLAY": ":0"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_capture_x_cookies_interactive_raises_timeout_not_closed_when_deadline_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _FakeContext(pages=[_FakePage()], cookies_fn=lambda _n, _p: [])
+    fake_pw_factory, _ = _make_fake_playwright_ctx(context)
+    monkeypatch.setattr(playwright_async_api, "async_playwright", fake_pw_factory)
+    monkeypatch.setattr(
+        x_interactive_login,
+        "ensure_interactive_display_available",
+        lambda **_kwargs: None,
+    )
+
+    with pytest.raises(TimeoutError):
+        await x_interactive_login.capture_x_cookies_interactive(timeout_seconds=0.05)
+
+
+@pytest.mark.asyncio
+async def test_capture_x_cookies_interactive_detects_user_close_and_allows_popup_tabs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        x_interactive_login,
+        "ensure_interactive_display_available",
+        lambda **_kwargs: None,
+    )
+
+    # Case A: user closes the only page during polling -> RuntimeError("Browser window closed...")
+    only_page = _FakePage(close_on_poll=1)
+    ctx_closed = _FakeContext(pages=[only_page], cookies_fn=lambda _n, _p: [])
+    fake_pw_closed, _ = _make_fake_playwright_ctx(ctx_closed)
+    monkeypatch.setattr(playwright_async_api, "async_playwright", fake_pw_closed)
+
+    with pytest.raises(RuntimeError, match="Browser window closed"):
+        await x_interactive_login.capture_x_cookies_interactive(timeout_seconds=2.0)
+
+    # Case B: initial page closes while popup tab stays open and completes login cookies
+    primary_page = _FakePage(close_on_poll=1)
+    popup_page = _FakePage()
+
+    def _popup_cookies(poll_num: int, pages: list[_FakePage]) -> list[dict[str, object]]:
+        _ = pages
+        if poll_num >= 2:
+            return [
+                {"name": "auth_token", "value": "popup-auth", "domain": ".x.com"},
+                {"name": "ct0", "value": "popup-ct0", "domain": ".x.com"},
+            ]
+        return []
+
+    ctx_popup = _FakeContext(pages=[primary_page, popup_page], cookies_fn=_popup_cookies)
+    fake_pw_popup, _ = _make_fake_playwright_ctx(ctx_popup)
+    monkeypatch.setattr(playwright_async_api, "async_playwright", fake_pw_popup)
+
+    captured = await x_interactive_login.capture_x_cookies_interactive(timeout_seconds=3.0)
+    assert [c["value"] for c in captured] == ["popup-auth", "popup-ct0"]
+
+
+@pytest.mark.asyncio
+async def test_capture_x_cookies_interactive_prefers_chrome_channel_with_chromium_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        x_interactive_login,
+        "ensure_interactive_display_available",
+        lambda **_kwargs: None,
+    )
+    cookies_payload = [
+        {"name": "auth_token", "value": "fallback-auth", "domain": ".x.com"},
+        {"name": "ct0", "value": "fallback-ct0", "domain": ".x.com"},
+    ]
+    ctx = _FakeContext(pages=[_FakePage()], cookies_fn=lambda _n, _p: cookies_payload)
+    fake_pw_factory, launch_calls = _make_fake_playwright_ctx(ctx, fail_chrome_channel=True)
+    monkeypatch.setattr(playwright_async_api, "async_playwright", fake_pw_factory)
+
+    captured = await x_interactive_login.capture_x_cookies_interactive(timeout_seconds=2.0)
+    assert [c["value"] for c in captured] == ["fallback-auth", "fallback-ct0"]
+    assert launch_calls == [
+        {"headless": False, "channel": "chrome"},
+        {"headless": False},
+    ]

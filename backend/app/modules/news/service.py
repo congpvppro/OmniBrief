@@ -25,7 +25,10 @@ from app.core.errors import (
     SyncTimeoutError,
 )
 from app.core.logging import log_event
-from app.infrastructure.browser.x_interactive_login import XInteractiveLoginPort
+from app.infrastructure.browser.x_interactive_login import (
+    InteractiveDisplayUnavailableError,
+    XInteractiveLoginPort,
+)
 from app.infrastructure.http_safety import (
     HostResolver,
     UnsafeOutboundUrlError,
@@ -425,6 +428,15 @@ class NewsService:
             )
             try:
                 cookies = await self._interactive_x_login.capture(timeout_seconds=timeout_seconds)
+            except InteractiveDisplayUnavailableError as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "news_interactive_x_login_unavailable",
+                    actor_id=str(actor.user_id),
+                    error_type=type(exc).__name__,
+                )
+                raise InteractiveLoginUnavailableError(str(exc)) from exc
             except (TimeoutError, RuntimeError) as exc:
                 log_event(
                     logger,
@@ -432,6 +444,7 @@ class NewsService:
                     "news_interactive_x_login_failed",
                     actor_id=str(actor.user_id),
                     error_type=type(exc).__name__,
+                    cause_type=type(exc.__cause__).__name__ if exc.__cause__ is not None else None,
                 )
                 raise InteractiveLoginFailedError(str(exc)) from exc
             return await self.save_scraper_credentials(

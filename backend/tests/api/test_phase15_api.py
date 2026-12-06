@@ -444,3 +444,39 @@ async def test_interactive_x_login_endpoint_lifecycle() -> None:
             resp = await cli.post("/api/v1/news/scraper-credentials/x/interactive-login")
             assert resp.status_code == 409
             assert resp.json()["code"] == "INTERACTIVE_LOGIN_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_interactive_x_login_returns_unavailable_on_isolated_desktop() -> None:
+    from app.infrastructure.browser.x_interactive_login import (
+        InteractiveDisplayUnavailableError,
+    )
+
+    detail_msg = (
+        "The backend server is running in a background/isolated desktop session "
+        "and cannot open a visible browser window."
+    )
+
+    class _UnavailableDesktopLogin:
+        async def capture(self, *, timeout_seconds: float = 180.0) -> list[dict[str, object]]:
+            _ = timeout_seconds
+            raise InteractiveDisplayUnavailableError(detail_msg)
+
+    app = create_app(
+        settings=make_test_settings(env="development", news_playwright_enabled=True),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        interactive_x_login=_UnavailableDesktopLogin(),
+    )
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            resp = await cli.post("/api/v1/news/scraper-credentials/x/interactive-login")
+            assert resp.status_code == 409
+            body = resp.json()
+            assert body["code"] == "INTERACTIVE_LOGIN_UNAVAILABLE"
+            assert body["detail"] == detail_msg
