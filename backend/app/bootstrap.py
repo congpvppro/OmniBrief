@@ -26,9 +26,16 @@ from app.infrastructure.browser.x_interactive_login import (
 )
 from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseManager
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
+from app.modules.email.classifier import build_email_classifier
+from app.modules.email.drainer import EmailTriageDrainer
 from app.modules.email.gmail_client import HttpGmailClient
 from app.modules.email.oauth import HttpGmailOAuthClient
-from app.modules.email.ports import EmailRepository, GmailClient, GmailOAuthClient
+from app.modules.email.ports import (
+    EmailClassifier,
+    EmailRepository,
+    GmailClient,
+    GmailOAuthClient,
+)
 from app.modules.email.repository import SqlEmailRepository
 from app.modules.email.service import EmailService
 from app.modules.news.curation import NewsCurationWorkflow
@@ -71,6 +78,7 @@ class AppContainer:
     db_health: DatabaseHealthChecker
     news_service: NewsService
     email_service: EmailService
+    email_drainer: EmailTriageDrainer | None = None
     news_scheduler: NewsSyncScheduler | None = None
     db_manager: DatabaseManager | None = None
     http_client: httpx.AsyncClient | None = None
@@ -97,6 +105,7 @@ def build_container(
     email_repository: EmailRepository | None = None,
     gmail_oauth_client: GmailOAuthClient | None = None,
     gmail_client: GmailClient | None = None,
+    email_classifier: EmailClassifier | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -142,6 +151,7 @@ def build_container(
         or source_url_validator is None
         or gmail_oauth_client is None
         or gmail_client is None
+        or email_classifier is None
     ):
         http_client = httpx.AsyncClient(follow_redirects=False)
 
@@ -302,6 +312,26 @@ def build_container(
             timeout_seconds=resolved_gmail_oauth.timeout_seconds,
         )
 
+    resolved_email_classifier: EmailClassifier
+    if email_classifier is not None:
+        resolved_email_classifier = email_classifier
+    else:
+        assert http_client is not None
+        resolved_email_classifier = build_email_classifier(
+            jev_settings=resolved_jev,
+            llm_settings=resolved_llm,
+            email_settings=resolved_email_settings,
+            http_client=http_client,
+        )
+
+    email_drainer = EmailTriageDrainer(
+        repository=resolved_email_repo,
+        classifier=resolved_email_classifier,
+        burst_size=settings.email_drain_burst,
+        concurrency=settings.email_drain_concurrency,
+        interval_seconds=float(settings.email_drain_interval_seconds),
+    )
+
     email_service = EmailService(
         repository=resolved_email_repo,
         oauth_client=resolved_oauth_client,
@@ -309,6 +339,7 @@ def build_container(
         secret_box=secret_box,
         gmail_client=resolved_gmail_client,
         settings=settings,
+        drainer=email_drainer,
     )
 
     return AppContainer(
@@ -320,6 +351,7 @@ def build_container(
         db_health=resolved_health,
         news_service=news_service,
         email_service=email_service,
+        email_drainer=email_drainer,
         news_scheduler=resolved_scheduler,
         db_manager=db_manager,
         http_client=http_client,

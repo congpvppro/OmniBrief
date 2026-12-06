@@ -22,26 +22,35 @@ from app.core.config import (
 from app.infrastructure.database.session import DatabaseHealthStatus
 from app.modules.email.domain import (
     GMAIL_READONLY_SCOPE,
+    TRAYS,
     ConnectionStatus,
     EmailSyncPhase,
     EmailSyncTriggerType,
+    TrayName,
+    compute_agreement_ratio,
+    estimate_triage_cost_usd,
 )
 from app.modules.email.errors import (
+    EmailNotFoundError,
     GmailHistoryExpiredError,
     GmailInvalidGrantError,
     GmailOAuthScopeError,
 )
 from app.modules.email.ports import (
     EmailConnectionRecord,
+    EmailStatsRecord,
     EmailSummaryRecord,
     EmailSyncAcquisition,
     EmailSyncRunRecord,
+    EmailTriageInput,
+    EmailTriageStateRecord,
     GmailHistoryPage,
     GmailMessageListPage,
     GmailProfile,
     OAuthExchangeResult,
     OAuthRefreshResult,
     OAuthTokenBundle,
+    TriageResult,
     UpsertEmailData,
 )
 from app.modules.news.domain import (
@@ -742,6 +751,9 @@ class InMemoryEmailRepository:
     def __init__(self) -> None:
         self.connections: dict[UUID, EmailConnectionRecord] = {}
         self.emails: dict[UUID, EmailSummaryRecord] = {}
+        self.classifications: dict[UUID, TriageResult] = {}
+        self.corrected_trays: dict[UUID, TrayName] = {}
+        self.triage_states: dict[UUID, EmailTriageStateRecord] = {}
         self.sync_runs: list[EmailSyncRunRecord] = []
         self.sync_run_ids: dict[UUID, list[UUID]] = {}
         self._sync_locks_held: set[UUID] = set()
@@ -837,6 +849,9 @@ class InMemoryEmailRepository:
             to_remove = [eid for eid, item in self.emails.items() if item.owner_id == owner_id]
             for eid in to_remove:
                 self.emails.pop(eid, None)
+                self.classifications.pop(eid, None)
+                self.corrected_trays.pop(eid, None)
+            self.triage_states.pop(owner_id, None)
             self.sync_runs = [r for r in self.sync_runs if r.owner_id != owner_id]
             self.sync_run_ids.pop(owner_id, None)
 
@@ -1128,6 +1143,215 @@ class InMemoryEmailRepository:
         ]
         matches.sort(key=lambda item: item.received_at)
         return matches
+
+    async def count_pending_triage_emails(self, *, owner_id: UUID) -> int:
+        return sum(
+            1
+            for eid, item in self.emails.items()
+            if item.owner_id == owner_id and eid not in self.classifications
+        )
+
+    async def list_unclassified_emails(
+        self,
+        *,
+        owner_id: UUID,
+        limit: int = 5,
+    ) -> list[EmailSummaryRecord]:
+        matches = [
+            item
+            for eid, item in self.emails.items()
+            if item.owner_id == owner_id and eid not in self.classifications
+        ]
+        matches.sort(key=lambda item: item.received_at, reverse=True)
+        return matches[: max(1, min(limit, 200))]
+
+    async def save_email_classification(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        result: TriageResult,
+        classified_at: datetime,
+    ) -> None:
+        _ = classified_at
+        existing = self.emails.get(email_id)
+        if existing is None or existing.owner_id != owner_id:
+            raise EmailNotFoundError("Requested email was not found.")
+        self.classifications[email_id] = result
+        effective_tray = self.corrected_trays.get(email_id, result.tray)
+        self.emails[email_id] = replace(
+            existing,
+            tray=effective_tray,
+            topic=result.topic,
+            urgency=result.urgency,
+            is_personal=result.is_personal,
+            low_confidence=result.low_confidence,
+            is_calibrated=result.is_calibrated,
+            tray_probs=dict(result.tray_probs),
+            classification_model=result.model,
+            classification_provider=result.provider,
+        )
+
+    async def get_triage_state(self, *, owner_id: UUID) -> EmailTriageStateRecord | None:
+        return self.triage_states.get(owner_id)
+
+    async def upsert_triage_state(
+        self,
+        *,
+        state: EmailTriageStateRecord,
+    ) -> EmailTriageStateRecord:
+        self.triage_states[state.owner_id] = state
+        return state
+
+    async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord:
+        tray_counts: dict[str, int] = {tray: 0 for tray in TRAYS}
+        pending = 0
+        done = 0
+        classified = 0
+        corrected = 0
+        jev_tokens = 0
+        llm_tokens = 0
+
+        for eid, item in self.emails.items():
+            if item.owner_id != owner_id:
+                continue
+            cls = self.classifications.get(eid)
+            corrected_tray = self.corrected_trays.get(eid)
+            if cls is None:
+                pending += 1
+                effective_tray = corrected_tray or item.tray
+            else:
+                classified += 1
+                if corrected_tray is not None and corrected_tray != cls.tray:
+                    corrected += 1
+                tokens = int(cls.input_tokens or 0)
+                if cls.provider == "llm":
+                    llm_tokens += tokens
+                else:
+                    jev_tokens += tokens
+                effective_tray = corrected_tray or cls.tray
+
+            if item.is_handled:
+                done += 1
+            elif effective_tray in tray_counts:
+                tray_counts[effective_tray] += 1
+
+        now = datetime.now(UTC)
+        triage_state = self.triage_states.get(
+            owner_id,
+            EmailTriageStateRecord(
+                owner_id=owner_id,
+                active=False,
+                rate_limited=False,
+                next_retry_at=None,
+                last_tick_at=None,
+                run_started_at=None,
+                run_finished_at=None,
+                run_classified=0,
+                run_failed=0,
+                run_total=0,
+                run_input_tokens=0,
+                last_error=None,
+                updated_at=now,
+            ),
+        )
+        return EmailStatsRecord(
+            needs_reply=tray_counts["needs_reply"],
+            updates=tray_counts["updates"],
+            promotional=tray_counts["promotional"],
+            sales=tray_counts["sales"],
+            spam=tray_counts["spam"],
+            pending=pending,
+            done=done,
+            classified=classified,
+            corrected=corrected,
+            agreement=compute_agreement_ratio(classified=classified, corrected=corrected),
+            estimated_usd=estimate_triage_cost_usd(
+                jev_input_tokens=jev_tokens,
+                llm_input_tokens=llm_tokens,
+            ),
+            total_input_tokens=jev_tokens + llm_tokens,
+            latest_sync_run=await self.get_latest_sync_run(owner_id=owner_id),
+            triage=triage_state,
+        )
+
+
+class FakeEmailClassifier:
+    """Deterministic fake at the EmailClassifier port for tests."""
+
+    def __init__(self, *, is_configured: bool = True) -> None:
+        self._is_configured = is_configured
+        self.calls: list[str] = []
+
+    @property
+    def is_configured(self) -> bool:
+        return self._is_configured
+
+    async def classify(self, email: EmailTriageInput) -> TriageResult:
+        self.calls.append(email.subject)
+        subject_lower = email.subject.lower()
+        if (
+            "interview" in subject_lower
+            or "deadline" in subject_lower
+            or "checkpoint" in subject_lower
+        ):
+            return TriageResult(
+                tray="needs_reply",
+                tray_probs={
+                    "needs_reply": 0.82,
+                    "updates": 0.12,
+                    "promotional": 0.03,
+                    "sales": 0.02,
+                    "spam": 0.01,
+                },
+                topic="school" if "checkpoint" in subject_lower else "career",
+                urgency=5 if "interview" in subject_lower else 4,
+                is_personal=0.9,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=300,
+            )
+        if email.has_unsubscribe or "digest" in subject_lower or "newsletter" in subject_lower:
+            return TriageResult(
+                tray="promotional",
+                tray_probs={
+                    "needs_reply": 0.04,
+                    "updates": 0.14,
+                    "promotional": 0.78,
+                    "sales": 0.03,
+                    "spam": 0.01,
+                },
+                topic="general",
+                urgency=1,
+                is_personal=0.05,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=250,
+            )
+        return TriageResult(
+            tray="updates",
+            tray_probs={
+                "needs_reply": 0.10,
+                "updates": 0.82,
+                "promotional": 0.04,
+                "sales": 0.03,
+                "spam": 0.01,
+            },
+            topic="finance"
+            if "statement" in subject_lower or "bank" in email.from_email.lower()
+            else "general",
+            urgency=2,
+            is_personal=0.08,
+            low_confidence=False,
+            is_calibrated=True,
+            model="typesafe-ai/jev",
+            provider="jev",
+            input_tokens=220,
+        )
 
 
 class FakeGmailOAuthClient:

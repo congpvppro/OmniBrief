@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
-from typing import Literal
+from collections.abc import Mapping
+from typing import Literal, cast
 from urllib.parse import urlencode
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
@@ -35,6 +36,69 @@ EmailSyncPhase = Literal["listing", "fetching", "done"]
 
 OAUTH_COOKIE_NAME = "omnibrief_gmail_oauth"
 OAUTH_STATE_TTL_SECONDS = 600
+LOW_CONFIDENCE_MARGIN = 0.15
+JEV_INPUT_COST_PER_MILLION_USD = 0.042
+LLM_INPUT_COST_PER_MILLION_USD = 0.59
+
+
+def normalize_tray_probs(
+    raw_probs: Mapping[str, float] | None,
+    *,
+    selected_tray: TrayName,
+) -> dict[str, float]:
+    """Return a normalized 5-Tray probability map bounded to [0.0, 1.0]."""
+    if not raw_probs:
+        return {tray: (1.0 if tray == selected_tray else 0.0) for tray in TRAYS}
+    cleaned: dict[str, float] = {}
+    for tray in TRAYS:
+        val = raw_probs.get(tray, 0.0)
+        try:
+            numeric = float(val)
+        except (TypeError, ValueError):
+            numeric = 0.0
+        cleaned[tray] = max(0.0, min(1.0, numeric))
+    total = sum(cleaned.values())
+    if total <= 0.0:
+        return {tray: (1.0 if tray == selected_tray else 0.0) for tray in TRAYS}
+    return {tray: round(cleaned[tray] / total, 6) for tray in TRAYS}
+
+
+def compute_low_confidence(tray_probs: Mapping[str, float]) -> bool:
+    """Return True when top-1 minus top-2 Tray probability margin is below 0.15."""
+    ordered = sorted(
+        (max(0.0, float(v)) for v in tray_probs.values()),
+        reverse=True,
+    )
+    if len(ordered) < 2:
+        return False
+    return (ordered[0] - ordered[1]) < LOW_CONFIDENCE_MARGIN
+
+
+def pick_top_tray(tray_probs: Mapping[str, float], fallback: TrayName = "updates") -> TrayName:
+    """Return the highest-probability Tray from a probability mapping."""
+    best_tray: str = fallback
+    best_score = -1.0
+    for tray in TRAYS:
+        score = float(tray_probs.get(tray, 0.0))
+        if score > best_score:
+            best_score = score
+            best_tray = tray
+    return cast(TrayName, best_tray)
+
+
+def compute_agreement_ratio(*, classified: int, corrected: int) -> float | None:
+    """Compute Owner-classifier agreement ratio in [0.0, 1.0], or None if unclassified."""
+    if classified <= 0:
+        return None
+    agreed = max(0, classified - max(0, corrected))
+    return round(agreed / classified, 4)
+
+
+def estimate_triage_cost_usd(*, jev_input_tokens: int, llm_input_tokens: int = 0) -> float:
+    """Estimate triage token spend in USD using Jev ($0.042/1M) and LLM input rates."""
+    jev_cost = (max(0, jev_input_tokens) / 1_000_000.0) * JEV_INPUT_COST_PER_MILLION_USD
+    llm_cost = (max(0, llm_input_tokens) / 1_000_000.0) * LLM_INPUT_COST_PER_MILLION_USD
+    return round(jev_cost + llm_cost, 6)
 
 
 def generate_pkce_verifier() -> str:

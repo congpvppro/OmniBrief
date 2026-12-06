@@ -26,10 +26,13 @@ from app.modules.email.ports import GmailProfile
 from app.modules.email.public import EmailPublicFacade
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
+    FakeEmailClassifier,
     FakeGmailClient,
     FakeGmailOAuthClient,
+    make_test_email_settings,
     make_test_embedding_settings,
     make_test_gmail_oauth_settings,
+    make_test_jev_settings,
     make_test_llm_settings,
     make_test_settings,
 )
@@ -74,11 +77,14 @@ async def test_email_migrations_partial_index_and_connection_lifecycle_postgres(
     gmail_client.profile = GmailProfile(email_address="owner@gmail.com", history_id="42")
     app = create_app(
         settings=make_test_settings(database_url=SecretStr(async_url)),
-        llm_settings=make_test_llm_settings(),
+        llm_settings=make_test_llm_settings(api_key=None),
         embedding_settings=make_test_embedding_settings(),
         gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        jev_settings=make_test_jev_settings(api_key=None),
+        email_settings=make_test_email_settings(),
         gmail_oauth_client=oauth_client,
         gmail_client=gmail_client,
+        email_classifier=FakeEmailClassifier(),
     )
 
     async with app.router.lifespan_context(app):
@@ -206,9 +212,23 @@ async def test_email_migrations_partial_index_and_connection_lifecycle_postgres(
             sync_resp = await cli.post("/api/v1/email/sync", json={"mode": "initial"})
             assert sync_resp.status_code == 200
             assert sync_resp.json()["run"]["status"] == "completed"
+
+            drainer = app.state.container.email_drainer
+            assert drainer is not None
+            await drainer.wait_for_owner(DEFAULT_TEST_OWNER_ID)
+
+            stats_resp = await cli.get("/api/v1/email/stats")
+            assert stats_resp.status_code == 200
+            stats_json = stats_resp.json()
+            assert stats_json["classified"] == 1
+            assert stats_json["pending"] == 0
+            assert stats_json["triage"]["run_classified"] == 1
+
             list_resp = await cli.get("/api/v1/email/emails?limit=10&offset=0")
             assert list_resp.status_code == 200
             assert list_resp.json()["total"] == 1
+            assert list_resp.json()["emails"][0]["tray"] == "updates"
+            assert list_resp.json()["emails"][0]["is_calibrated"] is True
             synced_id = list_resp.json()["emails"][0]["id"]
             detail_resp = await cli.get(f"/api/v1/email/emails/{synced_id}")
             assert detail_resp.status_code == 200

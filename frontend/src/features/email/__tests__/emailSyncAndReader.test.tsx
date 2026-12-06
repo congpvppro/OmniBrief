@@ -82,6 +82,37 @@ describe("Phase 2 Email Sync Triggers, List & Plain-Text Reader Pane", () => {
       if (url.endsWith("/api/v1/email/sync/latest")) {
         return jsonResponse({ run: null });
       }
+      if (url.endsWith("/api/v1/email/stats")) {
+        return jsonResponse({
+          needs_reply: 0,
+          updates: 0,
+          promotional: 0,
+          sales: 0,
+          spam: 0,
+          pending: 0,
+          done: 0,
+          classified: 0,
+          corrected: 0,
+          agreement: null,
+          estimated_usd: 0,
+          total_input_tokens: 0,
+          latest_sync_run: null,
+          triage: {
+            active: false,
+            rate_limited: false,
+            next_retry_at: null,
+            last_tick_at: null,
+            run_started_at: null,
+            run_finished_at: null,
+            run_classified: 0,
+            run_failed: 0,
+            run_total: 0,
+            run_input_tokens: 0,
+            last_error: null,
+            updated_at: "2026-12-06T12:00:00Z",
+          },
+        });
+      }
       if (url.includes("/api/v1/email/emails?")) {
         return jsonResponse({
           emails: currentEmails,

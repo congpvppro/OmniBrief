@@ -1,11 +1,13 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Download,
   History,
   Lock,
   Mail,
   RefreshCw,
+  Sparkles,
   Unplug,
 } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
@@ -50,6 +52,17 @@ function getStatusBadge(connection: EmailConnection | null): {
   };
 }
 
+function formatUtcTimestamp(isoString: string | null): string {
+  if (!isoString) {
+    return "shortly";
+  }
+  const parsed = new Date(isoString);
+  if (Number.isNaN(parsed.getTime())) {
+    return isoString;
+  }
+  return parsed.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+}
+
 function formatSyncSummary(
   latestRun: EmailSyncRun | null,
   isSyncing: boolean,
@@ -88,7 +101,10 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
     offset,
     setOffset,
     latestRun,
+    stats,
     isSyncing,
+    isTriaging,
+    isStartingTriage,
     isLoadingList,
     syncNotice,
     listError,
@@ -100,6 +116,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
     selectEmail,
     retryDetail,
     triggerSync,
+    startTriage,
     reloadEmails,
   } = useEmailInbox({
     connectionStatus: connection?.status,
@@ -129,6 +146,8 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
   const oauthConfigured = connection?.oauth_configured ?? true;
   const isConnected = connection?.status === "connected";
   const isNeedsReauth = connection?.status === "needs_reauth";
+  const pendingCount = stats?.pending ?? 0;
+  const isRateLimited = Boolean(stats?.triage.rate_limited);
   const hasPrevPage = offset > 0;
   const hasNextPage = offset + emails.length < total;
 
@@ -200,6 +219,18 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
               </>
             )}
 
+            {(isConnected || isNeedsReauth) && pendingCount > 0 && !isTriaging && (
+              <button
+                type="button"
+                onClick={() => void startTriage()}
+                disabled={isStartingTriage || isSyncing}
+                className="ob-btn ob-btn-primary"
+              >
+                <Sparkles size={15} aria-hidden="true" />
+                <span>{isStartingTriage ? "Starting..." : `Start sorting (${pendingCount})`}</span>
+              </button>
+            )}
+
             {(isConnected || isNeedsReauth) && (
               <button
                 ref={disconnectTriggerRef}
@@ -269,6 +300,144 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
               }}
             >
               <span>{syncNotice}</span>
+            </div>
+          </div>
+        )}
+
+        {(isSyncing || (isTriaging && !isRateLimited)) && (
+          <div className="px-6 pt-4 space-y-2">
+            {isSyncing && (
+              <div
+                className="p-3 rounded-md border space-y-2"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                }}
+              >
+                <div className="flex items-center justify-between text-[13px] font-mono-tech">
+                  <span>{formatSyncSummary(latestRun, true, total)}</span>
+                  {latestRun && latestRun.total_count > 0 && (
+                    <span style={{ color: "var(--ink-muted)" }}>
+                      {Math.min(
+                        100,
+                        Math.round((latestRun.fetched_count / latestRun.total_count) * 100),
+                      )}
+                      %
+                    </span>
+                  )}
+                </div>
+                <div
+                  role="progressbar"
+                  aria-label="Gmail sync progress"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(1, latestRun?.total_count ?? 1)}
+                  aria-valuenow={latestRun?.fetched_count ?? 0}
+                  className="w-full h-1.5 rounded-full overflow-hidden"
+                  style={{ backgroundColor: "var(--bg-elevated)" }}
+                >
+                  <div
+                    className="h-full transition-all"
+                    style={{
+                      backgroundColor: "var(--accent)",
+                      width: `${
+                        latestRun && latestRun.total_count > 0
+                          ? Math.min(
+                              100,
+                              Math.round((latestRun.fetched_count / latestRun.total_count) * 100),
+                            )
+                          : 35
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {isTriaging && !isRateLimited && stats && (
+              <div
+                className="p-3 rounded-md border space-y-2"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                }}
+              >
+                <div className="flex items-center justify-between text-[13px] font-mono-tech">
+                  <span>
+                    Triaging emails · {stats.triage.run_classified}/{stats.triage.run_total}{" "}
+                    classified
+                  </span>
+                  <span style={{ color: "var(--ink-muted)" }}>
+                    {stats.triage.run_total > 0
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            (stats.triage.run_classified / stats.triage.run_total) * 100,
+                          ),
+                        )
+                      : 0}
+                    %
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-label="Email triage progress"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(1, stats.triage.run_total)}
+                  aria-valuenow={stats.triage.run_classified}
+                  className="w-full h-1.5 rounded-full overflow-hidden"
+                  style={{ backgroundColor: "var(--bg-elevated)" }}
+                >
+                  <div
+                    className="h-full transition-all"
+                    style={{
+                      backgroundColor: "var(--accent)",
+                      width: `${
+                        stats.triage.run_total > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (stats.triage.run_classified / stats.triage.run_total) * 100,
+                              ),
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {isRateLimited && stats && (
+          <div className="px-6 pt-4">
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-md border text-[13px] leading-snug"
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                borderColor: "var(--danger)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <div className="flex items-center gap-2.5">
+                <Clock size={16} aria-hidden="true" style={{ color: "var(--danger)" }} />
+                <span>
+                  Triage paused for classifier rate limit (HTTP 429). Next retry at{" "}
+                  <span className="font-mono-tech font-medium">
+                    {formatUtcTimestamp(stats.triage.next_retry_at)}
+                  </span>{" "}
+                  ({stats.triage.run_classified}/{stats.triage.run_total} classified).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void startTriage()}
+                disabled={isStartingTriage}
+                className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+              >
+                <span>{isStartingTriage ? "Resuming..." : "Resume now"}</span>
+              </button>
             </div>
           </div>
         )}
@@ -446,6 +615,37 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             </div>
           )}
         </section>
+
+        {(isConnected || isNeedsReauth) &&
+          stats !== null &&
+          (stats.classified > 0 || stats.pending > 0 || total > 0) && (
+            <footer
+              data-testid="email-triage-footer"
+              className="flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-t font-mono-tech text-[12px]"
+              style={{
+                borderColor: "var(--border-hairline)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--ink-muted)",
+              }}
+            >
+              <div className="flex flex-wrap items-center gap-4">
+                <span>Classified: {stats.classified}</span>
+                {stats.pending > 0 && <span>Pending: {stats.pending}</span>}
+                <span>
+                  Agreement:{" "}
+                  {stats.agreement !== null ? `${Math.round(stats.agreement * 100)}%` : "—"}
+                </span>
+                <span>Est. cost: ${stats.estimated_usd.toFixed(4)}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <span>needs_reply: {stats.needs_reply}</span>
+                <span>updates: {stats.updates}</span>
+                <span>promotional: {stats.promotional}</span>
+                <span>sales: {stats.sales}</span>
+                <span>spam: {stats.spam}</span>
+              </div>
+            </footer>
+          )}
       </main>
 
       <EmailReaderPane

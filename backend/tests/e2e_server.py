@@ -20,7 +20,15 @@ from app.core.crypto import SecretBox
 from app.infrastructure.browser.playwright_runner import BrowserFetchResult
 from app.main import create_app
 from app.modules.email.domain import GMAIL_READONLY_SCOPE
-from app.modules.email.ports import EmailSummaryRecord, GmailProfile
+from app.modules.email.errors import ClassifierRateLimitError
+from app.modules.email.ports import (
+    EmailConnectionRecord,
+    EmailSummaryRecord,
+    EmailTriageInput,
+    EmailTriageStateRecord,
+    GmailProfile,
+    TriageResult,
+)
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
     DEFAULT_MULTI_SOURCE_SEEDS,
@@ -543,6 +551,104 @@ def _e2e_b64url(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
 
 
+class _DeterministicE2EClassifier:
+    """Deterministic EmailClassifier fake for Playwright E2E triage and 429 tests."""
+
+    def __init__(self) -> None:
+        self.fail_429_remaining = 0
+
+    @property
+    def is_configured(self) -> bool:
+        return True
+
+    async def classify(self, email: EmailTriageInput) -> TriageResult:
+        if self.fail_429_remaining > 0:
+            self.fail_429_remaining -= 1
+            raise ClassifierRateLimitError(
+                "TypeSafe Jev classifier rate-limited request (HTTP 429).",
+                retry_after_seconds=120.0,
+            )
+
+        subj = email.subject.lower()
+        if "interview" in subj:
+            return TriageResult(
+                tray="needs_reply",
+                tray_probs={
+                    "needs_reply": 0.82,
+                    "updates": 0.12,
+                    "promotional": 0.03,
+                    "sales": 0.02,
+                    "spam": 0.01,
+                },
+                topic="career",
+                urgency=5,
+                is_personal=0.92,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=320,
+            )
+        if "checkpoint" in subj or "deadline" in subj:
+            return TriageResult(
+                tray="needs_reply",
+                tray_probs={
+                    "needs_reply": 0.52,
+                    "updates": 0.42,
+                    "promotional": 0.03,
+                    "sales": 0.02,
+                    "spam": 0.01,
+                },
+                topic="school",
+                urgency=4,
+                is_personal=0.88,
+                low_confidence=True,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=250,
+            )
+        if "digest" in subj or email.has_unsubscribe:
+            return TriageResult(
+                tray="promotional",
+                tray_probs={
+                    "needs_reply": 0.04,
+                    "updates": 0.14,
+                    "promotional": 0.78,
+                    "sales": 0.03,
+                    "spam": 0.01,
+                },
+                topic="general",
+                urgency=1,
+                is_personal=0.05,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=280,
+            )
+        return TriageResult(
+            tray="updates",
+            tray_probs={
+                "needs_reply": 0.05,
+                "updates": 0.89,
+                "promotional": 0.03,
+                "sales": 0.02,
+                "spam": 0.01,
+            },
+            topic="finance"
+            if "statement" in subj or "bank" in email.from_email.lower()
+            else "general",
+            urgency=2,
+            is_personal=0.04,
+            low_confidence=False,
+            is_calibrated=True,
+            model="typesafe-ai/jev",
+            provider="jev",
+            input_tokens=210,
+        )
+
+
 def _seed_fake_gmail_client(client: FakeGmailClient) -> None:
     now = datetime.now(UTC)
     client.profile = GmailProfile(email_address="owner.inbox@gmail.com", history_id="2000")
@@ -631,6 +737,7 @@ def build_e2e_app() -> object:
     email_repo = InMemoryEmailRepository()
     email_oauth_client = FakeGmailOAuthClient()
     email_gmail_client = FakeGmailClient()
+    e2e_classifier = _DeterministicE2EClassifier()
     _seed_fake_gmail_client(email_gmail_client)
     state = {"scenario": "baseline"}
     asyncio.run(repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES))
@@ -673,6 +780,7 @@ def build_e2e_app() -> object:
         email_repository=email_repo,
         gmail_oauth_client=email_oauth_client,
         gmail_client=email_gmail_client,
+        email_classifier=e2e_classifier,
         news_fetchers={
             "rss": _DeterministicE2EFetcher(state),
             "hf_papers": _ScenarioMultiSourceFetcher(
@@ -740,6 +848,8 @@ def build_e2e_app() -> object:
     @test_router.post("/reset")
     async def reset_e2e_state(scenario: str = Query(default="baseline")) -> dict[str, str]:
         state["scenario"] = scenario
+        if app.state.container.email_drainer is not None:
+            await app.state.container.email_drainer.shutdown()
         repo.articles.clear()
         repo.embeddings.clear()
         repo.runs.clear()
@@ -747,8 +857,12 @@ def build_e2e_app() -> object:
         repo.scraper_credentials.clear()
         email_repo.connections.clear()
         email_repo.emails.clear()
+        email_repo.classifications.clear()
+        email_repo.corrected_trays.clear()
+        email_repo.triage_states.clear()
         email_repo.sync_runs.clear()
         email_repo.sync_run_ids.clear()
+        e2e_classifier.fail_429_remaining = 0
         _seed_fake_gmail_client(email_gmail_client)
         email_oauth_client.exchanged_codes.clear()
         email_oauth_client.refreshed_tokens.clear()
@@ -824,6 +938,118 @@ def build_e2e_app() -> object:
             "email_count": len(email_repo.emails),
             "revoked_count": len(email_oauth_client.revoked_tokens),
         }
+
+    @test_router.post("/email/seed-pending-triage")
+    async def seed_pending_triage() -> dict[str, object]:
+        if app.state.container.email_drainer is not None:
+            await app.state.container.email_drainer.shutdown()
+        now = datetime.now(UTC)
+        email_repo.emails.clear()
+        email_repo.classifications.clear()
+        email_repo.corrected_trays.clear()
+        email_repo.triage_states.clear()
+        e2e_classifier.fail_429_remaining = 0
+        email_repo.connections[DEFAULT_TEST_OWNER_ID] = EmailConnectionRecord(
+            id=uuid4(),
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            gmail_address="owner.inbox@gmail.com",
+            status="connected",
+            encrypted_tokens="e2e-encrypted",
+            scopes=GMAIL_READONLY_SCOPE,
+            last_history_id="2000",
+            last_synced_at=now,
+            last_error=None,
+            created_at=now,
+            updated_at=now,
+        )
+        pending_items = [
+            (
+                "e2e-pending-1",
+                "e2e-p-th-1",
+                "Talent Team",
+                "talent@acme.ai",
+                "acme.ai",
+                "Staff Engineer Interview Loop",
+                "Please pick a slot on Calendly.",
+                False,
+                True,
+                now - timedelta(minutes=5),
+            ),
+            (
+                "e2e-pending-2",
+                "e2e-p-th-2",
+                "Advisor",
+                "advisor@university.edu",
+                "university.edu",
+                "Thesis Checkpoint Reminder",
+                "Upload your checkpoint slides by 5pm.",
+                False,
+                False,
+                now - timedelta(minutes=15),
+            ),
+            (
+                "e2e-pending-3",
+                "e2e-p-th-3",
+                "Bank Alerts",
+                "alerts@bank.example",
+                "bank.example",
+                "Monthly Statement Ready",
+                "Your November statement is ready.",
+                False,
+                False,
+                now - timedelta(minutes=30),
+            ),
+        ]
+        for msg_id, th_id, fn, fe, fd, subj, body, unsub, reply_me, ts in pending_items:
+            eid = uuid4()
+            email_repo.emails[eid] = EmailSummaryRecord(
+                id=eid,
+                owner_id=DEFAULT_TEST_OWNER_ID,
+                gmail_message_id=msg_id,
+                thread_id=th_id,
+                from_name=fn,
+                from_email=fe,
+                from_domain=fd,
+                subject=subj,
+                snippet=body,
+                body_clean=body,
+                received_at=ts,
+                is_read=False,
+                tray=None,
+                topic=None,
+                urgency=None,
+                is_handled=False,
+                has_unsubscribe=unsub,
+                is_reply_to_me=reply_me,
+                gmail_is_unread=True,
+                synced_at=now,
+            )
+        return {"pending": len(email_repo.emails)}
+
+    @test_router.post("/email/set-triage-rate-limit")
+    async def set_email_triage_rate_limit(remaining: int = Query(default=1)) -> dict[str, object]:
+        e2e_classifier.fail_429_remaining = max(0, remaining)
+        return {"fail_429_remaining": e2e_classifier.fail_429_remaining}
+
+    @test_router.post("/email/set-triage-active")
+    async def set_email_triage_active() -> dict[str, object]:
+        now = datetime.now(UTC)
+        email_repo.triage_states[DEFAULT_TEST_OWNER_ID] = EmailTriageStateRecord(
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            active=True,
+            rate_limited=False,
+            next_retry_at=None,
+            last_tick_at=now,
+            run_started_at=now,
+            run_finished_at=None,
+            run_classified=1,
+            run_failed=0,
+            run_total=3,
+            run_input_tokens=320,
+            last_error=None,
+            updated_at=now,
+        )
+        return {"active": True, "run_classified": 1, "run_total": 3}
 
     @test_router.post("/start-background-sync")
     async def start_background_sync() -> dict[str, str]:

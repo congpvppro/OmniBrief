@@ -19,13 +19,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.errors import DatabaseUnavailableError, database_error_detail
 from app.core.logging import log_event
 from app.modules.email.domain import (
+    TRAYS,
     ConnectionStatus,
     EmailSyncPhase,
     EmailSyncStatus,
     EmailSyncTriggerType,
     TopicName,
     TrayName,
+    TriageProviderName,
+    compute_agreement_ratio,
+    estimate_triage_cost_usd,
 )
+from app.modules.email.errors import EmailNotFoundError
 from app.modules.email.models import (
     EmailClassificationModel,
     EmailConnectionModel,
@@ -36,9 +41,12 @@ from app.modules.email.models import (
 )
 from app.modules.email.ports import (
     EmailConnectionRecord,
+    EmailStatsRecord,
     EmailSummaryRecord,
     EmailSyncAcquisition,
     EmailSyncRunRecord,
+    EmailTriageStateRecord,
+    TriageResult,
     UpsertEmailData,
 )
 
@@ -82,6 +90,24 @@ def _to_sync_run_record(row: EmailSyncRunModel) -> EmailSyncRunRecord:
         started_at=row.started_at,
         finished_at=row.finished_at,
         error_summary=row.error_summary,
+    )
+
+
+def _to_triage_state_record(row: EmailTriageStateModel) -> EmailTriageStateRecord:
+    return EmailTriageStateRecord(
+        owner_id=row.owner_id,
+        active=row.active,
+        rate_limited=row.rate_limited,
+        next_retry_at=row.next_retry_at,
+        last_tick_at=row.last_tick_at,
+        run_started_at=row.run_started_at,
+        run_finished_at=row.run_finished_at,
+        run_classified=row.run_classified,
+        run_failed=row.run_failed,
+        run_total=row.run_total,
+        run_input_tokens=row.run_input_tokens,
+        last_error=row.last_error,
+        updated_at=row.updated_at,
     )
 
 
@@ -761,6 +787,291 @@ class SqlEmailRepository:
                     is_reply_to_me=email.is_reply_to_me,
                     gmail_is_unread=email.gmail_is_unread,
                     synced_at=email.synced_at,
+                    is_personal=classification.is_personal if classification is not None else None,
+                    low_confidence=(
+                        classification.low_confidence if classification is not None else False
+                    ),
+                    is_calibrated=(
+                        classification.is_calibrated if classification is not None else None
+                    ),
+                    tray_probs=(
+                        {str(k): float(v) for k, v in classification.tray_probs_json.items()}
+                        if classification is not None and classification.tray_probs_json is not None
+                        else None
+                    ),
+                    classification_model=(
+                        classification.model if classification is not None else None
+                    ),
+                    classification_provider=(
+                        cast(TriageProviderName, classification.provider)
+                        if classification is not None
+                        else None
+                    ),
                 )
             )
         return results
+
+    async def count_pending_triage_emails(self, *, owner_id: UUID) -> int:
+        async with self._session_factory() as session:
+            count = await session.scalar(
+                select(func.count(EmailModel.id))
+                .outerjoin(
+                    EmailClassificationModel,
+                    EmailClassificationModel.email_id == EmailModel.id,
+                )
+                .where(
+                    EmailModel.owner_id == owner_id,
+                    EmailClassificationModel.email_id.is_(None),
+                )
+            )
+            return int(count or 0)
+
+    async def list_unclassified_emails(
+        self,
+        *,
+        owner_id: UUID,
+        limit: int = 5,
+    ) -> list[EmailSummaryRecord]:
+        bounded_limit = max(1, min(limit, 200))
+        async with self._session_factory() as session:
+            stmt = (
+                select(EmailModel, EmailClassificationModel)
+                .outerjoin(
+                    EmailClassificationModel,
+                    EmailClassificationModel.email_id == EmailModel.id,
+                )
+                .where(
+                    EmailModel.owner_id == owner_id,
+                    EmailClassificationModel.email_id.is_(None),
+                )
+                .order_by(desc(EmailModel.received_at), desc(EmailModel.synced_at))
+                .limit(bounded_limit)
+            )
+            rows = (await session.execute(stmt)).all()
+            return await self._attach_feedback(session, owner_id=owner_id, rows=rows)
+
+    async def save_email_classification(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        result: TriageResult,
+        classified_at: datetime,
+    ) -> None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                owned_id = await session.scalar(
+                    select(EmailModel.id).where(
+                        EmailModel.id == email_id,
+                        EmailModel.owner_id == owner_id,
+                    )
+                )
+                if owned_id is None:
+                    raise EmailNotFoundError("Requested email was not found.")
+                stmt = (
+                    pg_insert(EmailClassificationModel)
+                    .values(
+                        email_id=email_id,
+                        tray=result.tray,
+                        tray_probs_json=dict(result.tray_probs),
+                        topic=result.topic,
+                        urgency=result.urgency,
+                        is_personal=result.is_personal,
+                        low_confidence=result.low_confidence,
+                        is_calibrated=result.is_calibrated,
+                        model=result.model,
+                        provider=result.provider,
+                        input_tokens=result.input_tokens,
+                        classified_at=classified_at,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["email_id"],
+                        set_={
+                            "tray": result.tray,
+                            "tray_probs_json": dict(result.tray_probs),
+                            "topic": result.topic,
+                            "urgency": result.urgency,
+                            "is_personal": result.is_personal,
+                            "low_confidence": result.low_confidence,
+                            "is_calibrated": result.is_calibrated,
+                            "model": result.model,
+                            "provider": result.provider,
+                            "input_tokens": result.input_tokens,
+                            "classified_at": classified_at,
+                        },
+                    )
+                )
+                await session.execute(stmt)
+
+    async def get_triage_state(self, *, owner_id: UUID) -> EmailTriageStateRecord | None:
+        async with self._session_factory() as session:
+            row = await session.scalar(
+                select(EmailTriageStateModel).where(EmailTriageStateModel.owner_id == owner_id)
+            )
+            return _to_triage_state_record(row) if row is not None else None
+
+    async def upsert_triage_state(
+        self,
+        *,
+        state: EmailTriageStateRecord,
+    ) -> EmailTriageStateRecord:
+        async with self._session_factory() as session:
+            async with session.begin():
+                stmt = (
+                    pg_insert(EmailTriageStateModel)
+                    .values(
+                        owner_id=state.owner_id,
+                        active=state.active,
+                        rate_limited=state.rate_limited,
+                        next_retry_at=state.next_retry_at,
+                        last_tick_at=state.last_tick_at,
+                        run_started_at=state.run_started_at,
+                        run_finished_at=state.run_finished_at,
+                        run_classified=state.run_classified,
+                        run_failed=state.run_failed,
+                        run_total=state.run_total,
+                        run_input_tokens=state.run_input_tokens,
+                        last_error=state.last_error,
+                        updated_at=state.updated_at,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["owner_id"],
+                        set_={
+                            "active": state.active,
+                            "rate_limited": state.rate_limited,
+                            "next_retry_at": state.next_retry_at,
+                            "last_tick_at": state.last_tick_at,
+                            "run_started_at": state.run_started_at,
+                            "run_finished_at": state.run_finished_at,
+                            "run_classified": state.run_classified,
+                            "run_failed": state.run_failed,
+                            "run_total": state.run_total,
+                            "run_input_tokens": state.run_input_tokens,
+                            "last_error": state.last_error,
+                            "updated_at": state.updated_at,
+                        },
+                    )
+                    .returning(EmailTriageStateModel)
+                )
+                row = (await session.execute(stmt)).scalar_one()
+                return _to_triage_state_record(row)
+
+    async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord:
+        async with self._session_factory() as session:
+            email_rows = (
+                await session.execute(
+                    select(
+                        EmailModel.id,
+                        EmailClassificationModel.tray,
+                        EmailClassificationModel.provider,
+                        EmailClassificationModel.input_tokens,
+                    )
+                    .outerjoin(
+                        EmailClassificationModel,
+                        EmailClassificationModel.email_id == EmailModel.id,
+                    )
+                    .where(EmailModel.owner_id == owner_id)
+                )
+            ).all()
+
+            fb_rows = (
+                await session.scalars(
+                    select(EmailFeedbackModel)
+                    .where(EmailFeedbackModel.owner_id == owner_id)
+                    .order_by(desc(EmailFeedbackModel.created_at), desc(EmailFeedbackModel.id))
+                )
+            ).all()
+
+            latest_sync_row = await session.scalar(
+                select(EmailSyncRunModel)
+                .where(EmailSyncRunModel.owner_id == owner_id)
+                .order_by(desc(EmailSyncRunModel.started_at))
+                .limit(1)
+            )
+            triage_row = await session.scalar(
+                select(EmailTriageStateModel).where(EmailTriageStateModel.owner_id == owner_id)
+            )
+
+        latest_tray_by_email: dict[UUID, TrayName] = {}
+        handled_by_email: dict[UUID, bool] = {}
+        for fb in fb_rows:
+            if (
+                fb.kind == "corrected_tray"
+                and fb.email_id not in latest_tray_by_email
+                and fb.value in TRAYS
+            ):
+                latest_tray_by_email[fb.email_id] = cast(TrayName, fb.value)
+            elif fb.kind in ("handled", "unhandled") and fb.email_id not in handled_by_email:
+                handled_by_email[fb.email_id] = fb.kind == "handled"
+
+        tray_counts: dict[str, int] = {tray: 0 for tray in TRAYS}
+        pending = 0
+        done = 0
+        classified = 0
+        corrected = 0
+        jev_tokens = 0
+        llm_tokens = 0
+
+        for email_id, predicted_tray, provider, input_tokens in email_rows:
+            is_handled = handled_by_email.get(email_id, False)
+            corrected_tray = latest_tray_by_email.get(email_id)
+
+            if predicted_tray is None:
+                pending += 1
+            else:
+                classified += 1
+                if corrected_tray is not None and corrected_tray != predicted_tray:
+                    corrected += 1
+                tokens = int(input_tokens or 0)
+                if provider == "llm":
+                    llm_tokens += tokens
+                else:
+                    jev_tokens += tokens
+
+            effective_tray = corrected_tray if corrected_tray is not None else predicted_tray
+            if is_handled:
+                done += 1
+            elif effective_tray in tray_counts:
+                tray_counts[effective_tray] += 1
+
+        now = datetime.now(UTC)
+        triage_state = (
+            _to_triage_state_record(triage_row)
+            if triage_row is not None
+            else EmailTriageStateRecord(
+                owner_id=owner_id,
+                active=False,
+                rate_limited=False,
+                next_retry_at=None,
+                last_tick_at=None,
+                run_started_at=None,
+                run_finished_at=None,
+                run_classified=0,
+                run_failed=0,
+                run_total=0,
+                run_input_tokens=0,
+                last_error=None,
+                updated_at=now,
+            )
+        )
+        return EmailStatsRecord(
+            needs_reply=tray_counts["needs_reply"],
+            updates=tray_counts["updates"],
+            promotional=tray_counts["promotional"],
+            sales=tray_counts["sales"],
+            spam=tray_counts["spam"],
+            pending=pending,
+            done=done,
+            classified=classified,
+            corrected=corrected,
+            agreement=compute_agreement_ratio(classified=classified, corrected=corrected),
+            estimated_usd=estimate_triage_cost_usd(
+                jev_input_tokens=jev_tokens,
+                llm_input_tokens=llm_tokens,
+            ),
+            total_input_tokens=jev_tokens + llm_tokens,
+            latest_sync_run=(
+                _to_sync_run_record(latest_sync_row) if latest_sync_row is not None else None
+            ),
+            triage=triage_state,
+        )
