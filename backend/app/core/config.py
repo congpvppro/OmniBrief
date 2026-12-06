@@ -96,6 +96,16 @@ class Settings(BaseSettings):
     news_retention_days: int = Field(default=180, ge=1, le=3650)
     news_scheduler_enabled: bool = True
 
+    email_sync_limit: int = Field(default=20, ge=1, le=2000)
+    email_fetch_more_limit: int = Field(default=100, ge=1, le=2000)
+    email_gmail_rate_per_min: int = Field(default=100, ge=1, le=1000)
+    email_snippet_max_chars: int = Field(default=2000, ge=100, le=20000)
+    email_sync_interval_minutes: int = Field(default=15, ge=1, le=10080)
+    email_scheduler_enabled: bool = True
+    email_drain_burst: int = Field(default=5, ge=1, le=2000)
+    email_drain_interval_seconds: int = Field(default=310, ge=5, le=86400)
+    email_drain_concurrency: int = Field(default=1, ge=1, le=16)
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _normalize_database_url(cls, value: object) -> object:
@@ -210,3 +220,75 @@ class EmbeddingSettings(BaseSettings):
         if isinstance(value, str) and value.strip() == "":
             return None
         return value
+
+
+class GmailOAuthSettings(BaseSettings):
+    """Gmail read-only OAuth 2.0 client settings bound to `GMAIL_OAUTH_*` variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="GMAIL_OAUTH_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    client_id: str | None = None
+    client_secret: SecretStr | None = None
+    redirect_uri: str = "http://localhost:8000/api/v1/email/oauth/callback"
+    frontend_redirect_url: str = "http://localhost:5173/?tab=emails"
+    auth_url: str = "https://accounts.google.com/o/oauth2/v2/auth"
+    token_url: str = "https://oauth2.googleapis.com/token"
+    revoke_url: str = "https://oauth2.googleapis.com/revoke"
+    userinfo_url: str = "https://gmail.googleapis.com/gmail/v1/users/me/profile"
+    timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+
+    @field_validator("client_id", "client_secret", mode="before")
+    @classmethod
+    def _empty_string_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True when both OAuth client ID and client secret are present."""
+        return bool(self.client_id and self.client_secret is not None)
+
+
+class JevSettings(BaseSettings):
+    """TypeSafe Jev `/v1/systemone` classifier settings bound to `JEV_*` variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="JEV_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    base_url: str = "https://ai-gateway.vercel.sh/typesafe/v1/systemone"
+    api_key: SecretStr | None = None
+    model: str = "typesafe-ai/jev"
+    timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    max_retries: int = Field(default=2, ge=0, le=5)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_secret_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+
+class EmailSettings(BaseSettings):
+    """Email triage provider preferences bound to `EMAIL_*` variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="EMAIL_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    classifier_provider: Literal["auto", "jev", "llm"] = "auto"
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=1.0)
+    max_body_chars_for_triage: int = Field(default=4000, ge=200, le=20000)

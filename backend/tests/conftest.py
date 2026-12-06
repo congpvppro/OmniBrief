@@ -11,8 +11,24 @@ from zoneinfo import ZoneInfo
 
 from pydantic import SecretStr
 
-from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.config import (
+    EmailSettings,
+    EmbeddingSettings,
+    GmailOAuthSettings,
+    JevSettings,
+    LlmSettings,
+    Settings,
+)
 from app.infrastructure.database.session import DatabaseHealthStatus
+from app.modules.email.domain import GMAIL_READONLY_SCOPE, ConnectionStatus
+from app.modules.email.errors import GmailInvalidGrantError, GmailOAuthScopeError
+from app.modules.email.ports import (
+    EmailConnectionRecord,
+    EmailSummaryRecord,
+    OAuthExchangeResult,
+    OAuthRefreshResult,
+    OAuthTokenBundle,
+)
 from app.modules.news.domain import (
     DefaultSourceSeed,
     canonicalize_url,
@@ -59,6 +75,7 @@ def make_test_settings(**overrides: object) -> Settings:
         "dev_auto_login": False,
         "timezone": "Asia/Ho_Chi_Minh",
         "news_scheduler_enabled": False,
+        "email_scheduler_enabled": False,
     }
     defaults.update(overrides)
     return Settings(**defaults)  # type: ignore[arg-type]
@@ -93,6 +110,47 @@ def make_test_embedding_settings(
     }
     defaults.update(overrides)
     return EmbeddingSettings(**defaults)  # type: ignore[arg-type]
+
+
+def make_test_gmail_oauth_settings(**overrides: object) -> GmailOAuthSettings:
+    """Build deterministic GmailOAuthSettings without reading `.env`."""
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "client_id": "test-gmail-client-id",
+        "client_secret": SecretStr("test-gmail-client-secret"),
+        "redirect_uri": "http://localhost:8000/api/v1/email/oauth/callback",
+        "frontend_redirect_url": "http://localhost:5173/?tab=emails",
+    }
+    defaults.update(overrides)
+    return GmailOAuthSettings(**defaults)  # type: ignore[arg-type]
+
+
+def make_test_jev_settings(
+    api_key: str | SecretStr | None = None,
+    **overrides: object,
+) -> JevSettings:
+    """Build deterministic JevSettings without reading `.env`."""
+    resolved_key = (
+        api_key if isinstance(api_key, SecretStr) or api_key is None else SecretStr(api_key)
+    )
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "base_url": "https://ai-gateway.vercel.sh/typesafe/v1/systemone",
+        "api_key": resolved_key,
+        "model": "typesafe-ai/jev",
+    }
+    defaults.update(overrides)
+    return JevSettings(**defaults)  # type: ignore[arg-type]
+
+
+def make_test_email_settings(**overrides: object) -> EmailSettings:
+    """Build deterministic EmailSettings without reading `.env`."""
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "classifier_provider": "auto",
+    }
+    defaults.update(overrides)
+    return EmailSettings(**defaults)  # type: ignore[arg-type]
 
 
 class FakeDatabaseHealthChecker:
@@ -661,3 +719,190 @@ class InMemoryNewsRepository:
 
     async def delete_scraper_credential(self, *, owner_id: UUID, provider: ScraperProvider) -> bool:
         return self.scraper_credentials.pop((owner_id, provider), None) is not None
+
+
+class InMemoryEmailRepository:
+    """In-memory fake at the EmailRepository port preserving owner_id scoping."""
+
+    def __init__(self) -> None:
+        self.connections: dict[UUID, EmailConnectionRecord] = {}
+        self.emails: dict[UUID, EmailSummaryRecord] = {}
+        self.sync_run_ids: dict[UUID, list[UUID]] = {}
+
+    async def get_connection(self, *, owner_id: UUID) -> EmailConnectionRecord | None:
+        return self.connections.get(owner_id)
+
+    async def upsert_connection(
+        self,
+        *,
+        owner_id: UUID,
+        gmail_address: str | None,
+        status: ConnectionStatus,
+        encrypted_tokens: str | None,
+        scopes: str | None,
+        last_error: str | None,
+    ) -> EmailConnectionRecord:
+        now = datetime.now(UTC)
+        existing = self.connections.get(owner_id)
+        record = EmailConnectionRecord(
+            id=existing.id if existing is not None else uuid4(),
+            owner_id=owner_id,
+            gmail_address=gmail_address,
+            status=status,
+            encrypted_tokens=encrypted_tokens,
+            scopes=scopes,
+            last_history_id=existing.last_history_id if existing is not None else None,
+            last_synced_at=existing.last_synced_at if existing is not None else None,
+            last_error=last_error,
+            created_at=existing.created_at if existing is not None else now,
+            updated_at=now,
+        )
+        self.connections[owner_id] = record
+        return record
+
+    async def update_connection_status(
+        self,
+        *,
+        owner_id: UUID,
+        status: ConnectionStatus,
+        last_error: str | None = None,
+        encrypted_tokens: str | None = None,
+        update_tokens: bool = False,
+    ) -> EmailConnectionRecord | None:
+        existing = self.connections.get(owner_id)
+        if existing is None:
+            return None
+        updated = replace(
+            existing,
+            status=status,
+            last_error=last_error,
+            encrypted_tokens=encrypted_tokens if update_tokens else existing.encrypted_tokens,
+            updated_at=datetime.now(UTC),
+        )
+        self.connections[owner_id] = updated
+        return updated
+
+    async def disconnect_connection(
+        self,
+        *,
+        owner_id: UUID,
+        purge_data: bool,
+    ) -> EmailConnectionRecord | None:
+        if purge_data:
+            to_remove = [eid for eid, item in self.emails.items() if item.owner_id == owner_id]
+            for eid in to_remove:
+                self.emails.pop(eid, None)
+            self.sync_run_ids.pop(owner_id, None)
+
+        existing = self.connections.get(owner_id)
+        if existing is None:
+            return None
+        updated = replace(
+            existing,
+            status="disconnected",
+            encrypted_tokens=None,
+            last_error=None,
+            gmail_address=None if purge_data else existing.gmail_address,
+            scopes=None if purge_data else existing.scopes,
+            last_history_id=None if purge_data else existing.last_history_id,
+            last_synced_at=None if purge_data else existing.last_synced_at,
+            updated_at=datetime.now(UTC),
+        )
+        self.connections[owner_id] = updated
+        return updated
+
+    async def search_emails(
+        self,
+        *,
+        owner_id: UUID,
+        query: str,
+        limit: int = 20,
+    ) -> list[EmailSummaryRecord]:
+        needle = query.strip().lower()
+        matches = [
+            item
+            for item in self.emails.values()
+            if item.owner_id == owner_id
+            and (
+                not needle
+                or needle in item.subject.lower()
+                or needle in item.from_name.lower()
+                or needle in item.from_email.lower()
+                or needle in item.snippet.lower()
+                or needle in item.body_clean.lower()
+            )
+        ]
+        matches.sort(key=lambda item: item.received_at, reverse=True)
+        return matches[: max(1, min(limit, 100))]
+
+    async def get_email_thread(
+        self,
+        *,
+        owner_id: UUID,
+        thread_id: str,
+    ) -> list[EmailSummaryRecord]:
+        matches = [
+            item
+            for item in self.emails.values()
+            if item.owner_id == owner_id and item.thread_id == thread_id
+        ]
+        matches.sort(key=lambda item: item.received_at)
+        return matches
+
+
+class FakeGmailOAuthClient:
+    """Deterministic fake at the GmailOAuthClient port for OAuth, refresh, and revoke tests."""
+
+    def __init__(
+        self,
+        *,
+        gmail_address: str = "owner.inbox@gmail.com",
+        granted_scope: str = GMAIL_READONLY_SCOPE,
+        fail_refresh_invalid_grant: bool = False,
+    ) -> None:
+        self.gmail_address = gmail_address
+        self.granted_scope = granted_scope
+        self.fail_refresh_invalid_grant = fail_refresh_invalid_grant
+        self.exchanged_codes: list[tuple[str, str, str]] = []
+        self.refreshed_tokens: list[str] = []
+        self.revoked_tokens: list[str] = []
+        self.exchange_counter = 0
+
+    async def exchange_code(
+        self,
+        *,
+        code: str,
+        code_verifier: str,
+        redirect_uri: str,
+    ) -> OAuthExchangeResult:
+        self.exchanged_codes.append((code, code_verifier, redirect_uri))
+        self.exchange_counter += 1
+        if "gmail.modify" in self.granted_scope or GMAIL_READONLY_SCOPE not in self.granted_scope:
+            raise GmailOAuthScopeError("Gmail OAuth token must remain strictly read-only.")
+        return OAuthExchangeResult(
+            tokens=OAuthTokenBundle(
+                access_token=f"ya29.fake-access-{self.exchange_counter}",
+                refresh_token=f"1//fake-refresh-{self.exchange_counter}",
+                expires_at_iso=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                token_type="Bearer",
+                scope=self.granted_scope,
+            ),
+            gmail_address=self.gmail_address,
+        )
+
+    async def refresh_access_token(self, *, refresh_token: str) -> OAuthRefreshResult:
+        self.refreshed_tokens.append(refresh_token)
+        if self.fail_refresh_invalid_grant:
+            raise GmailInvalidGrantError(
+                "Gmail authorization expired or was revoked. "
+                "Reconnect Gmail to resume background sync."
+            )
+        return OAuthRefreshResult(
+            access_token="ya29.refreshed-access-token",
+            expires_at_iso=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            refresh_token=refresh_token,
+            scope=self.granted_scope,
+        )
+
+    async def revoke_token(self, *, token: str) -> None:
+        self.revoked_tokens.append(token)

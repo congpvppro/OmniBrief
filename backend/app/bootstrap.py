@@ -10,7 +10,14 @@ import httpx
 from fastapi import Request
 
 from app.core.auth import OwnerAuthService
-from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.config import (
+    EmailSettings,
+    EmbeddingSettings,
+    GmailOAuthSettings,
+    JevSettings,
+    LlmSettings,
+    Settings,
+)
 from app.core.crypto import SecretBox
 from app.infrastructure.browser.playwright_runner import BrowserPageFetcher, PlaywrightBrowserRunner
 from app.infrastructure.browser.x_interactive_login import (
@@ -19,6 +26,10 @@ from app.infrastructure.browser.x_interactive_login import (
 )
 from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseManager
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
+from app.modules.email.oauth import HttpGmailOAuthClient
+from app.modules.email.ports import EmailRepository, GmailOAuthClient
+from app.modules.email.repository import SqlEmailRepository
+from app.modules.email.service import EmailService
 from app.modules.news.curation import NewsCurationWorkflow
 from app.modules.news.embeddings import (
     NewsArticleEmbedder,
@@ -52,9 +63,13 @@ class AppContainer:
     """Process-level wired dependencies stored on `app.state.container`."""
 
     settings: Settings
+    gmail_oauth_settings: GmailOAuthSettings
+    jev_settings: JevSettings
+    email_settings: EmailSettings
     owner_auth: OwnerAuthService
     db_health: DatabaseHealthChecker
     news_service: NewsService
+    email_service: EmailService
     news_scheduler: NewsSyncScheduler | None = None
     db_manager: DatabaseManager | None = None
     http_client: httpx.AsyncClient | None = None
@@ -66,6 +81,9 @@ def build_container(
     settings: Settings,
     llm_settings: LlmSettings | None = None,
     embedding_settings: EmbeddingSettings | None = None,
+    gmail_oauth_settings: GmailOAuthSettings | None = None,
+    jev_settings: JevSettings | None = None,
+    email_settings: EmailSettings | None = None,
     db_health: DatabaseHealthChecker | None = None,
     news_repository: NewsRepository | None = None,
     news_fetchers: Mapping[str, SourceFetcher] | None = None,
@@ -75,6 +93,8 @@ def build_container(
     news_scheduler: NewsSyncScheduler | None = None,
     browser_fetcher: BrowserPageFetcher | None = None,
     interactive_x_login: XInteractiveLoginPort | None = None,
+    email_repository: EmailRepository | None = None,
+    gmail_oauth_client: GmailOAuthClient | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -82,9 +102,14 @@ def build_container(
     resolved_embedding = (
         embedding_settings if embedding_settings is not None else EmbeddingSettings()
     )
+    resolved_gmail_oauth = (
+        gmail_oauth_settings if gmail_oauth_settings is not None else GmailOAuthSettings()
+    )
+    resolved_jev = jev_settings if jev_settings is not None else JevSettings()
+    resolved_email_settings = email_settings if email_settings is not None else EmailSettings()
 
     db_manager: DatabaseManager | None = None
-    if db_health is None or news_repository is None:
+    if db_health is None or news_repository is None or email_repository is None:
         db_manager = DatabaseManager(
             database_url=settings.database_url.get_secret_value(),
             pool_size=settings.database_pool_size,
@@ -101,12 +126,19 @@ def build_container(
         assert db_manager is not None
         resolved_repo = SqlNewsRepository(db_manager.session_factory)
 
+    if email_repository is not None:
+        resolved_email_repo: EmailRepository = email_repository
+    else:
+        assert db_manager is not None
+        resolved_email_repo = SqlEmailRepository(db_manager.session_factory)
+
     http_client: httpx.AsyncClient | None = None
     if (
         news_fetchers is None
         or news_curator is None
         or news_embedder is None
         or source_url_validator is None
+        or gmail_oauth_client is None
     ):
         http_client = httpx.AsyncClient(follow_redirects=False)
 
@@ -246,11 +278,32 @@ def build_container(
             )
         )
 
+    resolved_oauth_client: GmailOAuthClient
+    if gmail_oauth_client is not None:
+        resolved_oauth_client = gmail_oauth_client
+    else:
+        assert http_client is not None
+        resolved_oauth_client = HttpGmailOAuthClient(
+            settings=resolved_gmail_oauth,
+            http_client=http_client,
+        )
+
+    email_service = EmailService(
+        repository=resolved_email_repo,
+        oauth_client=resolved_oauth_client,
+        gmail_oauth_settings=resolved_gmail_oauth,
+        secret_box=secret_box,
+    )
+
     return AppContainer(
         settings=settings,
+        gmail_oauth_settings=resolved_gmail_oauth,
+        jev_settings=resolved_jev,
+        email_settings=resolved_email_settings,
         owner_auth=owner_auth,
         db_health=resolved_health,
         news_service=news_service,
+        email_service=email_service,
         news_scheduler=resolved_scheduler,
         db_manager=db_manager,
         http_client=http_client,
@@ -261,6 +314,11 @@ def build_container(
 def get_settings(request: Request) -> Settings:
     """Resolve typed application settings from the process container."""
     return cast(AppContainer, request.app.state.container).settings
+
+
+def get_gmail_oauth_settings(request: Request) -> GmailOAuthSettings:
+    """Resolve GmailOAuthSettings from the process container."""
+    return cast(AppContainer, request.app.state.container).gmail_oauth_settings
 
 
 def get_owner_auth_service(request: Request) -> OwnerAuthService:
@@ -276,3 +334,8 @@ def get_db_health_checker(request: Request) -> DatabaseHealthChecker:
 def get_news_service(request: Request) -> NewsService:
     """Resolve NewsService from the process container."""
     return cast(AppContainer, request.app.state.container).news_service
+
+
+def get_email_service(request: Request) -> EmailService:
+    """Resolve EmailService from the process container."""
+    return cast(AppContainer, request.app.state.container).email_service

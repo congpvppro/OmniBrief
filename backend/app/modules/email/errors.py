@@ -1,0 +1,79 @@
+"""Domain-specific errors owned by the `email` module (`ARC-09`)."""
+
+from __future__ import annotations
+
+from fastapi import status
+
+from app.core.errors import AppError
+
+
+class GmailOAuthNotConfiguredError(AppError):
+    """Raised when Gmail OAuth endpoints are invoked without client credentials configured."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    title = "Gmail OAuth not configured"
+    code = "GMAIL_OAUTH_NOT_CONFIGURED"
+    problem_type = "https://omnibrief.local/problems/gmail-oauth-not-configured"
+
+
+class GmailOAuthStateError(AppError):
+    """Raised when the OAuth CSRF state or encrypted PKCE cookie is missing or invalid."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    title = "Invalid Gmail OAuth state"
+    code = "GMAIL_OAUTH_STATE_INVALID"
+    problem_type = "https://omnibrief.local/problems/gmail-oauth-state-invalid"
+
+
+class GmailOAuthScopeError(AppError):
+    """Raised when Google returns a scope set violating Phase 2 read-only constraints."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    title = "Invalid Gmail OAuth scope"
+    code = "GMAIL_OAUTH_SCOPE_INVALID"
+    problem_type = "https://omnibrief.local/problems/gmail-oauth-scope-invalid"
+
+
+class GmailOAuthExchangeError(AppError):
+    """Raised when Google OAuth authorization, token exchange, or profile lookup fails."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+    title = "Gmail OAuth exchange failed"
+    code = "GMAIL_OAUTH_UPSTREAM_ERROR"
+    problem_type = "https://omnibrief.local/problems/gmail-oauth-upstream-error"
+
+
+class GmailInvalidGrantError(AppError):
+    """Internal/domain signal when Google reports `invalid_grant` on token refresh."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Gmail authorization expired"
+    code = "GMAIL_INVALID_GRANT"
+    problem_type = "https://omnibrief.local/problems/gmail-invalid-grant"
+
+
+class GmailNotConnectedError(AppError):
+    """Raised when an email sync or token operation requires an active Gmail connection."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Gmail account not connected"
+    code = "GMAIL_NOT_CONNECTED"
+    problem_type = "https://omnibrief.local/problems/gmail-not-connected"
+
+
+class GmailReauthRequiredError(AppError):
+    """Raised when stored Gmail authorization has expired or been revoked (`needs_reauth`)."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Gmail reconnection required"
+    code = "GMAIL_REAUTH_REQUIRED"
+    problem_type = "https://omnibrief.local/problems/gmail-reauth-required"
+
+
+class EmailNotFoundError(AppError):
+    """Raised when a requested Email cannot be found for the verified Owner."""
+
+    status_code = status.HTTP_404_NOT_FOUND
+    title = "Email not found"
+    code = "EMAIL_NOT_FOUND"
+    problem_type = "https://omnibrief.local/problems/email-not-found"
