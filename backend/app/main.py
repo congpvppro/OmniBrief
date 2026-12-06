@@ -1,0 +1,128 @@
+"""FastAPI application factory and lifespan management."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.bootstrap import build_container
+from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.errors import (
+    DatabaseUnavailableError,
+    TraceIdMiddleware,
+    register_exception_handlers,
+)
+from app.core.logging import configure_logging, log_event
+from app.infrastructure.browser.playwright_runner import BrowserPageFetcher
+from app.infrastructure.browser.x_interactive_login import XInteractiveLoginPort
+from app.infrastructure.database.session import DatabaseHealthChecker
+from app.modules.auth.router import router as auth_router
+from app.modules.health.router import router as health_router
+from app.modules.news.ports import (
+    ArticleCurator,
+    ArticleEmbedder,
+    NewsRepository,
+    SourceFetcher,
+    SourceUrlValidator,
+)
+from app.modules.news.router import router as news_router
+from app.workers.news_scheduler import NewsSyncScheduler
+
+logger = logging.getLogger("omnibrief.main")
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    llm_settings: LlmSettings | None = None,
+    embedding_settings: EmbeddingSettings | None = None,
+    db_health: DatabaseHealthChecker | None = None,
+    news_repository: NewsRepository | None = None,
+    news_fetchers: Mapping[str, SourceFetcher] | None = None,
+    news_curator: ArticleCurator | None = None,
+    news_embedder: ArticleEmbedder | None = None,
+    source_url_validator: SourceUrlValidator | None = None,
+    news_scheduler: NewsSyncScheduler | None = None,
+    browser_fetcher: BrowserPageFetcher | None = None,
+    interactive_x_login: XInteractiveLoginPort | None = None,
+) -> FastAPI:
+    """Create and configure the OmniBrief FastAPI application."""
+    configure_logging()
+    resolved_settings = settings if settings is not None else Settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        container = build_container(
+            settings=resolved_settings,
+            llm_settings=llm_settings,
+            embedding_settings=embedding_settings,
+            db_health=db_health,
+            news_repository=news_repository,
+            news_fetchers=news_fetchers,
+            news_curator=news_curator,
+            news_embedder=news_embedder,
+            source_url_validator=source_url_validator,
+            news_scheduler=news_scheduler,
+            browser_fetcher=browser_fetcher,
+            interactive_x_login=interactive_x_login,
+        )
+        app.state.container = container
+        if container.db_manager is not None:
+            try:
+                inserted = await container.news_service.seed_default_sources()
+                if inserted > 0:
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "news_default_sources_seeded",
+                        inserted_count=inserted,
+                    )
+            except (DatabaseUnavailableError, SQLAlchemyError, OSError) as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "news_startup_seed_deferred",
+                    error_type=type(exc).__name__,
+                )
+        if container.news_scheduler is not None:
+            container.news_scheduler.start()
+        try:
+            yield
+        finally:
+            if container.news_scheduler is not None:
+                await container.news_scheduler.stop()
+            await container.news_service.shutdown()
+            if container.browser_runner is not None:
+                await container.browser_runner.aclose()
+            if container.http_client is not None:
+                await container.http_client.aclose()
+            if container.db_manager is not None:
+                await container.db_manager.dispose()
+
+    app = FastAPI(
+        title="OmniBrief API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(TraceIdMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved_settings.parsed_cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Trace-Id"],
+    )
+    register_exception_handlers(app)
+
+    api_v1 = APIRouter(prefix="/api/v1")
+    api_v1.include_router(health_router)
+    api_v1.include_router(auth_router)
+    api_v1.include_router(news_router)
+    app.include_router(api_v1)
+    return app

@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-omnibrief}
+      POSTGRES_USER: ${POSTGRES_USER:-omnibrief}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-omnibrief_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - omnibrief_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-omnibrief} -d ${POSTGRES_DB:-omnibrief}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_HOST: ${APP_HOST:-0.0.0.0}
+      APP_PORT: ${APP_PORT:-8000}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Ho_Chi_Minh}
+      APP_DATABASE_URL: ${APP_DATABASE_URL:-postgresql+asyncpg://omnibrief:omnibrief_dev_password@postgres:5432/omnibrief}
+      APP_DATABASE_POOL_SIZE: ${APP_DATABASE_POOL_SIZE:-10}
+      APP_DATABASE_MAX_OVERFLOW: ${APP_DATABASE_MAX_OVERFLOW:-5}
+      APP_DATABASE_HEALTH_TIMEOUT_SECONDS: ${APP_DATABASE_HEALTH_TIMEOUT_SECONDS:-3.0}
+      APP_OWNER_ID: ${APP_OWNER_ID:-00000000-0000-0000-0000-000000000001}
+      APP_OWNER_EMAIL: ${APP_OWNER_EMAIL:-owner@omnibrief.local}
+      APP_OWNER_PASSWORD: ${APP_OWNER_PASSWORD:-change-me-local-owner-password}
+      APP_SECRET_KEY: ${APP_SECRET_KEY:-replace-with-a-random-secret-key-at-least-32-chars}
+      APP_SESSION_COOKIE_NAME: ${APP_SESSION_COOKIE_NAME:-omnibrief_session}
+      APP_SESSION_TTL_SECONDS: ${APP_SESSION_TTL_SECONDS:-604800}
+      APP_SESSION_COOKIE_SECURE: ${APP_SESSION_COOKIE_SECURE:-}
+      APP_DEV_AUTO_LOGIN: ${APP_DEV_AUTO_LOGIN:-false}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-llama-3.3-70b-versatile}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai/}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-768}
+      APP_NEWS_SYNC_INTERVAL_MINUTES: ${APP_NEWS_SYNC_INTERVAL_MINUTES:-180}
+      APP_NEWS_RETENTION_DAYS: ${APP_NEWS_RETENTION_DAYS:-180}
+      APP_NEWS_SCHEDULER_ENABLED: ${APP_NEWS_SCHEDULER_ENABLED:-true}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/live', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  omnibrief_pgdata:
