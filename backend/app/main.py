@@ -29,7 +29,7 @@ from app.infrastructure.browser.playwright_runner import BrowserPageFetcher
 from app.infrastructure.browser.x_interactive_login import XInteractiveLoginPort
 from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
-from app.modules.email.ports import EmailRepository, GmailOAuthClient
+from app.modules.email.ports import EmailRepository, GmailClient, GmailOAuthClient
 from app.modules.email.router import router as email_router
 from app.modules.health.router import router as health_router
 from app.modules.news.ports import (
@@ -64,6 +64,7 @@ def create_app(
     interactive_x_login: XInteractiveLoginPort | None = None,
     email_repository: EmailRepository | None = None,
     gmail_oauth_client: GmailOAuthClient | None = None,
+    gmail_client: GmailClient | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -89,6 +90,7 @@ def create_app(
             interactive_x_login=interactive_x_login,
             email_repository=email_repository,
             gmail_oauth_client=gmail_oauth_client,
+            gmail_client=gmail_client,
         )
         app.state.container = container
         if container.db_manager is not None and news_repository is None:
@@ -115,6 +117,7 @@ def create_app(
         finally:
             if container.news_scheduler is not None:
                 await container.news_scheduler.stop()
+            await container.email_service.shutdown()
             await container.news_service.shutdown()
             if container.browser_runner is not None:
                 await container.browser_runner.aclose()

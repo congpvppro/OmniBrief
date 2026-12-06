@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,9 +22,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.core.actor import ActorContext
 from app.main import create_app
 from app.modules.email.models import EmailModel, EmailSyncRunModel
+from app.modules.email.ports import GmailProfile
 from app.modules.email.public import EmailPublicFacade
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
+    FakeGmailClient,
     FakeGmailOAuthClient,
     make_test_embedding_settings,
     make_test_gmail_oauth_settings,
@@ -67,12 +70,15 @@ async def test_email_migrations_partial_index_and_connection_lifecycle_postgres(
         await engine.dispose()
 
     oauth_client = FakeGmailOAuthClient()
+    gmail_client = FakeGmailClient()
+    gmail_client.profile = GmailProfile(email_address="owner@gmail.com", history_id="42")
     app = create_app(
         settings=make_test_settings(database_url=SecretStr(async_url)),
         llm_settings=make_test_llm_settings(),
         embedding_settings=make_test_embedding_settings(),
         gmail_oauth_settings=make_test_gmail_oauth_settings(),
         gmail_oauth_client=oauth_client,
+        gmail_client=gmail_client,
     )
 
     async with app.router.lifespan_context(app):
@@ -171,3 +177,39 @@ async def test_email_migrations_partial_index_and_connection_lifecycle_postgres(
             disc_purge = await cli.post("/api/v1/email/disconnect", json={"purge_data": True})
             assert disc_purge.status_code == 200
             assert await facade.search_emails(actor=actor, query="Interview") == []
+
+            # Verify sync_execution_lock, upsert_emails idempotency, and list/detail API.
+            start_resp_2 = await cli.post("/api/v1/email/oauth/start")
+            state_2 = parse_qs(urlsplit(start_resp_2.json()["authorize_url"]).query)["state"][0]
+            await cli.get(
+                f"/api/v1/email/oauth/callback?code=pg-code-2&state={state_2}&format=json"
+            )
+            gmail_client.inbox_message_ids = ["pg-sync-1"]
+            gmail_client.messages["pg-sync-1"] = {
+                "id": "pg-sync-1",
+                "threadId": "pg-sync-thread-1",
+                "labelIds": ["INBOX", "UNREAD"],
+                "internalDate": str(int(datetime.now(UTC).timestamp() * 1000)),
+                "payload": {
+                    "mimeType": "text/html",
+                    "headers": [
+                        {"name": "From", "value": "Sender <sender@pg.test>"},
+                        {"name": "Subject", "value": "PG Synced Email"},
+                    ],
+                    "body": {
+                        "data": base64.urlsafe_b64encode(b"<p>Sanitized PG body</p>")
+                        .decode("ascii")
+                        .rstrip("=")
+                    },
+                },
+            }
+            sync_resp = await cli.post("/api/v1/email/sync", json={"mode": "initial"})
+            assert sync_resp.status_code == 200
+            assert sync_resp.json()["run"]["status"] == "completed"
+            list_resp = await cli.get("/api/v1/email/emails?limit=10&offset=0")
+            assert list_resp.status_code == 200
+            assert list_resp.json()["total"] == 1
+            synced_id = list_resp.json()["emails"][0]["id"]
+            detail_resp = await cli.get(f"/api/v1/email/emails/{synced_id}")
+            assert detail_resp.status_code == 200
+            assert detail_resp.json()["body_clean"] == "Sanitized PG body"

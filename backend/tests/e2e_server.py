@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import math
 from collections.abc import Sequence
 from datetime import UTC, datetime, time, timedelta
@@ -19,7 +20,7 @@ from app.core.crypto import SecretBox
 from app.infrastructure.browser.playwright_runner import BrowserFetchResult
 from app.main import create_app
 from app.modules.email.domain import GMAIL_READONLY_SCOPE
-from app.modules.email.ports import EmailSummaryRecord
+from app.modules.email.ports import EmailSummaryRecord, GmailProfile
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
     DEFAULT_MULTI_SOURCE_SEEDS,
@@ -46,6 +47,7 @@ from app.modules.news.service import OutboundSourceUrlValidator, OwnerScraperCre
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
     FakeDatabaseHealthChecker,
+    FakeGmailClient,
     FakeGmailOAuthClient,
     InMemoryEmailRepository,
     InMemoryNewsRepository,
@@ -537,11 +539,99 @@ class _E2EInteractiveXLogin:
         ]
 
 
+def _e2e_b64url(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _seed_fake_gmail_client(client: FakeGmailClient) -> None:
+    now = datetime.now(UTC)
+    client.profile = GmailProfile(email_address="owner.inbox@gmail.com", history_id="2000")
+    client.expire_history_404 = False
+    client.sent_thread_ids = {"e2e-thread-init-1"}
+    client.inbox_message_ids = ["e2e-init-1", "e2e-init-2"]
+    client.new_history_message_ids = ["e2e-new-3"]
+    client.new_history_id = "2010"
+    client.older_message_ids = ["e2e-old-4"]
+    client.messages = {
+        "e2e-init-1": {
+            "id": "e2e-init-1",
+            "threadId": "e2e-thread-init-1",
+            "labelIds": ["INBOX", "UNREAD"],
+            "internalDate": str(int((now - timedelta(minutes=15)).timestamp() * 1000)),
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "Hiring Team <talent@acme.ai>"},
+                    {"name": "Subject", "value": "Staff Engineer Interview Loop"},
+                ],
+                "body": {
+                    "data": _e2e_b64url(
+                        "Hi Owner,\n\nAre you available Thursday at 2pm UTC for the final loop?"
+                    )
+                },
+            },
+        },
+        "e2e-init-2": {
+            "id": "e2e-init-2",
+            "threadId": "e2e-thread-init-2",
+            "labelIds": ["INBOX"],
+            "internalDate": str(int((now - timedelta(hours=1)).timestamp() * 1000)),
+            "payload": {
+                "mimeType": "text/html",
+                "headers": [
+                    {"name": "From", "value": "Digest Bot <digest@newsletter.example>"},
+                    {"name": "Subject", "value": "Weekly AI Engineering Digest"},
+                    {"name": "List-Unsubscribe", "value": "<mailto:unsub@newsletter.example>"},
+                ],
+                "body": {
+                    "data": _e2e_b64url(
+                        "<html><head><script>window.__emailXss = true;</script></head>"
+                        "<body><p>Sanitized HTML-only digest body.</p>"
+                        "<img src='https://tracker.invalid/pixel.gif' alt='px'/>"
+                        "<p>Read <a href='https://evil.invalid/track'>the release notes</a>.</p>"
+                        "</body></html>"
+                    )
+                },
+            },
+        },
+        "e2e-new-3": {
+            "id": "e2e-new-3",
+            "threadId": "e2e-thread-new-3",
+            "labelIds": ["INBOX", "UNREAD"],
+            "internalDate": str(int((now - timedelta(minutes=2)).timestamp() * 1000)),
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "Advisor <advisor@university.edu>"},
+                    {"name": "Subject", "value": "Thesis Checkpoint Reminder"},
+                ],
+                "body": {"data": _e2e_b64url("Please upload your slides before 5pm.")},
+            },
+        },
+        "e2e-old-4": {
+            "id": "e2e-old-4",
+            "threadId": "e2e-thread-old-4",
+            "labelIds": ["INBOX"],
+            "internalDate": str(int((now - timedelta(days=3)).timestamp() * 1000)),
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "Bank Alerts <alerts@bank.example>"},
+                    {"name": "Subject", "value": "Monthly Statement Ready"},
+                ],
+                "body": {"data": _e2e_b64url("Your November statement is ready for review.")},
+            },
+        },
+    }
+
+
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
     email_repo = InMemoryEmailRepository()
     email_oauth_client = FakeGmailOAuthClient()
+    email_gmail_client = FakeGmailClient()
+    _seed_fake_gmail_client(email_gmail_client)
     state = {"scenario": "baseline"}
     asyncio.run(repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES))
     probe_client = httpx.AsyncClient(transport=httpx.MockTransport(_e2e_mock_transport))
@@ -582,6 +672,7 @@ def build_e2e_app() -> object:
         news_repository=repo,
         email_repository=email_repo,
         gmail_oauth_client=email_oauth_client,
+        gmail_client=email_gmail_client,
         news_fetchers={
             "rss": _DeterministicE2EFetcher(state),
             "hf_papers": _ScenarioMultiSourceFetcher(
@@ -656,7 +747,9 @@ def build_e2e_app() -> object:
         repo.scraper_credentials.clear()
         email_repo.connections.clear()
         email_repo.emails.clear()
+        email_repo.sync_runs.clear()
         email_repo.sync_run_ids.clear()
+        _seed_fake_gmail_client(email_gmail_client)
         email_oauth_client.exchanged_codes.clear()
         email_oauth_client.refreshed_tokens.clear()
         email_oauth_client.revoked_tokens.clear()

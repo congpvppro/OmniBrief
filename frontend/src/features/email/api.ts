@@ -1,5 +1,19 @@
 import { apiRequest } from "../../shared/api/client";
-import type { EmailConnection, EmailConnectionStatus, OAuthStartResponse } from "./types";
+import type {
+  EmailConnection,
+  EmailConnectionStatus,
+  EmailDetail,
+  EmailItem,
+  EmailListResponse,
+  EmailSyncMode,
+  EmailSyncPhase,
+  EmailSyncRun,
+  EmailSyncRunEnvelope,
+  EmailSyncStatus,
+  EmailSyncTriggerType,
+  LatestEmailSyncRunEnvelope,
+  OAuthStartResponse,
+} from "./types";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -7,6 +21,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isConnectionStatus(value: unknown): value is EmailConnectionStatus {
   return value === "connected" || value === "needs_reauth" || value === "disconnected";
+}
+
+function isSyncTriggerType(value: unknown): value is EmailSyncTriggerType {
+  return (
+    value === "manual_initial" ||
+    value === "manual_new" ||
+    value === "manual_older" ||
+    value === "scheduled"
+  );
+}
+
+function isSyncStatus(value: unknown): value is EmailSyncStatus {
+  return value === "running" || value === "completed" || value === "failed";
+}
+
+function isSyncPhase(value: unknown): value is EmailSyncPhase {
+  return value === "listing" || value === "fetching" || value === "done";
 }
 
 function parseEmailConnection(raw: unknown): EmailConnection {
@@ -33,6 +64,113 @@ function parseOAuthStartResponse(raw: unknown): OAuthStartResponse {
   return { authorize_url: raw.authorize_url };
 }
 
+function parseEmailSyncRun(raw: unknown): EmailSyncRun {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    !isSyncTriggerType(raw.trigger_type) ||
+    !isSyncStatus(raw.status) ||
+    !isSyncPhase(raw.phase) ||
+    typeof raw.fetched_count !== "number" ||
+    typeof raw.total_count !== "number" ||
+    typeof raw.started_at !== "string"
+  ) {
+    throw new Error("Invalid EmailSyncRun contract returned by API.");
+  }
+  return {
+    id: raw.id,
+    trigger_type: raw.trigger_type,
+    status: raw.status,
+    phase: raw.phase,
+    fetched_count: raw.fetched_count,
+    total_count: raw.total_count,
+    started_at: raw.started_at,
+    finished_at: typeof raw.finished_at === "string" ? raw.finished_at : null,
+    error_summary: typeof raw.error_summary === "string" ? raw.error_summary : null,
+  };
+}
+
+function parseEmailSyncRunEnvelope(raw: unknown): EmailSyncRunEnvelope {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid EmailSyncRunEnvelope contract returned by API.");
+  }
+  return {
+    run: parseEmailSyncRun(raw.run),
+    already_running: Boolean(raw.already_running),
+  };
+}
+
+function parseLatestEmailSyncRunEnvelope(raw: unknown): LatestEmailSyncRunEnvelope {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid LatestEmailSyncRunEnvelope contract returned by API.");
+  }
+  return {
+    run: raw.run === null || raw.run === undefined ? null : parseEmailSyncRun(raw.run),
+  };
+}
+
+function parseEmailItem(raw: unknown): EmailItem {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    typeof raw.gmail_message_id !== "string" ||
+    typeof raw.thread_id !== "string" ||
+    typeof raw.from_email !== "string" ||
+    typeof raw.received_at !== "string"
+  ) {
+    throw new Error("Invalid EmailItem contract returned by API.");
+  }
+  return {
+    id: raw.id,
+    gmail_message_id: raw.gmail_message_id,
+    thread_id: raw.thread_id,
+    from_name: typeof raw.from_name === "string" ? raw.from_name : "",
+    from_email: raw.from_email,
+    from_domain: typeof raw.from_domain === "string" ? raw.from_domain : "",
+    subject: typeof raw.subject === "string" ? raw.subject : "",
+    snippet: typeof raw.snippet === "string" ? raw.snippet : "",
+    received_at: raw.received_at,
+    has_unsubscribe: Boolean(raw.has_unsubscribe),
+    is_reply_to_me: Boolean(raw.is_reply_to_me),
+    gmail_is_unread: Boolean(raw.gmail_is_unread),
+    is_read: Boolean(raw.is_read),
+    tray: typeof raw.tray === "string" ? raw.tray : null,
+    topic: typeof raw.topic === "string" ? raw.topic : null,
+    urgency: typeof raw.urgency === "number" ? raw.urgency : null,
+    is_handled: Boolean(raw.is_handled),
+  };
+}
+
+function parseEmailListResponse(raw: unknown): EmailListResponse {
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.emails) ||
+    typeof raw.total !== "number" ||
+    typeof raw.limit !== "number" ||
+    typeof raw.offset !== "number"
+  ) {
+    throw new Error("Invalid EmailListResponse contract returned by API.");
+  }
+  return {
+    emails: raw.emails.map(parseEmailItem),
+    total: raw.total,
+    limit: raw.limit,
+    offset: raw.offset,
+  };
+}
+
+function parseEmailDetail(raw: unknown): EmailDetail {
+  const base = parseEmailItem(raw);
+  if (!isRecord(raw) || typeof raw.body_clean !== "string") {
+    throw new Error("Invalid EmailDetail contract returned by API.");
+  }
+  return {
+    ...base,
+    body_clean: raw.body_clean,
+    synced_at: typeof raw.synced_at === "string" ? raw.synced_at : null,
+  };
+}
+
 export async function fetchEmailConnection(signal?: AbortSignal): Promise<EmailConnection> {
   return apiRequest(
     "/api/v1/email/connection",
@@ -57,5 +195,57 @@ export async function disconnectGmail(purgeData: boolean): Promise<EmailConnecti
       body: JSON.stringify({ purge_data: purgeData }),
     },
     parseEmailConnection,
+  );
+}
+
+export async function triggerEmailSync(
+  mode: EmailSyncMode,
+  background = false,
+): Promise<EmailSyncRunEnvelope> {
+  return apiRequest(
+    "/api/v1/email/sync",
+    {
+      method: "POST",
+      body: JSON.stringify({ mode, background }),
+    },
+    parseEmailSyncRunEnvelope,
+  );
+}
+
+export async function fetchLatestEmailSync(
+  signal?: AbortSignal,
+): Promise<LatestEmailSyncRunEnvelope> {
+  return apiRequest(
+    "/api/v1/email/sync/latest",
+    { method: "GET", signal },
+    parseLatestEmailSyncRunEnvelope,
+  );
+}
+
+export async function fetchEmails(
+  params: { query?: string; limit?: number; offset?: number },
+  signal?: AbortSignal,
+): Promise<EmailListResponse> {
+  const search = new URLSearchParams();
+  if (params.query && params.query.trim()) {
+    search.set("q", params.query.trim());
+  }
+  search.set("limit", String(params.limit ?? 50));
+  search.set("offset", String(params.offset ?? 0));
+  return apiRequest(
+    `/api/v1/email/emails?${search.toString()}`,
+    { method: "GET", signal },
+    parseEmailListResponse,
+  );
+}
+
+export async function fetchEmailDetail(
+  emailId: string,
+  signal?: AbortSignal,
+): Promise<EmailDetail> {
+  return apiRequest(
+    `/api/v1/email/emails/${encodeURIComponent(emailId)}`,
+    { method: "GET", signal },
+    parseEmailDetail,
   );
 }
