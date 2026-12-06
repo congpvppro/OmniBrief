@@ -200,6 +200,17 @@ export function EmailFilterBar({
             value={searchDraft}
             maxLength={200}
             onChange={(event) => setSearchDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                if (searchDraft.length > 0 || searchQuery.length > 0) {
+                  setSearchDraft("");
+                  onChangeQuery("");
+                }
+                event.currentTarget.blur();
+              }
+            }}
             placeholder="Search emails..."
             className="w-full min-h-[36px] pl-9 pr-8 rounded-md border text-[13px] focus:outline-none"
             style={{

@@ -103,7 +103,7 @@ export function EmailReaderPane({
           <div className="max-w-[42ch] space-y-2">
             <h2 className="text-[16px] font-medium m-0">Nothing selected</h2>
             <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-              Select an email to inspect its sanitized plain-text message body.
+              Select an email or press j / ↓ to inspect its sanitized plain-text message body.
             </p>
           </div>
         </div>
@@ -286,6 +286,7 @@ export function EmailReaderPane({
             <button
               type="button"
               disabled={isMutating}
+              title="Toggle Done / Undo (e)"
               onClick={() => onToggleHandled(active.id, !active.is_handled)}
               className="ob-btn ob-btn-secondary min-h-[36px] px-3 text-[13px]"
             >
@@ -306,6 +307,7 @@ export function EmailReaderPane({
               href={buildGmailThreadUrl(active.thread_id)}
               target="_blank"
               rel="noopener noreferrer"
+              title="Open in Gmail (o)"
               className="ob-btn ob-btn-secondary min-h-[36px] px-3 text-[13px] inline-flex"
             >
               <span>Open in Gmail</span>
