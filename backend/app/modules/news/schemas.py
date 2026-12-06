@@ -176,6 +176,12 @@ class ScraperCredentialListResponse(BaseModel):
     credentials: list[ScraperCredentialResponse]
 
 
+class InteractiveXLoginRequest(BaseModel):
+    """Optional configuration for launching the local Chromium X sign-in window."""
+
+    timeout_seconds: float = Field(default=180.0, ge=10.0, le=600.0)
+
+
 class SyncRunResponse(BaseModel):
     """Serialized ingestion sync execution summary."""
 

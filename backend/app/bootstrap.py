@@ -13,6 +13,10 @@ from app.core.auth import OwnerAuthService
 from app.core.config import EmbeddingSettings, LlmSettings, Settings
 from app.core.crypto import SecretBox
 from app.infrastructure.browser.playwright_runner import BrowserPageFetcher, PlaywrightBrowserRunner
+from app.infrastructure.browser.x_interactive_login import (
+    PlaywrightInteractiveXLogin,
+    XInteractiveLoginPort,
+)
 from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseManager
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
 from app.modules.news.curation import NewsCurationWorkflow
@@ -70,6 +74,7 @@ def build_container(
     source_url_validator: SourceUrlValidator | None = None,
     news_scheduler: NewsSyncScheduler | None = None,
     browser_fetcher: BrowserPageFetcher | None = None,
+    interactive_x_login: XInteractiveLoginPort | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -206,6 +211,14 @@ def build_container(
             timeout_seconds=settings.news_fetch_timeout_seconds,
         )
 
+    resolved_interactive_x_login: XInteractiveLoginPort | None = interactive_x_login
+    if (
+        resolved_interactive_x_login is None
+        and settings.env != "production"
+        and settings.news_playwright_enabled
+    ):
+        resolved_interactive_x_login = PlaywrightInteractiveXLogin()
+
     news_service = NewsService(
         repository=resolved_repo,
         fetchers=resolved_fetchers,
@@ -216,6 +229,7 @@ def build_container(
         embedding_settings=resolved_embedding,
         source_url_validator=resolved_validator,
         secret_box=secret_box,
+        interactive_x_login=resolved_interactive_x_login,
     )
 
     resolved_scheduler: NewsSyncScheduler | None = None

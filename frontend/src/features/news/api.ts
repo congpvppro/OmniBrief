@@ -477,3 +477,16 @@ export async function deleteScraperCredentials(provider: ScraperProvider): Promi
     () => undefined,
   );
 }
+
+export async function startInteractiveXLogin(
+  timeoutSeconds = 180,
+): Promise<ScraperCredentialItem> {
+  return apiRequest(
+    "/api/v1/news/scraper-credentials/x/interactive-login",
+    {
+      method: "POST",
+      body: JSON.stringify({ timeout_seconds: timeoutSeconds }),
+    },
+    parseScraperCredentialItem,
+  );
+}

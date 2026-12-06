@@ -360,3 +360,87 @@ async def test_phase15_source_creation_and_sync_resilience_with_reauth_and_filte
                     assert brief.status_code == 200
                     titles = [art["title"] for art in brief.json()["articles"]]
                     assert titles == [expected_title]
+
+
+@pytest.mark.asyncio
+async def test_interactive_x_login_endpoint_lifecycle() -> None:
+    class _SuccessXLogin:
+        async def capture(self, *, timeout_seconds: float = 180.0) -> list[dict[str, object]]:
+            _ = timeout_seconds
+            return [
+                {"name": "auth_token", "value": "browser-auth-secret", "domain": ".x.com"},
+                {"name": "ct0", "value": "browser-ct0-secret", "domain": ".x.com"},
+            ]
+
+    class _TimeoutXLogin:
+        async def capture(self, *, timeout_seconds: float = 180.0) -> list[dict[str, object]]:
+            _ = timeout_seconds
+            raise TimeoutError("Timed out after 10s waiting for X login.")
+
+    repo = InMemoryNewsRepository()
+    app = create_app(
+        settings=make_test_settings(env="development", news_playwright_enabled=True),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo,
+        interactive_x_login=_SuccessXLogin(),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            unauth = await cli.post("/api/v1/news/scraper-credentials/x/interactive-login")
+            assert unauth.status_code == 401
+
+            await _login_owner(cli)
+            ok = await cli.post(
+                "/api/v1/news/scraper-credentials/x/interactive-login",
+                json={"timeout_seconds": 30},
+            )
+            assert ok.status_code == 200
+            assert ok.json()["status"] == "connected"
+            assert ok.json()["cookie_count"] == 2
+            assert "browser-auth-secret" not in ok.text
+            assert "browser-ct0-secret" not in ok.text
+
+            stored = repo.scraper_credentials[(DEFAULT_TEST_OWNER_ID, "x")]
+            assert stored.encrypted_payload.startswith("v1:")
+            assert "browser-auth-secret" not in stored.encrypted_payload
+
+    # Unavailable when Playwright disabled in settings
+    repo_disabled = InMemoryNewsRepository()
+    app_disabled = create_app(
+        settings=make_test_settings(env="development", news_playwright_enabled=False),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=repo_disabled,
+    )
+    async with app_disabled.router.lifespan_context(app_disabled):
+        async with AsyncClient(
+            transport=ASGITransport(app=app_disabled), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            resp = await cli.post("/api/v1/news/scraper-credentials/x/interactive-login")
+            assert resp.status_code == 409
+            assert resp.json()["code"] == "INTERACTIVE_LOGIN_UNAVAILABLE"
+
+    # Timed out / closed browser -> 409 INTERACTIVE_LOGIN_FAILED
+    app_timeout = create_app(
+        settings=make_test_settings(env="development", news_playwright_enabled=True),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        interactive_x_login=_TimeoutXLogin(),
+    )
+    async with app_timeout.router.lifespan_context(app_timeout):
+        async with AsyncClient(
+            transport=ASGITransport(app=app_timeout), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            resp = await cli.post("/api/v1/news/scraper-credentials/x/interactive-login")
+            assert resp.status_code == 409
+            assert resp.json()["code"] == "INTERACTIVE_LOGIN_FAILED"

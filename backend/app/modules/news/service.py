@@ -25,6 +25,7 @@ from app.core.errors import (
     SyncTimeoutError,
 )
 from app.core.logging import log_event
+from app.infrastructure.browser.x_interactive_login import XInteractiveLoginPort
 from app.infrastructure.http_safety import (
     HostResolver,
     UnsafeOutboundUrlError,
@@ -43,6 +44,8 @@ from app.modules.news.domain import (
 )
 from app.modules.news.errors import (
     ArticleNotFoundError,
+    InteractiveLoginFailedError,
+    InteractiveLoginUnavailableError,
     InvalidScraperCredentialError,
     InvalidTimezoneError,
     SourceNotFoundError,
@@ -262,6 +265,7 @@ class NewsService:
         embedding_settings: EmbeddingSettings | None = None,
         source_url_validator: SourceUrlValidator | None = None,
         secret_box: SecretBox | None = None,
+        interactive_x_login: XInteractiveLoginPort | None = None,
         rate_limit_default_cooldown_seconds: float = 15.0,
         rate_limit_min_cooldown_seconds: float = 5.0,
         rate_limit_max_cooldown_seconds: float = 45.0,
@@ -285,6 +289,8 @@ class NewsService:
             if secret_box is not None
             else SecretBox(settings.effective_credential_secret)
         )
+        self._interactive_x_login = interactive_x_login
+        self._interactive_login_lock = asyncio.Lock()
         self._rate_limit_default_cooldown_seconds = rate_limit_default_cooldown_seconds
         self._rate_limit_min_cooldown_seconds = rate_limit_min_cooldown_seconds
         self._rate_limit_max_cooldown_seconds = rate_limit_max_cooldown_seconds
@@ -392,6 +398,47 @@ class NewsService:
             actor_id=str(actor.user_id),
             provider=provider,
         )
+
+    async def start_interactive_x_login(
+        self,
+        *,
+        actor: ActorContext,
+        timeout_seconds: float = 180.0,
+    ) -> ScraperCredentialRecord:
+        """Open a headed local browser to log into X and save encrypted cookies."""
+        if self._settings.env == "production" or self._interactive_x_login is None:
+            raise InteractiveLoginUnavailableError(
+                "Interactive browser sign-in is only available in local development when "
+                "Playwright is enabled."
+            )
+        if self._interactive_login_lock.locked():
+            raise InteractiveLoginFailedError(
+                "An interactive X browser sign-in window is already open."
+            )
+
+        async with self._interactive_login_lock:
+            log_event(
+                logger,
+                logging.INFO,
+                "news_interactive_x_login_started",
+                actor_id=str(actor.user_id),
+            )
+            try:
+                cookies = await self._interactive_x_login.capture(timeout_seconds=timeout_seconds)
+            except (TimeoutError, RuntimeError) as exc:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "news_interactive_x_login_failed",
+                    actor_id=str(actor.user_id),
+                    error_type=type(exc).__name__,
+                )
+                raise InteractiveLoginFailedError(str(exc)) from exc
+            return await self.save_scraper_credentials(
+                actor=actor,
+                provider="x",
+                cookies=cookies,
+            )
 
     async def update_source(
         self,

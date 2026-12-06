@@ -4,6 +4,7 @@ import {
   deleteScraperCredentials,
   fetchScraperCredentials,
   saveScraperCredentials,
+  startInteractiveXLogin,
 } from "./api";
 import type {
   ScraperCredentialItem,
@@ -25,6 +26,7 @@ export function useScraperCredentials(shouldLoad: boolean) {
   const [credentials, setCredentials] = useState<ScraperCredentialItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [savingProvider, setSavingProvider] = useState<ScraperProvider | null>(null);
+  const [isInteractiveLoggingIn, setIsInteractiveLoggingIn] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -133,6 +135,36 @@ export function useScraperCredentials(shouldLoad: boolean) {
     }
   }, []);
 
+  const signInWithBrowser = useCallback(async (): Promise<boolean> => {
+    setIsInteractiveLoggingIn(true);
+    setErrorMessage(null);
+    setStatusMessage("Waiting for X login in the opened Chromium window...");
+    try {
+      const updated = await startInteractiveXLogin();
+      if (!mountedRef.current) return false;
+      setCredentials((prev) => {
+        const exists = prev.some((item) => item.provider === "x");
+        if (!exists) {
+          return [...prev, updated];
+        }
+        return prev.map((item) => (item.provider === "x" ? updated : item));
+      });
+      setStatusMessage("X browser sign-in succeeded. Session cookies encrypted and saved.");
+      return true;
+    } catch (error: unknown) {
+      if (!mountedRef.current) return false;
+      setStatusMessage(null);
+      setErrorMessage(
+        extractErrorMessage(error, "Interactive X browser sign-in did not complete."),
+      );
+      return false;
+    } finally {
+      if (mountedRef.current) {
+        setIsInteractiveLoggingIn(false);
+      }
+    }
+  }, []);
+
   const clearError = useCallback(() => {
     setErrorMessage(null);
   }, []);
@@ -145,10 +177,12 @@ export function useScraperCredentials(shouldLoad: boolean) {
     credentials,
     isLoading,
     savingProvider,
+    isInteractiveLoggingIn,
     errorMessage,
     statusMessage,
     saveProvider,
     removeProvider,
+    signInWithBrowser,
     reload: loadCredentials,
     clearError,
     clearStatus,

@@ -19,6 +19,7 @@ from app.core.errors import (
 )
 from app.core.logging import configure_logging, log_event
 from app.infrastructure.browser.playwright_runner import BrowserPageFetcher
+from app.infrastructure.browser.x_interactive_login import XInteractiveLoginPort
 from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
 from app.modules.health.router import router as health_router
@@ -48,6 +49,7 @@ def create_app(
     source_url_validator: SourceUrlValidator | None = None,
     news_scheduler: NewsSyncScheduler | None = None,
     browser_fetcher: BrowserPageFetcher | None = None,
+    interactive_x_login: XInteractiveLoginPort | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -67,6 +69,7 @@ def create_app(
             source_url_validator=source_url_validator,
             news_scheduler=news_scheduler,
             browser_fetcher=browser_fetcher,
+            interactive_x_login=interactive_x_login,
         )
         app.state.container = container
         if container.db_manager is not None:

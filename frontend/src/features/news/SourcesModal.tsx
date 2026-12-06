@@ -1,9 +1,11 @@
 import { KeyRound, Plus, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { fetchScraperCredentials } from "./api";
 import type {
   ConfigurableSourceType,
   ScraperCookieInput,
   ScraperCredentialItem,
+  SourceItem,
 } from "./types";
 import { useScraperCredentials } from "./useScraperCredentials";
 import { useSources } from "./useSources";
@@ -133,10 +135,12 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
     credentials,
     isLoading: isLoadingCredentials,
     savingProvider,
+    isInteractiveLoggingIn,
     errorMessage: credentialError,
     statusMessage: credentialStatus,
     saveProvider,
     removeProvider,
+    signInWithBrowser,
     clearError: clearCredentialError,
   } = useScraperCredentials(isOpen && activeTab === "credentials");
 
@@ -148,10 +152,14 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
   const [xCt0, setXCt0] = useState("");
   const [redditCookieJson, setRedditCookieJson] = useState("");
   const [redditParseError, setRedditParseError] = useState<string | null>(null);
+  const [xAuthPromptVisible, setXAuthPromptVisible] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setXAuthPromptVisible(false);
+      return;
+    }
     setActiveTab("sources");
   }, [isOpen]);
 
@@ -218,6 +226,20 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
     }
   };
 
+  const handleToggleSource = async (source: SourceItem) => {
+    const enablingXSource = source.source_type === "x_kol" && !source.is_enabled;
+    await toggleSource(source);
+    if (enablingXSource) {
+      try {
+        const credsResponse = await fetchScraperCredentials();
+        const xCred = credsResponse.credentials.find((item) => item.provider === "x");
+        setXAuthPromptVisible(!xCred || xCred.status !== "connected");
+      } catch {
+        // Leave source toggle intact if credential check fails transiently.
+      }
+    }
+  };
+
   const handleSaveX = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const ok = await saveProvider("x", {
@@ -227,6 +249,14 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
     if (ok) {
       setXAuthToken("");
       setXCt0("");
+      setXAuthPromptVisible(false);
+    }
+  };
+
+  const handleInteractiveXLogin = async () => {
+    const ok = await signInWithBrowser();
+    if (ok) {
+      setXAuthPromptVisible(false);
     }
   };
 
@@ -494,6 +524,29 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
                 </div>
               </form>
 
+              {xAuthPromptVisible && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-md border text-[13px]"
+                  style={{
+                    backgroundColor: "var(--accent-soft)",
+                    borderColor: "var(--accent)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  <span>
+                    X Builders sources need X session cookies before Sync Now can fetch posts.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("credentials")}
+                    className="ob-btn ob-btn-primary min-h-[32px] px-3 text-[13px]"
+                  >
+                    Configure X Login
+                  </button>
+                </div>
+              )}
+
               {isLoading ? (
                 <p
                   className="font-mono-tech text-[13px] m-0"
@@ -567,7 +620,7 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
                             aria-checked={source.is_enabled}
                             aria-label={`Toggle ${source.name}`}
                             disabled={isRowPending}
-                            onClick={() => void toggleSource(source)}
+                            onClick={() => void handleToggleSource(source)}
                             className="ob-btn min-h-[36px] px-3 text-[13px] border"
                             style={{
                               backgroundColor: source.is_enabled
@@ -696,6 +749,28 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
                         {xCredential.cookie_count} cookies stored
                       </p>
                     )}
+
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-md border"
+                      style={{
+                        backgroundColor: "var(--bg-surface)",
+                        borderColor: "var(--border-hairline)",
+                      }}
+                    >
+                      <span className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                        Sign in locally via Chromium without copying cookies manually:
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isInteractiveLoggingIn || savingProvider === "x"}
+                        onClick={() => void handleInteractiveXLogin()}
+                        className="ob-btn ob-btn-secondary text-[13px]"
+                      >
+                        {isInteractiveLoggingIn
+                          ? "Waiting for X login..."
+                          : "Sign in to X (Open Browser)"}
+                      </button>
+                    </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>

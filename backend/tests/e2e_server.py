@@ -520,6 +520,15 @@ def _e2e_phase15_transport(request: httpx.Request) -> httpx.Response:
     return httpx.Response(404)
 
 
+class _E2EInteractiveXLogin:
+    async def capture(self, *, timeout_seconds: float = 180.0) -> list[dict[str, object]]:
+        _ = timeout_seconds
+        return [
+            {"name": "auth_token", "value": "valid-auth", "domain": ".x.com", "path": "/"},
+            {"name": "ct0", "value": "valid-ct0", "domain": ".x.com", "path": "/"},
+        ]
+
+
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
@@ -612,6 +621,7 @@ def build_e2e_app() -> object:
         news_curator=_DeterministicE2ECurator(),
         news_embedder=_DeterministicE2EEmbedder(state),
         source_url_validator=url_validator,
+        interactive_x_login=_E2EInteractiveXLogin(),
     )
 
     test_router = APIRouter(prefix="/api/v1/test")

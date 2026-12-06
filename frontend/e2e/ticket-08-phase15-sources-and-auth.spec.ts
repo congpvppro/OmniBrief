@@ -27,15 +27,13 @@ test.describe("Phase 1.5 E2E: YouTube, Reddit Fallback, X KOL Builders & Encrypt
     await xSwitch.click();
     await expect(xSwitch).toHaveAttribute("aria-checked", "true");
 
-    // Switch to Scraper Auth tab, verify Not Configured -> save valid encrypted X cookies -> Connected
-    await dialog.getByRole("tab", { name: "Scraper Auth" }).click();
+    // Enabling an X source when unauthenticated surfaces an inline prompt jumping to Scraper Auth
+    await dialog.getByRole("button", { name: "Configure X Login" }).click();
     await expect(dialog.getByText("Not Configured").first()).toBeVisible();
 
-    await dialog.getByLabel("auth_token").fill("valid-auth");
-    await dialog.getByLabel("ct0").fill("valid-ct0");
-    await dialog.getByRole("button", { name: "Save X Cookies" }).click();
+    // Sign in interactively via the in-UI Chromium button
+    await dialog.getByRole("button", { name: "Sign in to X (Open Browser)" }).click();
     await expect(dialog.getByText("Connected")).toBeVisible();
-    await expect(dialog.getByLabel("auth_token")).toHaveValue("");
 
     await dialog.getByRole("button", { name: "Close sources" }).click();
     await expect(dialog).toBeHidden();

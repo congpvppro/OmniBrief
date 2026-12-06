@@ -59,3 +59,21 @@ class InvalidScraperCredentialError(AppError):
     title = "Invalid scraper credentials"
     code = "INVALID_SCRAPER_CREDENTIALS"
     problem_type = "https://omnibrief.local/problems/invalid-scraper-credentials"
+
+
+class InteractiveLoginUnavailableError(AppError):
+    """Raised when headed interactive browser login cannot be launched in this environment."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Interactive login unavailable"
+    code = "INTERACTIVE_LOGIN_UNAVAILABLE"
+    problem_type = "https://omnibrief.local/problems/interactive-login-unavailable"
+
+
+class InteractiveLoginFailedError(AppError):
+    """Raised when an interactive browser login attempt closes, times out, or conflicts."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Interactive login failed"
+    code = "INTERACTIVE_LOGIN_FAILED"
+    problem_type = "https://omnibrief.local/problems/interactive-login-failed"

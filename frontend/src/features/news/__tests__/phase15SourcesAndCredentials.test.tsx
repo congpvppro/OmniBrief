@@ -136,7 +136,33 @@ function installPhase15Mocks() {
       return jsonResponse({ run: null });
     }
     if (url.endsWith("/api/v1/news/sources") && method === "GET") {
-      return jsonResponse({ sources: [], total: 0 });
+      return jsonResponse({
+        sources: [
+          {
+            id: "src-x",
+            name: "Andrej Karpathy (X)",
+            source_type: "x_kol",
+            url: "https://x.com/karpathy",
+            category: "X KOL",
+            is_enabled: false,
+            is_custom: false,
+            last_fetched_at: null,
+          },
+        ],
+        total: 1,
+      });
+    }
+    if (url.endsWith("/api/v1/news/sources/src-x") && method === "PATCH") {
+      return jsonResponse({
+        id: "src-x",
+        name: "Andrej Karpathy (X)",
+        source_type: "x_kol",
+        url: "https://x.com/karpathy",
+        category: "X KOL",
+        is_enabled: true,
+        is_custom: false,
+        last_fetched_at: null,
+      });
     }
     if (url.endsWith("/api/v1/news/sources") && method === "POST") {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -167,6 +193,20 @@ function installPhase15Mocks() {
               status_detail: null,
               cookie_count: 2,
               updated_at: "2026-12-05T11:00:00Z",
+            }
+          : item,
+      );
+      return jsonResponse(credentials.find((item) => item.provider === "x"));
+    }
+    if (url.endsWith("/api/v1/news/scraper-credentials/x/interactive-login") && method === "POST") {
+      credentials = credentials.map((item) =>
+        item.provider === "x"
+          ? {
+              ...item,
+              status: "connected",
+              status_detail: null,
+              cookie_count: 2,
+              updated_at: "2026-12-05T11:30:00Z",
             }
           : item,
       );
@@ -262,5 +302,17 @@ describe("Phase 1.5 Sources, Signal Badges, and Scraper Auth UI", () => {
     await waitFor(() => {
       expect(within(dialog).getAllByText("Not Configured")).toHaveLength(2);
     });
+
+    // Switch back to Sources, enable paused x_kol source -> triggers inline X login prompt
+    await user.click(within(dialog).getByRole("tab", { name: /^sources$/i }));
+    await user.click(within(dialog).getByRole("switch", { name: /toggle andrej karpathy \(x\)/i }));
+    const configBtn = await within(dialog).findByRole("button", { name: /configure x login/i });
+    await user.click(configBtn);
+
+    // Click interactive Chromium sign-in button in Scraper Auth tab -> Connected
+    await user.click(
+      await within(dialog).findByRole("button", { name: /sign in to x \(open browser\)/i }),
+    );
+    expect(await within(dialog).findByText("Connected")).toBeInTheDocument();
   });
 });

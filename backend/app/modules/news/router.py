@@ -20,6 +20,7 @@ from app.modules.news.schemas import (
     BriefFacetsResponse,
     CreateSourceRequest,
     DailyBriefResponse,
+    InteractiveXLoginRequest,
     LatestSyncRunEnvelope,
     ScraperCredentialListResponse,
     ScraperCredentialResponse,
@@ -232,3 +233,15 @@ async def delete_scraper_credentials(
     """Remove stored session cookies for the specified scraper provider."""
     await service.delete_scraper_credentials(actor=actor, provider=provider)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/scraper-credentials/x/interactive-login", response_model=ScraperCredentialResponse)
+async def start_interactive_x_login(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[NewsService, Depends(get_news_service)],
+    payload: Annotated[InteractiveXLoginRequest | None, Body()] = None,
+) -> ScraperCredentialResponse:
+    """Open local Chromium to sign into X and persist encrypted auth cookies."""
+    timeout = payload.timeout_seconds if payload is not None else 180.0
+    saved = await service.start_interactive_x_login(actor=actor, timeout_seconds=timeout)
+    return ScraperCredentialResponse.from_record(saved)
