@@ -1,5 +1,5 @@
 import { ExternalLink, Reply } from "lucide-react";
-import type { KeyboardEvent } from "react";
+import { useEffect, useRef } from "react";
 import type { EmailItem } from "./types";
 
 interface EmailListProps {
@@ -21,27 +21,32 @@ function buildGmailThreadUrl(threadId: string): string {
 }
 
 export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListProps) {
-  function handleKeyNavigation(event: KeyboardEvent<HTMLButtonElement>, index: number): void {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+  const listRef = useRef<HTMLUListElement | null>(null);
+
+  useEffect(() => {
+    if (!selectedEmailId || !listRef.current) {
       return;
     }
-    event.preventDefault();
-    const nextIndex =
-      event.key === "ArrowDown"
-        ? Math.min(index + 1, emails.length - 1)
-        : Math.max(index - 1, 0);
-    const nextEmail = emails[nextIndex];
-    if (nextEmail) {
-      onSelectEmail(nextEmail.id);
-      const list = event.currentTarget.closest("ul");
-      const buttons = list?.querySelectorAll<HTMLButtonElement>("button[data-email-row]");
-      buttons?.[nextIndex]?.focus();
+    const buttons = Array.from(
+      listRef.current.querySelectorAll<HTMLButtonElement>("button[data-email-row]"),
+    );
+    const selectedBtn = buttons.find((btn) => btn.dataset.emailId === selectedEmailId);
+    if (!selectedBtn) {
+      return;
     }
-  }
+    selectedBtn.scrollIntoView?.({ block: "nearest" });
+    if (
+      document.activeElement instanceof HTMLButtonElement &&
+      document.activeElement.hasAttribute("data-email-row") &&
+      document.activeElement !== selectedBtn
+    ) {
+      selectedBtn.focus();
+    }
+  }, [selectedEmailId]);
 
   return (
-    <ul className="space-y-2.5 list-none p-0 m-0">
-      {emails.map((email, index) => {
+    <ul ref={listRef} className="space-y-2.5 list-none p-0 m-0">
+      {emails.map((email) => {
         const isSelected = email.id === selectedEmailId;
         const isUnread = !email.is_read;
         const isUrgent = email.urgency !== null && email.urgency >= 4;
@@ -60,9 +65,9 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
               <button
                 type="button"
                 data-email-row="true"
+                data-email-id={email.id}
                 aria-pressed={isSelected}
                 onClick={() => onSelectEmail(email.id)}
-                onKeyDown={(event) => handleKeyNavigation(event, index)}
                 className="w-full text-left p-4 rounded-lg cursor-pointer"
               >
                 <div className="flex items-center justify-between gap-3 mb-1.5">

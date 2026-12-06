@@ -26,16 +26,35 @@ interface EmailWorkspaceProps {
   errorMessage?: string | null;
 }
 
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
+function isProtectedInteractiveElement(element: EventTarget | null): boolean {
+  if (!(element instanceof HTMLElement)) {
     return false;
   }
-  const tagName = target.tagName.toLowerCase();
+  const tagName = element.tagName.toLowerCase();
+  if (tagName === "input" || tagName === "textarea" || tagName === "select") {
+    return true;
+  }
+  if (element.isContentEditable) {
+    return true;
+  }
   return (
-    tagName === "input" ||
-    tagName === "textarea" ||
-    tagName === "select" ||
-    target.isContentEditable
+    element.closest(
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="menu"], [role="listbox"], [aria-haspopup][aria-expanded="true"]',
+    ) !== null
+  );
+}
+
+function isShortcutBlocked(target: EventTarget | null, isDisconnectOpen: boolean): boolean {
+  if (isDisconnectOpen) {
+    return true;
+  }
+  if (
+    document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !== null
+  ) {
+    return true;
+  }
+  return (
+    isProtectedInteractiveElement(target) || isProtectedInteractiveElement(document.activeElement)
   );
 }
 
@@ -174,7 +193,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
-      if (isDisconnectOpen || isEditableElement(event.target)) {
+      if (event.defaultPrevented || isShortcutBlocked(event.target, isDisconnectOpen)) {
         return;
       }
       if (event.metaKey || event.ctrlKey || event.altKey) {
@@ -184,13 +203,18 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
         if (selectedEmailId !== null) {
           event.preventDefault();
           selectEmail(null);
+          return;
+        }
+        if (searchQuery.trim().length > 0) {
+          event.preventDefault();
+          setSearchQuery("");
         }
         return;
       }
       if (emails.length === 0) {
         return;
       }
-      if (event.key === "j") {
+      if (event.key === "j" || event.key === "ArrowDown") {
         event.preventDefault();
         const currentIndex = emails.findIndex((item) => item.id === selectedEmailId);
         const nextIndex =
@@ -201,7 +225,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
         }
         return;
       }
-      if (event.key === "k") {
+      if (event.key === "k" || event.key === "ArrowUp") {
         event.preventDefault();
         const currentIndex = emails.findIndex((item) => item.id === selectedEmailId);
         const prevIndex = currentIndex < 0 ? 0 : Math.max(currentIndex - 1, 0);
@@ -213,7 +237,9 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
       }
       if (event.key === "e" && selectedEmail) {
         event.preventDefault();
-        void toggleHandled(selectedEmail.id, !selectedEmail.is_handled);
+        if (!isMutating) {
+          void toggleHandled(selectedEmail.id, !selectedEmail.is_handled);
+        }
         return;
       }
       if (event.key === "o" && selectedEmail) {
@@ -227,7 +253,17 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [emails, isDisconnectOpen, selectEmail, selectedEmail, selectedEmailId, toggleHandled]);
+  }, [
+    emails,
+    isDisconnectOpen,
+    isMutating,
+    searchQuery,
+    selectEmail,
+    selectedEmail,
+    selectedEmailId,
+    setSearchQuery,
+    toggleHandled,
+  ]);
 
   const badge = getStatusBadge(connection);
   const combinedError = connectionError ?? listError ?? errorMessage;
@@ -675,16 +711,20 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
               }}
             >
               <h2 className="text-[17px] font-semibold m-0">
-                {activeTab === "done"
-                  ? "No done emails yet"
-                  : activeTab !== "all"
-                    ? `No emails in ${EMAIL_TRAY_LABELS[activeTab]}`
-                    : "No matching emails"}
+                {searchQuery.trim().length > 0 || activeTopic !== null
+                  ? "No matching emails"
+                  : activeTab === "done"
+                    ? "No done emails yet"
+                    : activeTab !== "all"
+                      ? `No emails in ${EMAIL_TRAY_LABELS[activeTab]}`
+                      : "No matching emails"}
               </h2>
               <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-                {activeTab === "done"
-                  ? "Emails marked Done appear here for reference or Undo."
-                  : "All caught up in this view, or no emails match your active filters."}
+                {searchQuery.trim().length > 0 || activeTopic !== null
+                  ? "No emails match your active tray, topic, or search filters."
+                  : activeTab === "done"
+                    ? "Emails marked Done appear here for reference or Undo."
+                    : "All caught up in this view, or no emails match your active filters."}
               </p>
               {hasActiveFilters && (
                 <button
@@ -692,7 +732,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
                   onClick={resetFilters}
                   className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
                 >
-                  Show all active emails
+                  Reset filters
                 </button>
               )}
             </div>
@@ -818,6 +858,19 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
                 <span>promotional: {stats.promotional}</span>
                 <span>sales: {stats.sales}</span>
                 <span>spam: {stats.spam}</span>
+              </div>
+              <div
+                data-testid="email-keyboard-hints"
+                className="w-full flex flex-wrap items-center gap-x-3 gap-y-1 pt-2 border-t text-[11px]"
+                style={{ borderColor: "var(--border-hairline)", color: "var(--ink-muted)" }}
+              >
+                <span>j/k or ↑/↓ navigate</span>
+                <span aria-hidden="true">·</span>
+                <span>e Done/Undo</span>
+                <span aria-hidden="true">·</span>
+                <span>o open in Gmail</span>
+                <span aria-hidden="true">·</span>
+                <span>esc close</span>
               </div>
             </footer>
           )}
