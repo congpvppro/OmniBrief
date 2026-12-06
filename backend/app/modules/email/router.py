@@ -31,6 +31,7 @@ from app.modules.email.schemas import (
     EmailSyncRunEnvelope,
     EmailSyncRunResponse,
     EmailSyncTriggerRequest,
+    EmailTriageResetResponse,
     EmailTriageStateResponse,
     LatestEmailSyncRunEnvelope,
     MarkTrayHandledResponse,
@@ -255,6 +256,16 @@ async def start_email_triage(
     """Start or wake the background Email Triage drainer for the verified Owner."""
     state = await service.start_triage(actor=actor)
     return EmailTriageStateResponse.from_record(state)
+
+
+@router.post("/triage/reset", response_model=EmailTriageResetResponse)
+async def reset_email_triage(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> EmailTriageResetResponse:
+    """Clear Triage results and corrections while preserving synced Emails and connection."""
+    result = await service.reset_triage(actor=actor)
+    return EmailTriageResetResponse.from_record(result)
 
 
 @router.get("/stats", response_model=EmailStatsResponse)

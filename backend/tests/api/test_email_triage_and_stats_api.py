@@ -99,6 +99,7 @@ async def test_email_triage_and_stats_require_auth_401() -> None:
         ) as cli:
             for method, path in (
                 ("POST", "/api/v1/email/triage/start"),
+                ("POST", "/api/v1/email/triage/reset"),
                 ("GET", "/api/v1/email/stats"),
             ):
                 resp = await cli.request(method, path)
@@ -341,3 +342,230 @@ async def test_triage_start_and_429_rate_limit_cooldown_status() -> None:
             assert final_stats["classified"] == 1
             assert final_stats["triage"]["active"] is False
             assert final_stats["triage"]["rate_limited"] is False
+
+
+@pytest.mark.asyncio
+async def test_triage_reset_clears_classifications_and_corrections() -> None:
+    email_repo = InMemoryEmailRepository()
+    gmail_client = FakeGmailClient()
+    classifier = FakeEmailClassifier()
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    gmail_client.profile = GmailProfile(email_address="owner.inbox@gmail.com", history_id="950")
+    gmail_client.inbox_message_ids = ["m1", "m2"]
+    gmail_client.messages = {
+        "m1": _gmail_msg(
+            "m1",
+            "t1",
+            subject="Staff Engineer Interview Loop",
+            sender="Recruiter <hr@acme.ai>",
+            body_text="Are you free Thursday?",
+            ts=now - timedelta(minutes=5),
+        ),
+        "m2": _gmail_msg(
+            "m2",
+            "t2",
+            subject="Weekly AI Digest",
+            sender="Digest <digest@news.io>",
+            body_text="Top stories",
+            ts=now - timedelta(minutes=20),
+            has_unsubscribe=True,
+        ),
+    }
+
+    app = create_app(
+        settings=make_test_settings(
+            email_drain_burst=5,
+            email_drain_interval_seconds=5,
+            email_drain_concurrency=1,
+        ),
+        llm_settings=make_test_llm_settings(api_key=None),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        jev_settings=make_test_jev_settings(api_key=None),
+        email_settings=make_test_email_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=email_repo,
+        gmail_oauth_client=FakeGmailOAuthClient(),
+        gmail_client=gmail_client,
+        email_classifier=classifier,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_and_connect(cli)
+            sync_resp = await cli.post("/api/v1/email/sync", json={"mode": "initial"})
+            assert sync_resp.status_code == 200
+
+            drainer = app.state.container.email_drainer
+            assert drainer is not None
+            await drainer.wait_for_owner(DEFAULT_TEST_OWNER_ID)
+
+            listed = (await cli.get("/api/v1/email/emails?limit=10&offset=0")).json()["emails"]
+            by_msg_id = {row["gmail_message_id"]: row["id"] for row in listed}
+            m1_id = by_msg_id["m1"]
+            m2_id = by_msg_id["m2"]
+
+            assert (
+                await cli.post(f"/api/v1/email/emails/{m1_id}/read", json={"is_read": True})
+            ).status_code == 200
+            assert (
+                await cli.post(
+                    f"/api/v1/email/emails/{m1_id}/feedback",
+                    json={"kind": "handled", "value": None},
+                )
+            ).status_code == 200
+            assert (
+                await cli.post(
+                    f"/api/v1/email/emails/{m2_id}/feedback",
+                    json={"kind": "corrected_tray", "value": "needs_reply"},
+                )
+            ).status_code == 200
+
+            reset_resp = await cli.post("/api/v1/email/triage/reset")
+            assert reset_resp.status_code == 200
+            reset_body = reset_resp.json()
+            assert reset_body["cleared_classifications"] == 2
+            assert reset_body["cleared_corrections"] == 1
+            assert reset_body["pending_emails"] == 2
+            assert reset_body["triage"]["active"] is False
+            assert reset_body["triage"]["rate_limited"] is False
+            assert reset_body["triage"]["run_classified"] == 0
+            assert reset_body["triage"]["run_total"] == 0
+            assert reset_body["triage"]["run_input_tokens"] == 0
+
+            conn_resp = await cli.get("/api/v1/email/connection")
+            assert conn_resp.status_code == 200
+            assert conn_resp.json()["status"] == "connected"
+
+            stats_after = (await cli.get("/api/v1/email/stats")).json()
+            assert stats_after["pending"] == 2
+            assert stats_after["classified"] == 0
+            assert stats_after["corrected"] == 0
+            assert stats_after["agreement"] is None
+            assert stats_after["done"] == 1
+            assert stats_after["total_input_tokens"] == 0
+            assert stats_after["estimated_usd"] == 0.0
+
+            emails_after = (
+                await cli.get("/api/v1/email/emails?include_handled=true&limit=10&offset=0")
+            ).json()["emails"]
+            assert len(emails_after) == 2
+            by_id_after = {row["id"]: row for row in emails_after}
+            assert by_id_after[m1_id]["is_read"] is True
+            assert by_id_after[m1_id]["is_handled"] is True
+            assert by_id_after[m1_id]["tray"] is None
+            assert by_id_after[m2_id]["tray"] is None
+            assert by_id_after[m2_id]["predicted_tray"] is None
+            assert by_id_after[m2_id]["corrected_tray"] is None
+            assert by_id_after[m2_id]["topic"] is None
+
+            # Re-running triage classifies all preserved emails cleanly from scratch.
+            restart_resp = await cli.post("/api/v1/email/triage/start")
+            assert restart_resp.status_code == 200
+            await drainer.wait_for_owner(DEFAULT_TEST_OWNER_ID)
+
+            retriaged_stats = (await cli.get("/api/v1/email/stats")).json()
+            assert retriaged_stats["pending"] == 0
+            assert retriaged_stats["classified"] == 2
+            assert retriaged_stats["corrected"] == 0
+            assert retriaged_stats["agreement"] == 1.0
+            assert retriaged_stats["done"] == 1
+
+
+@pytest.mark.asyncio
+async def test_triage_reset_stops_active_drainer_before_clearing_state() -> None:
+    email_repo = InMemoryEmailRepository()
+    gmail_client = FakeGmailClient()
+    started = asyncio.Event()
+
+    class _SlowClassifier:
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def classify(self, email: EmailTriageInput) -> TriageResult:
+            _ = email
+            started.set()
+            await asyncio.sleep(10.0)
+            return TriageResult(
+                tray="updates",
+                tray_probs={"updates": 1.0},
+                topic="general",
+                urgency=2,
+                is_personal=0.1,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=100,
+            )
+
+    from app.modules.email.ports import UpsertEmailData
+
+    await email_repo.upsert_emails(
+        owner_id=DEFAULT_TEST_OWNER_ID,
+        emails=[
+            UpsertEmailData(
+                gmail_message_id="inflight-1",
+                thread_id="inflight-t1",
+                from_name="Sender",
+                from_email="s@example.com",
+                from_domain="example.com",
+                subject="Notice",
+                snippet="Info",
+                body_clean="Info",
+                received_at=datetime.now(UTC),
+                has_unsubscribe=False,
+                is_reply_to_me=False,
+                gmail_is_unread=True,
+                synced_at=datetime.now(UTC),
+            )
+        ],
+    )
+
+    app = create_app(
+        settings=make_test_settings(
+            email_drain_burst=5,
+            email_drain_interval_seconds=300,
+            email_drain_concurrency=1,
+        ),
+        llm_settings=make_test_llm_settings(api_key=None),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        jev_settings=make_test_jev_settings(api_key=None),
+        email_settings=make_test_email_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=email_repo,
+        gmail_oauth_client=FakeGmailOAuthClient(),
+        gmail_client=gmail_client,
+        email_classifier=_SlowClassifier(),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_and_connect(cli)
+            start_resp = await cli.post("/api/v1/email/triage/start")
+            assert start_resp.status_code == 200
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            drainer = app.state.container.email_drainer
+            assert drainer is not None
+            assert drainer.has_active_tasks is True
+
+            reset_resp = await cli.post("/api/v1/email/triage/reset")
+            assert reset_resp.status_code == 200
+            assert drainer.has_active_tasks is False
+            assert reset_resp.json()["pending_emails"] == 1
+            assert reset_resp.json()["triage"]["active"] is False
+
+            await asyncio.sleep(0.02)
+            stats = (await cli.get("/api/v1/email/stats")).json()
+            assert stats["classified"] == 0
+            assert stats["pending"] == 1
+            assert stats["triage"]["active"] is False

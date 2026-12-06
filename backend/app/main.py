@@ -45,6 +45,7 @@ from app.modules.news.ports import (
     SourceUrlValidator,
 )
 from app.modules.news.router import router as news_router
+from app.workers.email_scheduler import EmailSyncScheduler
 from app.workers.news_scheduler import NewsSyncScheduler
 
 logger = logging.getLogger("omnibrief.main")
@@ -71,6 +72,7 @@ def create_app(
     gmail_oauth_client: GmailOAuthClient | None = None,
     gmail_client: GmailClient | None = None,
     email_classifier: EmailClassifier | None = None,
+    email_scheduler: EmailSyncScheduler | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -98,6 +100,7 @@ def create_app(
             gmail_oauth_client=gmail_oauth_client,
             gmail_client=gmail_client,
             email_classifier=email_classifier,
+            email_scheduler=email_scheduler,
         )
         app.state.container = container
         if container.db_manager is not None and news_repository is None:
@@ -119,11 +122,15 @@ def create_app(
                 )
         if container.news_scheduler is not None:
             container.news_scheduler.start()
+        if container.email_scheduler is not None:
+            container.email_scheduler.start()
         try:
             yield
         finally:
             if container.news_scheduler is not None:
                 await container.news_scheduler.stop()
+            if container.email_scheduler is not None:
+                await container.email_scheduler.stop()
             await container.email_service.shutdown()
             await container.news_service.shutdown()
             if container.browser_runner is not None:

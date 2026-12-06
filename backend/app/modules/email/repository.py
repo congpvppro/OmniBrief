@@ -47,6 +47,7 @@ from app.modules.email.ports import (
     EmailSummaryRecord,
     EmailSyncAcquisition,
     EmailSyncRunRecord,
+    EmailTriageResetRecord,
     EmailTriageStateRecord,
     TriageResult,
     UpsertEmailData,
@@ -881,14 +882,14 @@ class SqlEmailRepository:
                 .where(EmailModel.owner_id == owner_id)
             )
             if needle:
-                pattern = f"%{needle}%"
+                pattern = f"%{_escape_like(needle)}%"
                 stmt = stmt.where(
                     or_(
-                        EmailModel.subject.ilike(pattern),
-                        EmailModel.from_name.ilike(pattern),
-                        EmailModel.from_email.ilike(pattern),
-                        EmailModel.snippet.ilike(pattern),
-                        EmailModel.body_clean.ilike(pattern),
+                        EmailModel.subject.ilike(pattern, escape="\\"),
+                        EmailModel.from_name.ilike(pattern, escape="\\"),
+                        EmailModel.from_email.ilike(pattern, escape="\\"),
+                        EmailModel.snippet.ilike(pattern, escape="\\"),
+                        EmailModel.body_clean.ilike(pattern, escape="\\"),
                     )
                 )
             stmt = stmt.order_by(desc(EmailModel.received_at)).limit(bounded_limit)
@@ -912,7 +913,11 @@ class SqlEmailRepository:
                     EmailModel.owner_id == owner_id,
                     EmailModel.thread_id == thread_id,
                 )
-                .order_by(EmailModel.received_at.asc())
+                .order_by(
+                    EmailModel.received_at.asc(),
+                    EmailModel.synced_at.asc(),
+                    EmailModel.id.asc(),
+                )
             )
             rows = (await session.execute(stmt)).all()
             return await self._attach_feedback(session, owner_id=owner_id, rows=rows)
@@ -1154,6 +1159,76 @@ class SqlEmailRepository:
                 )
                 row = (await session.execute(stmt)).scalar_one()
                 return _to_triage_state_record(row)
+
+    async def reset_triage(self, *, owner_id: UUID) -> EmailTriageResetRecord:
+        now = datetime.now(UTC)
+        async with self._session_factory() as session:
+            async with session.begin():
+                owner_email_ids = select(EmailModel.id).where(EmailModel.owner_id == owner_id)
+                cls_res = await session.execute(
+                    delete(EmailClassificationModel).where(
+                        EmailClassificationModel.email_id.in_(owner_email_ids)
+                    )
+                )
+                fb_res = await session.execute(
+                    delete(EmailFeedbackModel).where(
+                        EmailFeedbackModel.owner_id == owner_id,
+                        EmailFeedbackModel.kind == "corrected_tray",
+                    )
+                )
+                state_stmt = (
+                    pg_insert(EmailTriageStateModel)
+                    .values(
+                        owner_id=owner_id,
+                        active=False,
+                        rate_limited=False,
+                        next_retry_at=None,
+                        last_tick_at=None,
+                        run_started_at=None,
+                        run_finished_at=None,
+                        run_classified=0,
+                        run_failed=0,
+                        run_total=0,
+                        run_input_tokens=0,
+                        last_error=None,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["owner_id"],
+                        set_={
+                            "active": False,
+                            "rate_limited": False,
+                            "next_retry_at": None,
+                            "last_tick_at": None,
+                            "run_started_at": None,
+                            "run_finished_at": None,
+                            "run_classified": 0,
+                            "run_failed": 0,
+                            "run_total": 0,
+                            "run_input_tokens": 0,
+                            "last_error": None,
+                            "updated_at": now,
+                        },
+                    )
+                    .returning(EmailTriageStateModel)
+                )
+                state_row = (await session.execute(state_stmt)).scalar_one()
+                pending_count = int(
+                    (
+                        await session.scalar(
+                            select(func.count(EmailModel.id)).where(EmailModel.owner_id == owner_id)
+                        )
+                    )
+                    or 0
+                )
+                cleared_cls = int(getattr(cls_res, "rowcount", 0) or 0)
+                cleared_fb = int(getattr(fb_res, "rowcount", 0) or 0)
+                return EmailTriageResetRecord(
+                    cleared_classifications=cleared_cls,
+                    cleared_corrections=cleared_fb,
+                    pending_emails=pending_count,
+                    triage=_to_triage_state_record(state_row),
+                )
 
     async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord:
         async with self._session_factory() as session:

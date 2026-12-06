@@ -51,6 +51,7 @@ from app.modules.email.ports import (
     EmailSummaryRecord,
     EmailSyncExecutionResult,
     EmailSyncRunRecord,
+    EmailTriageResetRecord,
     EmailTriageStateRecord,
     GmailClient,
     GmailHistoryPage,
@@ -492,6 +493,22 @@ class EmailService:
         if self._drainer is None:
             raise ClassifierNotConfiguredError("Email triage drainer is not configured.")
         return await self._drainer.start(owner_id=actor.user_id, wake_if_sleeping=True)
+
+    async def reset_triage(self, *, actor: ActorContext) -> EmailTriageResetRecord:
+        """Stop active triage drainer and clear classifications/corrections while keeping emails."""
+        if self._drainer is not None:
+            await self._drainer.stop_owner(actor.user_id)
+        result = await self._repository.reset_triage(owner_id=actor.user_id)
+        log_event(
+            logger,
+            logging.INFO,
+            "email_triage_reset",
+            owner_id=str(actor.user_id),
+            cleared_classifications=result.cleared_classifications,
+            cleared_corrections=result.cleared_corrections,
+            pending_emails=result.pending_emails,
+        )
+        return result
 
     async def get_stats(self, *, actor: ActorContext) -> EmailStatsRecord:
         """Return per-Tray counts, agreement %, token spend, and drainer state for Owner."""
