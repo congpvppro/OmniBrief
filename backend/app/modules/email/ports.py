@@ -163,6 +163,16 @@ class EmailTriageStateRecord:
 
 
 @dataclass(frozen=True)
+class EmailTriageResetRecord:
+    """Summary returned after resetting Triage results and drainer counters."""
+
+    cleared_classifications: int
+    cleared_corrections: int
+    pending_emails: int
+    triage: EmailTriageStateRecord
+
+
+@dataclass(frozen=True)
 class EmailStatsRecord:
     """Aggregated inbox Tray counts, agreement %, token spend, and drainer state."""
 
@@ -482,5 +492,7 @@ class EmailRepository(Protocol):
         *,
         state: EmailTriageStateRecord,
     ) -> EmailTriageStateRecord: ...
+
+    async def reset_triage(self, *, owner_id: UUID) -> EmailTriageResetRecord: ...
 
     async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord: ...

@@ -178,6 +178,17 @@ class EmailTriageDrainer:
             self._tasks.pop(owner_id, None)
             self._wake_events.pop(owner_id, None)
 
+    async def stop_owner(self, owner_id: UUID) -> None:
+        """Cancel and await any running drainer task for `owner_id` before state resets."""
+        task = self._tasks.get(owner_id)
+        if task is None:
+            self._wake_events.pop(owner_id, None)
+            return
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self._cleanup_task(owner_id, task)
+
     async def shutdown(self) -> None:
         """Cancel and await all running background drainer tasks cleanly."""
         tasks = [t for t in self._tasks.values() if not t.done()]
