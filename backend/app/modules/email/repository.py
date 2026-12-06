@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, desc, func, or_, select, text, update
+from sqlalchemy import Subquery, case, delete, desc, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,6 +24,8 @@ from app.modules.email.domain import (
     EmailSyncPhase,
     EmailSyncStatus,
     EmailSyncTriggerType,
+    EmailTrayFilter,
+    FeedbackKind,
     TopicName,
     TrayName,
     TriageProviderName,
@@ -60,6 +62,45 @@ def _email_sync_advisory_lock_key(owner_id: UUID) -> int:
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _latest_feedback_subqueries(owner_id: UUID) -> tuple[Subquery, Subquery]:
+    """Build DISTINCT ON subqueries resolving latest Tray correction and Handled status."""
+    latest_tray_sq = (
+        select(
+            EmailFeedbackModel.email_id.label("email_id"),
+            EmailFeedbackModel.value.label("corrected_tray"),
+        )
+        .where(
+            EmailFeedbackModel.owner_id == owner_id,
+            EmailFeedbackModel.kind == "corrected_tray",
+        )
+        .distinct(EmailFeedbackModel.email_id)
+        .order_by(
+            EmailFeedbackModel.email_id,
+            desc(EmailFeedbackModel.created_at),
+            desc(EmailFeedbackModel.id),
+        )
+        .subquery("latest_tray")
+    )
+    latest_handled_sq = (
+        select(
+            EmailFeedbackModel.email_id.label("email_id"),
+            EmailFeedbackModel.kind.label("handled_kind"),
+        )
+        .where(
+            EmailFeedbackModel.owner_id == owner_id,
+            EmailFeedbackModel.kind.in_(("handled", "unhandled")),
+        )
+        .distinct(EmailFeedbackModel.email_id)
+        .order_by(
+            EmailFeedbackModel.email_id,
+            desc(EmailFeedbackModel.created_at),
+            desc(EmailFeedbackModel.id),
+        )
+        .subquery("latest_handled")
+    )
+    return latest_tray_sq, latest_handled_sq
 
 
 def _to_connection_record(row: EmailConnectionModel) -> EmailConnectionRecord:
@@ -601,6 +642,10 @@ class SqlEmailRepository:
         self,
         *,
         owner_id: UUID,
+        tray: EmailTrayFilter | None = None,
+        topic: TopicName | None = None,
+        include_handled: bool = False,
+        handled_only: bool = False,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -609,8 +654,31 @@ class SqlEmailRepository:
         bounded_offset = max(0, offset)
         needle = query.strip() if query else ""
 
+        latest_tray_sq, latest_handled_sq = _latest_feedback_subqueries(owner_id)
+        effective_tray_expr = func.coalesce(
+            latest_tray_sq.c.corrected_tray, EmailClassificationModel.tray
+        )
+
         async with self._session_factory() as session:
             base_filters = [EmailModel.owner_id == owner_id]
+            if handled_only:
+                base_filters.append(latest_handled_sq.c.handled_kind == "handled")
+            elif not include_handled:
+                base_filters.append(
+                    or_(
+                        latest_handled_sq.c.handled_kind.is_(None),
+                        latest_handled_sq.c.handled_kind != "handled",
+                    )
+                )
+
+            if tray == "pending":
+                base_filters.append(effective_tray_expr.is_(None))
+            elif tray in TRAYS:
+                base_filters.append(effective_tray_expr == tray)
+
+            if topic is not None:
+                base_filters.append(EmailClassificationModel.topic == topic)
+
             if needle:
                 pattern = f"%{_escape_like(needle)}%"
                 base_filters.append(
@@ -623,23 +691,151 @@ class SqlEmailRepository:
                     )
                 )
 
-            total = int(
-                (await session.scalar(select(func.count(EmailModel.id)).where(*base_filters))) or 0
+            total_stmt = (
+                select(func.count(EmailModel.id))
+                .select_from(EmailModel)
+                .outerjoin(
+                    EmailClassificationModel,
+                    EmailClassificationModel.email_id == EmailModel.id,
+                )
+                .outerjoin(latest_tray_sq, latest_tray_sq.c.email_id == EmailModel.id)
+                .outerjoin(latest_handled_sq, latest_handled_sq.c.email_id == EmailModel.id)
+                .where(*base_filters)
             )
+            total = int((await session.scalar(total_stmt)) or 0)
+
+            order_clauses = (
+                (
+                    desc(
+                        case(
+                            (EmailClassificationModel.urgency >= 4, 1),
+                            else_=0,
+                        )
+                    ),
+                    desc(func.coalesce(EmailClassificationModel.urgency, 0)),
+                    desc(EmailModel.received_at),
+                    desc(EmailModel.synced_at),
+                )
+                if tray == "needs_reply"
+                else (desc(EmailModel.received_at), desc(EmailModel.synced_at))
+            )
+
             stmt = (
                 select(EmailModel, EmailClassificationModel)
                 .outerjoin(
                     EmailClassificationModel,
                     EmailClassificationModel.email_id == EmailModel.id,
                 )
+                .outerjoin(latest_tray_sq, latest_tray_sq.c.email_id == EmailModel.id)
+                .outerjoin(latest_handled_sq, latest_handled_sq.c.email_id == EmailModel.id)
                 .where(*base_filters)
-                .order_by(desc(EmailModel.received_at), desc(EmailModel.synced_at))
+                .order_by(*order_clauses)
                 .offset(bounded_offset)
                 .limit(bounded_limit)
             )
             rows = (await session.execute(stmt)).all()
             items = await self._attach_feedback(session, owner_id=owner_id, rows=rows)
             return items, total
+
+    async def set_email_read(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        is_read: bool,
+    ) -> EmailSummaryRecord | None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                updated_id = await session.scalar(
+                    update(EmailModel)
+                    .where(EmailModel.owner_id == owner_id, EmailModel.id == email_id)
+                    .values(is_read=is_read)
+                    .returning(EmailModel.id)
+                )
+                if updated_id is None:
+                    return None
+        return await self.get_email_by_id(owner_id=owner_id, email_id=email_id)
+
+    async def add_email_feedback(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        kind: FeedbackKind,
+        value: str | None,
+        created_at: datetime,
+    ) -> EmailSummaryRecord | None:
+        async with self._session_factory() as session:
+            async with session.begin():
+                owned_id = await session.scalar(
+                    select(EmailModel.id).where(
+                        EmailModel.id == email_id,
+                        EmailModel.owner_id == owner_id,
+                    )
+                )
+                if owned_id is None:
+                    return None
+                session.add(
+                    EmailFeedbackModel(
+                        email_id=email_id,
+                        owner_id=owner_id,
+                        kind=kind,
+                        value=value,
+                        created_at=created_at,
+                    )
+                )
+        return await self.get_email_by_id(owner_id=owner_id, email_id=email_id)
+
+    async def mark_tray_handled(
+        self,
+        *,
+        owner_id: UUID,
+        tray: TrayName,
+        created_at: datetime,
+    ) -> tuple[UUID, ...]:
+        latest_tray_sq, latest_handled_sq = _latest_feedback_subqueries(owner_id)
+        effective_tray_expr = func.coalesce(
+            latest_tray_sq.c.corrected_tray, EmailClassificationModel.tray
+        )
+        async with self._session_factory() as session:
+            async with session.begin():
+                email_ids = list(
+                    (
+                        await session.scalars(
+                            select(EmailModel.id)
+                            .select_from(EmailModel)
+                            .outerjoin(
+                                EmailClassificationModel,
+                                EmailClassificationModel.email_id == EmailModel.id,
+                            )
+                            .outerjoin(latest_tray_sq, latest_tray_sq.c.email_id == EmailModel.id)
+                            .outerjoin(
+                                latest_handled_sq,
+                                latest_handled_sq.c.email_id == EmailModel.id,
+                            )
+                            .where(
+                                EmailModel.owner_id == owner_id,
+                                effective_tray_expr == tray,
+                                or_(
+                                    latest_handled_sq.c.handled_kind.is_(None),
+                                    latest_handled_sq.c.handled_kind != "handled",
+                                ),
+                            )
+                            .order_by(desc(EmailModel.received_at))
+                        )
+                    ).all()
+                )
+                for eid in email_ids:
+                    session.add(
+                        EmailFeedbackModel(
+                            email_id=eid,
+                            owner_id=owner_id,
+                            kind="handled",
+                            value=None,
+                            created_at=created_at,
+                        )
+                    )
+                return tuple(email_ids)
 
     async def get_email_by_id(
         self,
@@ -760,7 +956,8 @@ class SqlEmailRepository:
             predicted_tray = (
                 cast(TrayName, classification.tray) if classification is not None else None
             )
-            effective_tray = latest_tray_by_email.get(email.id, predicted_tray)
+            corrected_tray = latest_tray_by_email.get(email.id)
+            effective_tray = corrected_tray if corrected_tray is not None else predicted_tray
             results.append(
                 EmailSummaryRecord(
                     id=email.id,
@@ -807,6 +1004,8 @@ class SqlEmailRepository:
                         if classification is not None
                         else None
                     ),
+                    predicted_tray=predicted_tray,
+                    corrected_tray=corrected_tray,
                 )
             )
         return results

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -15,13 +15,18 @@ from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.actor import ActorContext
 from app.main import create_app
-from app.modules.email.models import EmailModel, EmailSyncRunModel
+from app.modules.email.models import (
+    EmailClassificationModel,
+    EmailFeedbackModel,
+    EmailModel,
+    EmailSyncRunModel,
+)
 from app.modules.email.ports import GmailProfile
 from app.modules.email.public import EmailPublicFacade
 from tests.conftest import (
@@ -233,3 +238,106 @@ async def test_email_migrations_partial_index_and_connection_lifecycle_postgres(
             detail_resp = await cli.get(f"/api/v1/email/emails/{synced_id}")
             assert detail_resp.status_code == 200
             assert detail_resp.json()["body_clean"] == "Sanitized PG body"
+
+            # Verify read state, append-only feedback, agreement %, mark-all-handled, urgency.
+            read_resp = await cli.post(
+                f"/api/v1/email/emails/{synced_id}/read",
+                json={"is_read": True},
+            )
+            assert read_resp.status_code == 200
+            assert read_resp.json()["is_read"] is True
+
+            corr_resp = await cli.post(
+                f"/api/v1/email/emails/{synced_id}/feedback",
+                json={"kind": "corrected_tray", "value": "needs_reply"},
+            )
+            assert corr_resp.status_code == 200
+            assert corr_resp.json()["effective_tray"] == "needs_reply"
+            assert corr_resp.json()["predicted_tray"] == "updates"
+            assert corr_resp.json()["corrected_tray"] == "needs_reply"
+
+            async with db_manager.session_factory() as session:
+                cls_row = await session.scalar(
+                    select(EmailClassificationModel).where(
+                        EmailClassificationModel.email_id == synced_id
+                    )
+                )
+                assert cls_row is not None
+                assert cls_row.tray == "updates"
+                fb_rows = (
+                    await session.scalars(
+                        select(EmailFeedbackModel).where(EmailFeedbackModel.email_id == synced_id)
+                    )
+                ).all()
+                assert len(fb_rows) == 1
+                assert fb_rows[0].kind == "corrected_tray"
+                assert fb_rows[0].value == "needs_reply"
+
+            stats_corr = (await cli.get("/api/v1/email/stats")).json()
+            assert stats_corr["corrected"] == 1
+            assert stats_corr["agreement"] == 0.0
+            assert stats_corr["needs_reply"] == 1
+            assert stats_corr["updates"] == 0
+
+            # Seed an older urgency=5 needs_reply email to verify urgency ordering in PostgreSQL.
+            urgent_id = uuid4()
+            async with db_manager.session_factory() as session:
+                async with session.begin():
+                    session.add(
+                        EmailModel(
+                            id=urgent_id,
+                            owner_id=DEFAULT_TEST_OWNER_ID,
+                            gmail_message_id="pg-urgent-1",
+                            thread_id="pg-urgent-th-1",
+                            from_name="Recruiter",
+                            from_email="hr@pg.test",
+                            from_domain="pg.test",
+                            subject="PG Urgent Interview",
+                            snippet="Urgent",
+                            body_clean="Urgent",
+                            received_at=datetime.now(UTC) - timedelta(hours=2),
+                            has_unsubscribe=False,
+                            is_reply_to_me=True,
+                            gmail_is_unread=True,
+                            is_read=False,
+                            synced_at=datetime.now(UTC),
+                        )
+                    )
+                    session.add(
+                        EmailClassificationModel(
+                            email_id=urgent_id,
+                            tray="needs_reply",
+                            tray_probs_json={"needs_reply": 0.9, "updates": 0.1},
+                            topic="career",
+                            urgency=5,
+                            is_personal=0.95,
+                            low_confidence=False,
+                            is_calibrated=True,
+                            model="typesafe-ai/jev",
+                            provider="jev",
+                            input_tokens=150,
+                            classified_at=datetime.now(UTC),
+                        )
+                    )
+
+            nr_list = (await cli.get("/api/v1/email/emails?tray=needs_reply")).json()["emails"]
+            assert [item["gmail_message_id"] for item in nr_list] == ["pg-urgent-1", "pg-sync-1"]
+
+            batch_resp = await cli.post("/api/v1/email/trays/needs_reply/mark-all-handled")
+            assert batch_resp.status_code == 200
+            assert batch_resp.json()["count"] == 2
+            assert set(batch_resp.json()["email_ids"]) == {str(synced_id), str(urgent_id)}
+
+            done_resp = await cli.get("/api/v1/email/emails?handled_only=true")
+            assert done_resp.json()["total"] == 2
+
+            undo_resp = await cli.post(
+                f"/api/v1/email/emails/{urgent_id}/feedback",
+                json={"kind": "unhandled", "value": None},
+            )
+            assert undo_resp.status_code == 200
+            assert undo_resp.json()["is_handled"] is False
+            nr_restored = await cli.get("/api/v1/email/emails?tray=needs_reply")
+            assert [item["gmail_message_id"] for item in nr_restored.json()["emails"]] == [
+                "pg-urgent-1"
+            ]

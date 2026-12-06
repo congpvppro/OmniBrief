@@ -19,7 +19,7 @@ from pydantic import SecretStr
 from app.core.crypto import SecretBox
 from app.infrastructure.browser.playwright_runner import BrowserFetchResult
 from app.main import create_app
-from app.modules.email.domain import GMAIL_READONLY_SCOPE
+from app.modules.email.domain import GMAIL_READONLY_SCOPE, TopicName, TrayName
 from app.modules.email.errors import ClassifierRateLimitError
 from app.modules.email.ports import (
     EmailConnectionRecord,
@@ -28,6 +28,7 @@ from app.modules.email.ports import (
     EmailTriageStateRecord,
     GmailProfile,
     TriageResult,
+    UpsertEmailData,
 )
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
@@ -859,6 +860,7 @@ def build_e2e_app() -> object:
         email_repo.emails.clear()
         email_repo.classifications.clear()
         email_repo.corrected_trays.clear()
+        email_repo.feedback_events.clear()
         email_repo.triage_states.clear()
         email_repo.sync_runs.clear()
         email_repo.sync_run_ids.clear()
@@ -947,6 +949,7 @@ def build_e2e_app() -> object:
         email_repo.emails.clear()
         email_repo.classifications.clear()
         email_repo.corrected_trays.clear()
+        email_repo.feedback_events.clear()
         email_repo.triage_states.clear()
         e2e_classifier.fail_429_remaining = 0
         email_repo.connections[DEFAULT_TEST_OWNER_ID] = EmailConnectionRecord(
@@ -1050,6 +1053,289 @@ def build_e2e_app() -> object:
             updated_at=now,
         )
         return {"active": True, "run_classified": 1, "run_total": 3}
+
+    @test_router.post("/email/seed-tray-board")
+    async def seed_tray_board() -> dict[str, object]:
+        if app.state.container.email_drainer is not None:
+            await app.state.container.email_drainer.shutdown()
+        now = datetime.now(UTC)
+        email_repo.emails.clear()
+        email_repo.classifications.clear()
+        email_repo.corrected_trays.clear()
+        email_repo.feedback_events.clear()
+        email_repo.triage_states.clear()
+        email_repo.connections[DEFAULT_TEST_OWNER_ID] = EmailConnectionRecord(
+            id=uuid4(),
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            gmail_address="owner.inbox@gmail.com",
+            status="connected",
+            encrypted_tokens="e2e-encrypted",
+            scopes=GMAIL_READONLY_SCOPE,
+            last_history_id="2000",
+            last_synced_at=now,
+            last_error=None,
+            created_at=now,
+            updated_at=now,
+        )
+
+        board_specs: list[
+            tuple[
+                str,
+                str,
+                str,
+                str,
+                str,
+                str,
+                str,
+                datetime,
+                bool,
+                bool,
+                bool,
+                TrayName,
+                TopicName,
+                int,
+                float,
+                bool,
+                dict[str, float],
+            ]
+        ] = [
+            (
+                "e2e-tb-1",
+                "e2e-tb-th-1",
+                "Talent Team",
+                "talent@acme.ai",
+                "acme.ai",
+                "Staff Engineer Interview Loop",
+                "Are you free Thursday at 2pm UTC for the final loop?",
+                now - timedelta(minutes=40),
+                False,
+                True,
+                False,
+                "needs_reply",
+                "career",
+                5,
+                0.92,
+                False,
+                {
+                    "needs_reply": 0.84,
+                    "updates": 0.11,
+                    "promotional": 0.03,
+                    "sales": 0.01,
+                    "spam": 0.01,
+                },
+            ),
+            (
+                "e2e-tb-2",
+                "e2e-tb-th-2",
+                "Advisor",
+                "advisor@university.edu",
+                "university.edu",
+                "Thesis Checkpoint Deadline",
+                "Please upload your checkpoint slides before 5pm UTC.",
+                now - timedelta(minutes=25),
+                False,
+                False,
+                False,
+                "needs_reply",
+                "school",
+                4,
+                0.88,
+                True,
+                {
+                    "needs_reply": 0.52,
+                    "updates": 0.42,
+                    "promotional": 0.03,
+                    "sales": 0.02,
+                    "spam": 0.01,
+                },
+            ),
+            (
+                "e2e-tb-3",
+                "e2e-tb-th-3",
+                "Alex Rivera",
+                "alex@example.com",
+                "example.com",
+                "Quick Coffee Sync Follow-up",
+                "Let me know when works next week.",
+                now - timedelta(minutes=5),
+                False,
+                True,
+                False,
+                "needs_reply",
+                "general",
+                2,
+                0.78,
+                False,
+                {
+                    "needs_reply": 0.74,
+                    "updates": 0.20,
+                    "promotional": 0.03,
+                    "sales": 0.02,
+                    "spam": 0.01,
+                },
+            ),
+            (
+                "e2e-tb-4",
+                "e2e-tb-th-4",
+                "Bank Alerts",
+                "alerts@bank.example",
+                "bank.example",
+                "Monthly Bank Statement",
+                "Your November statement is ready for review.",
+                now - timedelta(minutes=10),
+                False,
+                False,
+                True,
+                "updates",
+                "finance",
+                2,
+                0.08,
+                False,
+                {
+                    "needs_reply": 0.06,
+                    "updates": 0.88,
+                    "promotional": 0.03,
+                    "sales": 0.02,
+                    "spam": 0.01,
+                },
+            ),
+            (
+                "e2e-tb-5",
+                "e2e-tb-th-5",
+                "Digest Bot",
+                "digest@newsletter.example",
+                "newsletter.example",
+                "Weekly AI Digest",
+                "Top open-source model releases this week.",
+                now - timedelta(minutes=15),
+                True,
+                False,
+                True,
+                "promotional",
+                "general",
+                1,
+                0.05,
+                False,
+                {
+                    "needs_reply": 0.03,
+                    "updates": 0.12,
+                    "promotional": 0.81,
+                    "sales": 0.03,
+                    "spam": 0.01,
+                },
+            ),
+            (
+                "e2e-tb-6",
+                "e2e-tb-th-6",
+                "Agency Outreach",
+                "sales@agency.invalid",
+                "agency.invalid",
+                "Cold Recruiter Agency Pitch",
+                "Can we schedule 15 minutes to discuss staffing?",
+                now - timedelta(minutes=20),
+                False,
+                False,
+                True,
+                "sales",
+                "career",
+                1,
+                0.12,
+                False,
+                {
+                    "needs_reply": 0.08,
+                    "updates": 0.07,
+                    "promotional": 0.10,
+                    "sales": 0.72,
+                    "spam": 0.03,
+                },
+            ),
+        ]
+
+        await email_repo.upsert_emails(
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            emails=[
+                UpsertEmailData(
+                    gmail_message_id=msg_id,
+                    thread_id=th_id,
+                    from_name=fn,
+                    from_email=fe,
+                    from_domain=fd,
+                    subject=subj,
+                    snippet=body,
+                    body_clean=body,
+                    received_at=ts,
+                    has_unsubscribe=unsub,
+                    is_reply_to_me=reply_me,
+                    gmail_is_unread=not is_read,
+                    synced_at=now,
+                )
+                for (
+                    msg_id,
+                    th_id,
+                    fn,
+                    fe,
+                    fd,
+                    subj,
+                    body,
+                    ts,
+                    unsub,
+                    reply_me,
+                    is_read,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                ) in board_specs
+            ],
+        )
+        by_msg = {rec.gmail_message_id: rec.id for rec in email_repo.emails.values()}
+        for (
+            msg_id,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            is_read,
+            tray,
+            topic,
+            urgency,
+            is_personal,
+            low_conf,
+            probs,
+        ) in board_specs:
+            eid = by_msg[msg_id]
+            if is_read:
+                await email_repo.set_email_read(
+                    owner_id=DEFAULT_TEST_OWNER_ID,
+                    email_id=eid,
+                    is_read=True,
+                )
+            await email_repo.save_email_classification(
+                owner_id=DEFAULT_TEST_OWNER_ID,
+                email_id=eid,
+                result=TriageResult(
+                    tray=tray,
+                    tray_probs=probs,
+                    topic=topic,
+                    urgency=urgency,
+                    is_personal=is_personal,
+                    low_confidence=low_conf,
+                    is_calibrated=True,
+                    model="typesafe-ai/jev",
+                    provider="jev",
+                    input_tokens=250,
+                ),
+                classified_at=now,
+            )
+
+        return {"seeded": len(board_specs)}
 
     @test_router.post("/start-background-sync")
     async def start_background_sync() -> dict[str, str]:

@@ -20,6 +20,10 @@ from app.modules.email.domain import (
     ConnectionStatus,
     EmailSyncMode,
     EmailSyncTriggerType,
+    EmailTrayFilter,
+    FeedbackKind,
+    TopicName,
+    TrayName,
     build_gmail_authorize_url,
     compute_pkce_challenge,
     generate_oauth_state,
@@ -394,16 +398,74 @@ class EmailService:
         self,
         *,
         actor: ActorContext,
+        tray: EmailTrayFilter | None = None,
+        topic: TopicName | None = None,
+        include_handled: bool = False,
+        handled_only: bool = False,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[EmailSummaryRecord], int]:
-        """List synced emails owned by the verified `ActorContext`, newest first."""
+        """List synced emails owned by the verified `ActorContext` with Tray/Topic filters."""
         return await self._repository.list_emails(
             owner_id=actor.user_id,
+            tray=tray,
+            topic=topic,
+            include_handled=include_handled,
+            handled_only=handled_only,
             query=query,
             limit=limit,
             offset=offset,
+        )
+
+    async def set_email_read(
+        self,
+        *,
+        actor: ActorContext,
+        email_id: UUID,
+        is_read: bool = True,
+    ) -> EmailSummaryRecord:
+        """Persist local `is_read` state for a verified Owner's Email."""
+        updated = await self._repository.set_email_read(
+            owner_id=actor.user_id,
+            email_id=email_id,
+            is_read=is_read,
+        )
+        if updated is None:
+            raise EmailNotFoundError("Requested email was not found.")
+        return updated
+
+    async def record_feedback(
+        self,
+        *,
+        actor: ActorContext,
+        email_id: UUID,
+        kind: FeedbackKind,
+        value: str | None = None,
+    ) -> EmailSummaryRecord:
+        """Append a Tray correction or Handled/Unhandled feedback event for an Email."""
+        updated = await self._repository.add_email_feedback(
+            owner_id=actor.user_id,
+            email_id=email_id,
+            kind=kind,
+            value=value,
+            created_at=datetime.now(UTC),
+        )
+        if updated is None:
+            raise EmailNotFoundError("Requested email was not found.")
+        return updated
+
+    async def mark_tray_handled(
+        self,
+        *,
+        actor: ActorContext,
+        tray: TrayName,
+    ) -> tuple[UUID, ...]:
+        """Mark all active Emails whose effective Tray matches `tray` as Handled."""
+        return await self._repository.mark_tray_handled(
+            owner_id=actor.user_id,
+            tray=tray,
+            created_at=datetime.now(UTC),
         )
 
     async def get_email_detail(

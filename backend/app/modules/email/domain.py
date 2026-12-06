@@ -26,6 +26,9 @@ TOPICS: tuple[str, ...] = ("career", "school", "finance", "general")
 
 ConnectionStatus = Literal["connected", "needs_reauth", "disconnected"]
 TrayName = Literal["needs_reply", "updates", "promotional", "sales", "spam"]
+EmailTrayFilter = Literal[
+    "needs_reply", "updates", "promotional", "sales", "spam", "pending", "all"
+]
 TopicName = Literal["career", "school", "finance", "general"]
 TriageProviderName = Literal["jev", "llm"]
 FeedbackKind = Literal["corrected_tray", "handled", "unhandled"]

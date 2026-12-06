@@ -14,6 +14,8 @@ from app.modules.email.domain import (
     EmailSyncPhase,
     EmailSyncStatus,
     EmailSyncTriggerType,
+    EmailTrayFilter,
+    FeedbackKind,
     TopicName,
     TrayName,
     TriageProviderName,
@@ -96,6 +98,8 @@ class EmailSummaryRecord:
     tray_probs: dict[str, float] | None = None
     classification_model: str | None = None
     classification_provider: TriageProviderName | None = None
+    predicted_tray: TrayName | None = None
+    corrected_tray: TrayName | None = None
 
 
 @dataclass(frozen=True)
@@ -396,10 +400,40 @@ class EmailRepository(Protocol):
         self,
         *,
         owner_id: UUID,
+        tray: EmailTrayFilter | None = None,
+        topic: TopicName | None = None,
+        include_handled: bool = False,
+        handled_only: bool = False,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[EmailSummaryRecord], int]: ...
+
+    async def set_email_read(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        is_read: bool,
+    ) -> EmailSummaryRecord | None: ...
+
+    async def add_email_feedback(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        kind: FeedbackKind,
+        value: str | None,
+        created_at: datetime,
+    ) -> EmailSummaryRecord | None: ...
+
+    async def mark_tray_handled(
+        self,
+        *,
+        owner_id: UUID,
+        tray: TrayName,
+        created_at: datetime,
+    ) -> tuple[UUID, ...]: ...
 
     async def get_email_by_id(
         self,

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from app.modules.email.domain import (
+    TRAYS,
     ConnectionStatus,
     EmailSyncMode,
     EmailSyncPhase,
     EmailSyncStatus,
     EmailSyncTriggerType,
+    FeedbackKind,
     TopicName,
     TrayName,
 )
@@ -107,6 +110,62 @@ class LatestEmailSyncRunEnvelope(BaseModel):
     run: EmailSyncRunResponse | None
 
 
+class _EmailItemFields(TypedDict):
+    id: UUID
+    gmail_message_id: str
+    thread_id: str
+    from_name: str
+    from_email: str
+    from_domain: str
+    subject: str
+    snippet: str
+    received_at: datetime
+    has_unsubscribe: bool
+    is_reply_to_me: bool
+    gmail_is_unread: bool
+    is_read: bool
+    tray: TrayName | None
+    effective_tray: TrayName | None
+    predicted_tray: TrayName | None
+    corrected_tray: TrayName | None
+    topic: TopicName | None
+    urgency: int | None
+    is_handled: bool
+    is_personal: float | None
+    low_confidence: bool
+    is_calibrated: bool | None
+    tray_probs: dict[str, float] | None
+
+
+def _email_item_fields(record: EmailSummaryRecord) -> _EmailItemFields:
+    return {
+        "id": record.id,
+        "gmail_message_id": record.gmail_message_id,
+        "thread_id": record.thread_id,
+        "from_name": record.from_name,
+        "from_email": record.from_email,
+        "from_domain": record.from_domain,
+        "subject": record.subject,
+        "snippet": record.snippet,
+        "received_at": record.received_at,
+        "has_unsubscribe": record.has_unsubscribe,
+        "is_reply_to_me": record.is_reply_to_me,
+        "gmail_is_unread": record.gmail_is_unread,
+        "is_read": record.is_read,
+        "tray": record.tray,
+        "effective_tray": record.tray,
+        "predicted_tray": record.predicted_tray,
+        "corrected_tray": record.corrected_tray,
+        "topic": record.topic,
+        "urgency": record.urgency,
+        "is_handled": record.is_handled,
+        "is_personal": record.is_personal,
+        "low_confidence": record.low_confidence,
+        "is_calibrated": record.is_calibrated,
+        "tray_probs": dict(record.tray_probs) if record.tray_probs is not None else None,
+    }
+
+
 class EmailItemResponse(BaseModel):
     """Email list row payload omitting full plain-text body."""
 
@@ -124,6 +183,9 @@ class EmailItemResponse(BaseModel):
     gmail_is_unread: bool
     is_read: bool
     tray: TrayName | None
+    effective_tray: TrayName | None = None
+    predicted_tray: TrayName | None = None
+    corrected_tray: TrayName | None = None
     topic: TopicName | None
     urgency: int | None
     is_handled: bool
@@ -134,29 +196,7 @@ class EmailItemResponse(BaseModel):
 
     @classmethod
     def from_record(cls, record: EmailSummaryRecord) -> EmailItemResponse:
-        return cls(
-            id=record.id,
-            gmail_message_id=record.gmail_message_id,
-            thread_id=record.thread_id,
-            from_name=record.from_name,
-            from_email=record.from_email,
-            from_domain=record.from_domain,
-            subject=record.subject,
-            snippet=record.snippet,
-            received_at=record.received_at,
-            has_unsubscribe=record.has_unsubscribe,
-            is_reply_to_me=record.is_reply_to_me,
-            gmail_is_unread=record.gmail_is_unread,
-            is_read=record.is_read,
-            tray=record.tray,
-            topic=record.topic,
-            urgency=record.urgency,
-            is_handled=record.is_handled,
-            is_personal=record.is_personal,
-            low_confidence=record.low_confidence,
-            is_calibrated=record.is_calibrated,
-            tray_probs=dict(record.tray_probs) if record.tray_probs is not None else None,
-        )
+        return cls(**_email_item_fields(record))
 
 
 class EmailDetailResponse(EmailItemResponse):
@@ -168,30 +208,43 @@ class EmailDetailResponse(EmailItemResponse):
     @classmethod
     def from_detail_record(cls, record: EmailSummaryRecord) -> EmailDetailResponse:
         return cls(
-            id=record.id,
-            gmail_message_id=record.gmail_message_id,
-            thread_id=record.thread_id,
-            from_name=record.from_name,
-            from_email=record.from_email,
-            from_domain=record.from_domain,
-            subject=record.subject,
-            snippet=record.snippet,
-            received_at=record.received_at,
-            has_unsubscribe=record.has_unsubscribe,
-            is_reply_to_me=record.is_reply_to_me,
-            gmail_is_unread=record.gmail_is_unread,
-            is_read=record.is_read,
-            tray=record.tray,
-            topic=record.topic,
-            urgency=record.urgency,
-            is_handled=record.is_handled,
-            is_personal=record.is_personal,
-            low_confidence=record.low_confidence,
-            is_calibrated=record.is_calibrated,
-            tray_probs=dict(record.tray_probs) if record.tray_probs is not None else None,
+            **_email_item_fields(record),
             body_clean=record.body_clean,
             synced_at=record.synced_at,
         )
+
+
+class EmailReadRequest(BaseModel):
+    """Request payload for updating local PostgreSQL `is_read` state."""
+
+    is_read: bool = True
+
+
+class EmailFeedbackRequest(BaseModel):
+    """Append-only Owner feedback payload for Tray corrections and Handled toggles."""
+
+    kind: FeedbackKind
+    value: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_kind_and_value(self) -> EmailFeedbackRequest:
+        if self.kind == "corrected_tray":
+            if self.value not in TRAYS:
+                raise ValueError(
+                    "value must be one of needs_reply, updates, promotional, sales, spam "
+                    "when kind is 'corrected_tray'."
+                )
+        elif self.value is not None:
+            raise ValueError("value must be null when kind is 'handled' or 'unhandled'.")
+        return self
+
+
+class MarkTrayHandledResponse(BaseModel):
+    """Response payload returning affected Email IDs so UI Undo is deterministic."""
+
+    tray: TrayName
+    count: int
+    email_ids: list[UUID]
 
 
 class EmailListResponse(BaseModel):

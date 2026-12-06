@@ -1,9 +1,29 @@
 export type EmailConnectionStatus = "connected" | "needs_reauth" | "disconnected";
 
+export type EmailTray = "needs_reply" | "updates" | "promotional" | "sales" | "spam";
+export type EmailTrayTab = "all" | EmailTray | "done";
+export type EmailTopic = "career" | "school" | "finance" | "general";
+export type EmailFeedbackKind = "corrected_tray" | "handled" | "unhandled";
+
 export type EmailSyncMode = "initial" | "new" | "older";
 export type EmailSyncTriggerType = "manual_initial" | "manual_new" | "manual_older" | "scheduled";
 export type EmailSyncStatus = "running" | "completed" | "failed";
 export type EmailSyncPhase = "listing" | "fetching" | "done";
+
+export const EMAIL_TRAY_LABELS: Record<EmailTray, string> = {
+  needs_reply: "Needs Reply",
+  updates: "Updates",
+  promotional: "Promotional",
+  sales: "Sales",
+  spam: "Spam",
+};
+
+export const EMAIL_TOPIC_LABELS: Record<EmailTopic, string> = {
+  career: "Career",
+  school: "School",
+  finance: "Finance",
+  general: "General",
+};
 
 export interface EmailConnection {
   status: EmailConnectionStatus;
@@ -54,6 +74,9 @@ export interface EmailItem {
   gmail_is_unread: boolean;
   is_read: boolean;
   tray: string | null;
+  effective_tray?: string | null;
+  predicted_tray?: string | null;
+  corrected_tray?: string | null;
   topic: string | null;
   urgency: number | null;
   is_handled: boolean;
@@ -105,4 +128,10 @@ export interface EmailStats {
   total_input_tokens: number;
   latest_sync_run: EmailSyncRun | null;
   triage: EmailTriageState;
+}
+
+export interface MarkTrayHandledResponse {
+  tray: EmailTray;
+  count: number;
+  email_ids: string[];
 }

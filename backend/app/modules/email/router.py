@@ -12,19 +12,28 @@ from app.bootstrap import get_email_service, get_gmail_oauth_settings, get_setti
 from app.core.actor import ActorContext
 from app.core.auth import get_verified_actor
 from app.core.config import GmailOAuthSettings, Settings
-from app.modules.email.domain import OAUTH_COOKIE_NAME, OAUTH_STATE_TTL_SECONDS
+from app.modules.email.domain import (
+    OAUTH_COOKIE_NAME,
+    OAUTH_STATE_TTL_SECONDS,
+    EmailTrayFilter,
+    TopicName,
+    TrayName,
+)
 from app.modules.email.schemas import (
     DisconnectGmailRequest,
     EmailConnectionResponse,
     EmailDetailResponse,
+    EmailFeedbackRequest,
     EmailItemResponse,
     EmailListResponse,
+    EmailReadRequest,
     EmailStatsResponse,
     EmailSyncRunEnvelope,
     EmailSyncRunResponse,
     EmailSyncTriggerRequest,
     EmailTriageStateResponse,
     LatestEmailSyncRunEnvelope,
+    MarkTrayHandledResponse,
     OAuthStartResponse,
 )
 from app.modules.email.service import EmailService
@@ -157,14 +166,24 @@ async def get_latest_email_sync(
 async def list_emails(
     actor: Annotated[ActorContext, Depends(get_verified_actor)],
     service: Annotated[EmailService, Depends(get_email_service)],
+    tray: Annotated[EmailTrayFilter | None, Query()] = None,
+    topic: Annotated[TopicName | None, Query()] = None,
+    include_handled: Annotated[bool, Query()] = False,
+    handled_only: Annotated[bool, Query()] = False,
     q: Annotated[str | None, Query(max_length=200)] = None,
+    query: Annotated[str | None, Query(max_length=200)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0, le=10000)] = 0,
 ) -> EmailListResponse:
-    """List synced Emails for the verified Owner ordered newest first."""
+    """List synced Emails for the verified Owner with Tray/Topic filters and urgency ordering."""
+    resolved_query = query if query is not None else q
     records, total = await service.list_emails(
         actor=actor,
-        query=q,
+        tray=tray,
+        topic=topic,
+        include_handled=include_handled,
+        handled_only=handled_only,
+        query=resolved_query,
         limit=limit,
         offset=offset,
     )
@@ -185,6 +204,47 @@ async def get_email_detail(
     """Return sanitized plain-text Email detail scoped strictly to the verified Owner."""
     record = await service.get_email_detail(actor=actor, email_id=email_id)
     return EmailDetailResponse.from_detail_record(record)
+
+
+@router.post("/emails/{email_id}/read", response_model=EmailItemResponse)
+async def mark_email_read(
+    email_id: UUID,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+    payload: Annotated[EmailReadRequest | None, Body()] = None,
+) -> EmailItemResponse:
+    """Persist local PostgreSQL `is_read` state for the verified Owner's Email."""
+    is_read = payload.is_read if payload is not None else True
+    record = await service.set_email_read(actor=actor, email_id=email_id, is_read=is_read)
+    return EmailItemResponse.from_record(record)
+
+
+@router.post("/emails/{email_id}/feedback", response_model=EmailItemResponse)
+async def post_email_feedback(
+    email_id: UUID,
+    payload: EmailFeedbackRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> EmailItemResponse:
+    """Append an Owner Tray correction or Handled/Unhandled feedback event."""
+    record = await service.record_feedback(
+        actor=actor,
+        email_id=email_id,
+        kind=payload.kind,
+        value=payload.value,
+    )
+    return EmailItemResponse.from_record(record)
+
+
+@router.post("/trays/{tray}/mark-all-handled", response_model=MarkTrayHandledResponse)
+async def mark_all_tray_handled(
+    tray: TrayName,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> MarkTrayHandledResponse:
+    """Mark all active Emails whose effective Tray matches `tray` as Handled."""
+    email_ids = await service.mark_tray_handled(actor=actor, tray=tray)
+    return MarkTrayHandledResponse(tray=tray, count=len(email_ids), email_ids=list(email_ids))
 
 
 @router.post("/triage/start", response_model=EmailTriageStateResponse)

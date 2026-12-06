@@ -7,19 +7,36 @@ import {
   Lock,
   Mail,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Unplug,
+  X,
 } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { EmailDisconnectModal } from "./EmailDisconnectModal";
+import { EmailFilterBar } from "./EmailFilterBar";
 import { EmailList } from "./EmailList";
 import { EmailReaderPane } from "./EmailReaderPane";
 import type { EmailConnection, EmailSyncRun } from "./types";
+import { EMAIL_TRAY_LABELS } from "./types";
 import { useEmailConnection } from "./useEmailConnection";
 import { useEmailInbox } from "./useEmailInbox";
 
 interface EmailWorkspaceProps {
   errorMessage?: string | null;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tagName = target.tagName.toLowerCase();
+  return (
+    tagName === "input" ||
+    tagName === "textarea" ||
+    tagName === "select" ||
+    target.isContentEditable
+  );
 }
 
 function getStatusBadge(connection: EmailConnection | null): {
@@ -100,13 +117,23 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
     limit,
     offset,
     setOffset,
+    activeTab,
+    setActiveTab,
+    activeTopic,
+    setActiveTopic,
+    searchQuery,
+    setSearchQuery,
+    resetFilters,
     latestRun,
     stats,
     isSyncing,
     isTriaging,
     isStartingTriage,
     isLoadingList,
+    isMutating,
     syncNotice,
+    undoToast,
+    dismissUndoToast,
     listError,
     selectedEmailId,
     selectedEmail,
@@ -117,6 +144,10 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
     retryDetail,
     triggerSync,
     startTriage,
+    correctTray,
+    toggleHandled,
+    markAllTrayDone,
+    undoLastHandled,
     reloadEmails,
   } = useEmailInbox({
     connectionStatus: connection?.status,
@@ -141,6 +172,63 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
     [disconnect],
   );
 
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent): void {
+      if (isDisconnectOpen || isEditableElement(event.target)) {
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (event.key === "Escape") {
+        if (selectedEmailId !== null) {
+          event.preventDefault();
+          selectEmail(null);
+        }
+        return;
+      }
+      if (emails.length === 0) {
+        return;
+      }
+      if (event.key === "j") {
+        event.preventDefault();
+        const currentIndex = emails.findIndex((item) => item.id === selectedEmailId);
+        const nextIndex =
+          currentIndex < 0 ? 0 : Math.min(currentIndex + 1, emails.length - 1);
+        const nextEmail = emails[nextIndex];
+        if (nextEmail) {
+          selectEmail(nextEmail.id);
+        }
+        return;
+      }
+      if (event.key === "k") {
+        event.preventDefault();
+        const currentIndex = emails.findIndex((item) => item.id === selectedEmailId);
+        const prevIndex = currentIndex < 0 ? 0 : Math.max(currentIndex - 1, 0);
+        const prevEmail = emails[prevIndex];
+        if (prevEmail) {
+          selectEmail(prevEmail.id);
+        }
+        return;
+      }
+      if (event.key === "e" && selectedEmail) {
+        event.preventDefault();
+        void toggleHandled(selectedEmail.id, !selectedEmail.is_handled);
+        return;
+      }
+      if (event.key === "o" && selectedEmail) {
+        event.preventDefault();
+        const url = `https://mail.google.com/mail/u/0/#inbox/${encodeURIComponent(
+          selectedEmail.thread_id,
+        )}`;
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [emails, isDisconnectOpen, selectEmail, selectedEmail, selectedEmailId, toggleHandled]);
+
   const badge = getStatusBadge(connection);
   const combinedError = connectionError ?? listError ?? errorMessage;
   const oauthConfigured = connection?.oauth_configured ?? true;
@@ -148,6 +236,11 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
   const isNeedsReauth = connection?.status === "needs_reauth";
   const pendingCount = stats?.pending ?? 0;
   const isRateLimited = Boolean(stats?.triage.rate_limited);
+  const totalSyncedCount = stats ? stats.classified + stats.pending : total;
+  const hasAnyEmails = totalSyncedCount > 0 || (stats?.done ?? 0) > 0 || total > 0;
+  const hasActiveFilters =
+    activeTab !== "all" || activeTopic !== null || searchQuery.trim().length > 0;
+  const showFilterBar = (isConnected || isNeedsReauth) && (hasAnyEmails || hasActiveFilters);
   const hasPrevPage = offset > 0;
   const hasNextPage = offset + emails.length < total;
 
@@ -180,7 +273,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {isConnected && total === 0 && (
+            {isConnected && !hasAnyEmails && (
               <button
                 type="button"
                 onClick={() => void triggerSync("initial")}
@@ -192,7 +285,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
               </button>
             )}
 
-            {isConnected && total > 0 && (
+            {isConnected && hasAnyEmails && (
               <>
                 <button
                   type="button"
@@ -245,6 +338,58 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             )}
           </div>
         </header>
+
+        {showFilterBar && (
+          <EmailFilterBar
+            activeTab={activeTab}
+            activeTopic={activeTopic}
+            searchQuery={searchQuery}
+            stats={stats}
+            activeCountInView={total}
+            isMutating={isMutating}
+            onSelectTab={setActiveTab}
+            onSelectTopic={setActiveTopic}
+            onChangeQuery={setSearchQuery}
+            onMarkAllDone={(tray) => void markAllTrayDone(tray)}
+          />
+        )}
+
+        {undoToast && (
+          <div className="px-6 pt-4">
+            <div
+              role="status"
+              data-testid="email-undo-toast"
+              className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                borderColor: "var(--accent)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <span>{undoToast.message}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isMutating}
+                  onClick={() => void undoLastHandled()}
+                  className="ob-btn ob-btn-secondary min-h-[32px] px-3 text-[13px]"
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  <span>Undo</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss notice"
+                  onClick={dismissUndoToast}
+                  className="p-1 rounded hover:opacity-80 cursor-pointer"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {isNeedsReauth && (
           <div className="px-6 pt-4">
@@ -521,6 +666,36 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
                 </div>
               )}
             </>
+          ) : (isConnected || isNeedsReauth) && emails.length === 0 && (hasAnyEmails || hasActiveFilters) ? (
+            <div
+              className="max-w-md w-full p-6 rounded-lg border space-y-3"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-hairline)",
+              }}
+            >
+              <h2 className="text-[17px] font-semibold m-0">
+                {activeTab === "done"
+                  ? "No done emails yet"
+                  : activeTab !== "all"
+                    ? `No emails in ${EMAIL_TRAY_LABELS[activeTab]}`
+                    : "No matching emails"}
+              </h2>
+              <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
+                {activeTab === "done"
+                  ? "Emails marked Done appear here for reference or Undo."
+                  : "All caught up in this view, or no emails match your active filters."}
+              </p>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+                >
+                  Show all active emails
+                </button>
+              )}
+            </div>
           ) : isConnected ? (
             <div
               className="max-w-lg w-full p-6 rounded-lg border space-y-4"
@@ -653,7 +828,10 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
         detail={selectedDetail}
         isLoadingDetail={isLoadingDetail}
         detailError={detailError}
+        isMutating={isMutating}
         onRetryDetail={retryDetail}
+        onCorrectTray={(emailId, tray) => void correctTray(emailId, tray)}
+        onToggleHandled={(emailId, handled) => void toggleHandled(emailId, handled)}
         onClose={() => selectEmail(null)}
       />
 

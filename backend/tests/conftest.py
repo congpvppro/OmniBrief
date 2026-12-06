@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from typing import cast
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,9 @@ from app.modules.email.domain import (
     ConnectionStatus,
     EmailSyncPhase,
     EmailSyncTriggerType,
+    EmailTrayFilter,
+    FeedbackKind,
+    TopicName,
     TrayName,
     compute_agreement_ratio,
     estimate_triage_cost_usd,
@@ -753,6 +757,7 @@ class InMemoryEmailRepository:
         self.emails: dict[UUID, EmailSummaryRecord] = {}
         self.classifications: dict[UUID, TriageResult] = {}
         self.corrected_trays: dict[UUID, TrayName] = {}
+        self.feedback_events: list[dict[str, object]] = []
         self.triage_states: dict[UUID, EmailTriageStateRecord] = {}
         self.sync_runs: list[EmailSyncRunRecord] = []
         self.sync_run_ids: dict[UUID, list[UUID]] = {}
@@ -851,6 +856,9 @@ class InMemoryEmailRepository:
                 self.emails.pop(eid, None)
                 self.classifications.pop(eid, None)
                 self.corrected_trays.pop(eid, None)
+            self.feedback_events = [
+                ev for ev in self.feedback_events if ev.get("owner_id") != owner_id
+            ]
             self.triage_states.pop(owner_id, None)
             self.sync_runs = [r for r in self.sync_runs if r.owner_id != owner_id]
             self.sync_run_ids.pop(owner_id, None)
@@ -1072,28 +1080,130 @@ class InMemoryEmailRepository:
         self,
         *,
         owner_id: UUID,
+        tray: EmailTrayFilter | None = None,
+        topic: TopicName | None = None,
+        include_handled: bool = False,
+        handled_only: bool = False,
         query: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[EmailSummaryRecord], int]:
         needle = query.strip().lower() if query else ""
-        matches = [
-            item
-            for item in self.emails.values()
-            if item.owner_id == owner_id
-            and (
-                not needle
-                or needle in item.subject.lower()
+        matches: list[EmailSummaryRecord] = []
+        for item in self.emails.values():
+            if item.owner_id != owner_id:
+                continue
+            if handled_only and not item.is_handled:
+                continue
+            if not handled_only and not include_handled and item.is_handled:
+                continue
+            if tray == "pending" and item.tray is not None:
+                continue
+            if tray in TRAYS and item.tray != tray:
+                continue
+            if topic is not None and item.topic != topic:
+                continue
+            if needle and not (
+                needle in item.subject.lower()
                 or needle in item.from_name.lower()
                 or needle in item.from_email.lower()
                 or needle in item.snippet.lower()
                 or needle in item.body_clean.lower()
+            ):
+                continue
+            matches.append(item)
+
+        if tray == "needs_reply":
+            matches.sort(
+                key=lambda item: (
+                    1 if (item.urgency or 0) >= 4 else 0,
+                    item.urgency or 0,
+                    item.received_at,
+                ),
+                reverse=True,
             )
-        ]
-        matches.sort(key=lambda item: item.received_at, reverse=True)
+        else:
+            matches.sort(key=lambda item: item.received_at, reverse=True)
         bounded_limit = max(1, min(limit, 100))
         bounded_offset = max(0, offset)
         return matches[bounded_offset : bounded_offset + bounded_limit], len(matches)
+
+    async def set_email_read(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        is_read: bool,
+    ) -> EmailSummaryRecord | None:
+        existing = self.emails.get(email_id)
+        if existing is None or existing.owner_id != owner_id:
+            return None
+        updated = replace(existing, is_read=is_read)
+        self.emails[email_id] = updated
+        return updated
+
+    async def add_email_feedback(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        kind: FeedbackKind,
+        value: str | None,
+        created_at: datetime,
+    ) -> EmailSummaryRecord | None:
+        existing = self.emails.get(email_id)
+        if existing is None or existing.owner_id != owner_id:
+            return None
+        self.feedback_events.append(
+            {
+                "owner_id": owner_id,
+                "email_id": email_id,
+                "kind": kind,
+                "value": value,
+                "created_at": created_at,
+            }
+        )
+        if kind == "corrected_tray" and value in TRAYS:
+            corrected = cast(TrayName, value)
+            self.corrected_trays[email_id] = corrected
+            updated = replace(existing, tray=corrected, corrected_tray=corrected)
+        elif kind == "handled":
+            updated = replace(existing, is_handled=True)
+        else:
+            updated = replace(existing, is_handled=False)
+        self.emails[email_id] = updated
+        return updated
+
+    async def mark_tray_handled(
+        self,
+        *,
+        owner_id: UUID,
+        tray: TrayName,
+        created_at: datetime,
+    ) -> tuple[UUID, ...]:
+        affected: list[UUID] = []
+        candidates = sorted(
+            (
+                item
+                for item in self.emails.values()
+                if item.owner_id == owner_id and not item.is_handled and item.tray == tray
+            ),
+            key=lambda item: item.received_at,
+            reverse=True,
+        )
+        for item in candidates:
+            self.feedback_events.append(
+                {
+                    "owner_id": owner_id,
+                    "email_id": item.id,
+                    "kind": "handled",
+                    "value": None,
+                    "created_at": created_at,
+                }
+            )
+            self.emails[item.id] = replace(item, is_handled=True)
+            affected.append(item.id)
+        return tuple(affected)
 
     async def get_email_by_id(
         self,
@@ -1178,10 +1288,13 @@ class InMemoryEmailRepository:
         if existing is None or existing.owner_id != owner_id:
             raise EmailNotFoundError("Requested email was not found.")
         self.classifications[email_id] = result
-        effective_tray = self.corrected_trays.get(email_id, result.tray)
+        corrected = self.corrected_trays.get(email_id)
+        effective_tray = corrected if corrected is not None else result.tray
         self.emails[email_id] = replace(
             existing,
             tray=effective_tray,
+            predicted_tray=result.tray,
+            corrected_tray=corrected,
             topic=result.topic,
             urgency=result.urgency,
             is_personal=result.is_personal,

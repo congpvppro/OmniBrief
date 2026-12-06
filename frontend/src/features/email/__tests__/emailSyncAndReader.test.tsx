@@ -172,6 +172,9 @@ describe("Phase 2 Email Sync Triggers, List & Plain-Text Reader Pane", () => {
           },
         });
       }
+      if (url.endsWith(`/api/v1/email/emails/${emailRows[1].id}/read`)) {
+        return jsonResponse({ ...emailRows[1], is_read: true });
+      }
       if (url.endsWith(`/api/v1/email/emails/${emailRows[1].id}`)) {
         return jsonResponse({
           ...emailRows[1],
