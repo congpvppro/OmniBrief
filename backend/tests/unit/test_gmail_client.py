@@ -177,3 +177,106 @@ async def test_http_gmail_client_raises_on_expired_history_404_401_and_exhausted
 
         with pytest.raises(GmailApiError):
             await client.get_message(access_token="tok", message_id="m1")
+
+
+@pytest.mark.asyncio
+async def test_http_gmail_client_bounded_exponential_backoff_with_jitter_and_retry_after() -> None:
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503)
+        if attempts == 2:
+            raise httpx.ConnectError("transient transport failure")
+        if attempts == 3:
+            return httpx.Response(503)
+        if attempts == 4:
+            return httpx.Response(429, headers={"Retry-After": "1.25"})
+        return httpx.Response(200, json={"emailAddress": "owner@gmail.com", "historyId": "20"})
+
+    timer = _FakeClockAndSleeper()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = HttpGmailClient(
+            http_client=http_client,
+            rate_per_min=60_000,
+            max_retries=4,
+            base_backoff_seconds=1.0,
+            max_backoff_seconds=3.0,
+            sleeper=timer.sleeper,
+            clock=timer.clock,
+        )
+        profile = await client.get_profile(access_token="tok")
+        assert profile.history_id == "20"
+
+    retry_sleeps = [s for s in timer.sleeps if s >= 0.1]
+    assert len(retry_sleeps) == 4
+    assert 0.5 <= retry_sleeps[0] <= 1.0
+    assert 1.0 <= retry_sleeps[1] <= 2.0
+    assert 1.5 <= retry_sleeps[2] <= 3.0
+    assert retry_sleeps[3] == pytest.approx(1.25)
+
+    # Verify deterministic jitter_fn injection applies exact multiplier within cap.
+    attempts = 0
+    timer_det = _FakeClockAndSleeper()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = HttpGmailClient(
+            http_client=http_client,
+            rate_per_min=60_000,
+            max_retries=4,
+            base_backoff_seconds=1.0,
+            max_backoff_seconds=3.0,
+            sleeper=timer_det.sleeper,
+            clock=timer_det.clock,
+            jitter_fn=lambda low, _high: low,
+        )
+        await client.get_profile(access_token="tok")
+
+    det_sleeps = [s for s in timer_det.sleeps if s >= 0.1]
+    assert det_sleeps == [
+        pytest.approx(0.5),
+        pytest.approx(1.0),
+        pytest.approx(1.5),
+        pytest.approx(1.25),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_http_gmail_client_sent_threads_paginates_past_five_pages_and_stops_early() -> None:
+    pages_requested: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page_token = request.url.params.get("pageToken")
+        pages_requested.append(page_token)
+        page_num = int(page_token.removeprefix("p")) if page_token else 1
+        next_token = f"p{page_num + 1}" if page_num < 8 else None
+        payload: dict[str, object] = {
+            "threads": [{"id": f"t-page{page_num}"}],
+        }
+        if next_token is not None:
+            payload["nextPageToken"] = next_token
+        return httpx.Response(200, json=payload)
+
+    timer = _FakeClockAndSleeper()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = HttpGmailClient(
+            http_client=http_client,
+            rate_per_min=60_000,
+            sleeper=timer.sleeper,
+            clock=timer.clock,
+        )
+        found_page7 = await client.list_sent_thread_ids(
+            access_token="tok",
+            target_thread_ids=["t-page7"],
+        )
+        assert found_page7 == {"t-page7"}
+        assert len(pages_requested) == 7
+
+        pages_requested.clear()
+        found_early = await client.list_sent_thread_ids(
+            access_token="tok",
+            target_thread_ids=["t-page2"],
+        )
+        assert found_early == {"t-page2"}
+        assert len(pages_requested) == 2

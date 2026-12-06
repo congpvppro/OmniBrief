@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import random
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from time import monotonic
 
 import httpx
@@ -19,6 +20,7 @@ from app.modules.email.ports import (
     GmailProfile,
 )
 
+_MAX_SENT_THREAD_PAGES = 50
 _QUOTA_ERROR_REASONS = frozenset(
     {
         "ratelimitexceeded",
@@ -80,6 +82,7 @@ class HttpGmailClient:
         max_backoff_seconds: float = 8.0,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = monotonic,
+        jitter_fn: Callable[[float, float], float] = random.uniform,
     ) -> None:
         self._http_client = http_client
         self._base_url = base_url.rstrip("/")
@@ -91,6 +94,7 @@ class HttpGmailClient:
         self._max_backoff_seconds = max_backoff_seconds
         self._sleeper = sleeper
         self._clock = clock
+        self._jitter_fn = jitter_fn
         self._last_request_at: float | None = None
 
     @property
@@ -116,6 +120,16 @@ class HttpGmailClient:
     def _halve_pace(self) -> None:
         self._effective_rate_per_min = max(1, self._effective_rate_per_min // 2)
 
+    def _backoff_seconds(self, attempt: int) -> float:
+        capped = float(
+            min(
+                self._max_backoff_seconds,
+                self._base_backoff_seconds * (2**attempt),
+            )
+        )
+        factor = max(0.5, min(1.0, float(self._jitter_fn(0.5, 1.0))))
+        return float(capped * factor)
+
     async def _get_json(
         self,
         *,
@@ -139,11 +153,7 @@ class HttpGmailClient:
             except httpx.TransportError as exc:
                 if attempt >= self._max_retries:
                     raise GmailApiError("Unable to reach Gmail API after retries.") from exc
-                delay = min(
-                    self._max_backoff_seconds,
-                    self._base_backoff_seconds * (2**attempt),
-                )
-                await self._sleeper(delay)
+                await self._sleeper(self._backoff_seconds(attempt))
                 continue
 
             if response.status_code == 401:
@@ -166,14 +176,7 @@ class HttpGmailClient:
                     if is_throttled
                     else None
                 )
-                delay = (
-                    retry_after
-                    if retry_after is not None
-                    else min(
-                        self._max_backoff_seconds,
-                        self._base_backoff_seconds * (2**attempt),
-                    )
-                )
+                delay = retry_after if retry_after is not None else self._backoff_seconds(attempt)
                 await self._sleeper(delay)
                 continue
 
@@ -249,16 +252,18 @@ class HttpGmailClient:
         self,
         *,
         access_token: str,
-        thread_ids: Sequence[str] | None = None,
+        target_thread_ids: Collection[str] | None = None,
+        thread_ids: Collection[str] | None = None,
     ) -> set[str]:
         """Call `users.threads.list(q='in:sent')` to identify threads the Owner replied to."""
-        target_ids = {tid for tid in (thread_ids or ()) if tid}
-        if thread_ids is not None and not target_ids:
+        raw_targets = target_thread_ids if target_thread_ids is not None else thread_ids
+        target_ids = {tid for tid in (raw_targets or ()) if tid}
+        if raw_targets is not None and not target_ids:
             return set()
 
         sent_ids: set[str] = set()
         page_token: str | None = None
-        for _ in range(5):
+        for _ in range(_MAX_SENT_THREAD_PAGES):
             params: dict[str, str | int] = {"q": "in:sent", "maxResults": 500}
             if page_token:
                 params["pageToken"] = page_token
@@ -272,17 +277,15 @@ class HttpGmailClient:
                 for item in raw_threads:
                     if isinstance(item, Mapping):
                         tid = item.get("id")
-                        if isinstance(tid, str) and tid:
+                        if isinstance(tid, str) and tid and (not target_ids or tid in target_ids):
                             sent_ids.add(tid)
-            if target_ids and target_ids.issubset(sent_ids):
+            if target_ids and len(sent_ids) >= len(target_ids):
                 break
             next_token = payload.get("nextPageToken")
             if not isinstance(next_token, str) or not next_token:
                 break
             page_token = next_token
 
-        if target_ids:
-            return sent_ids.intersection(target_ids)
         return sent_ids
 
     async def list_history(

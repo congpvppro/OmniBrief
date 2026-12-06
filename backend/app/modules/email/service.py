@@ -142,6 +142,14 @@ class EmailService:
         self._drainer = drainer
         self._state_codec = OAuthStateCookieCodec(secret_box)
         self._background_sync_tasks: set[asyncio.Task[None]] = set()
+        self._refresh_locks: dict[UUID, asyncio.Lock] = {}
+
+    def _get_refresh_lock(self, owner_id: UUID) -> asyncio.Lock:
+        lock = self._refresh_locks.get(owner_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._refresh_locks[owner_id] = lock
+        return lock
 
     def _to_connection_view(self, record: EmailConnectionRecord | None) -> EmailConnectionView:
         if record is None:
@@ -259,11 +267,8 @@ class EmailService:
         )
         return self._to_connection_view(saved)
 
-    async def get_valid_access_token(
-        self, *, actor: ActorContext, force_refresh: bool = False
-    ) -> str:
-        """Return a valid Gmail access token, refreshing or transitioning to `needs_reauth`."""
-        record = await self._repository.get_connection(owner_id=actor.user_id)
+    async def _load_connection_bundle(self, *, owner_id: UUID) -> OAuthTokenBundle:
+        record = await self._repository.get_connection(owner_id=owner_id)
         if record is None or record.status == "disconnected" or not record.encrypted_tokens:
             raise GmailNotConnectedError("Gmail account is not connected.")
         if record.status == "needs_reauth":
@@ -271,21 +276,53 @@ class EmailService:
                 record.last_error
                 or "Gmail authorization expired or was revoked. Reconnect Gmail to resume sync."
             )
-
         try:
-            bundle = _deserialize_token_bundle(
-                self._secret_box.decrypt_json(record.encrypted_tokens)
-            )
+            return _deserialize_token_bundle(self._secret_box.decrypt_json(record.encrypted_tokens))
         except CredentialDecryptionError as exc:
             msg = "Stored Gmail credentials could not be decrypted. Reconnect Gmail."
             await self._repository.update_connection_status(
-                owner_id=actor.user_id,
+                owner_id=owner_id,
                 status="needs_reauth",
                 last_error=msg,
             )
             raise GmailReauthRequiredError(msg) from exc
 
+    async def get_valid_access_token(
+        self,
+        *,
+        actor: ActorContext,
+        force_refresh: bool = False,
+        failed_access_token: str | None = None,
+    ) -> str:
+        """Return a valid Gmail access token, refreshing or transitioning to `needs_reauth`."""
+        bundle = await self._load_connection_bundle(owner_id=actor.user_id)
         if not force_refresh and _is_token_fresh(bundle.expires_at_iso):
+            return bundle.access_token
+
+        async with self._get_refresh_lock(actor.user_id):
+            return await self._refresh_connection_tokens(
+                actor=actor,
+                force_refresh=force_refresh,
+                failed_access_token=failed_access_token,
+            )
+
+    async def _refresh_connection_tokens(
+        self,
+        *,
+        actor: ActorContext,
+        force_refresh: bool,
+        failed_access_token: str | None,
+    ) -> str:
+        # Re-read inside the per-owner lock so concurrent callers reuse newly refreshed tokens.
+        bundle = await self._load_connection_bundle(owner_id=actor.user_id)
+        if not force_refresh and _is_token_fresh(bundle.expires_at_iso):
+            return bundle.access_token
+        if (
+            force_refresh
+            and failed_access_token is not None
+            and bundle.access_token != failed_access_token
+            and _is_token_fresh(bundle.expires_at_iso)
+        ):
             return bundle.access_token
 
         if not bundle.refresh_token:
@@ -340,6 +377,9 @@ class EmailService:
         purge_data: bool = False,
     ) -> EmailConnectionView:
         """Revoke/clear stored Gmail tokens and optionally purge local email data."""
+        if self._drainer is not None:
+            await self._drainer.stop_owner(actor.user_id)
+
         record = await self._repository.get_connection(owner_id=actor.user_id)
         if record is not None and record.encrypted_tokens:
             try:
@@ -388,11 +428,13 @@ class EmailService:
         *,
         actor: ActorContext,
         thread_id: str,
+        limit: int = 500,
     ) -> list[EmailSummaryRecord]:
         """Return ordered emails in a thread owned by the verified `ActorContext`."""
         return await self._repository.get_email_thread(
             owner_id=actor.user_id,
             thread_id=thread_id,
+            limit=limit,
         )
 
     async def list_emails(
@@ -624,25 +666,10 @@ class EmailService:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._background_sync_tasks.clear()
 
-    async def _call_gmail_with_refresh(
-        self,
-        *,
-        actor: ActorContext,
-        token_holder: list[str],
-        fn: Callable[[str], Awaitable[_T]],
-    ) -> _T:
-        try:
-            return await fn(token_holder[0])
-        except GmailUnauthorizedError:
-            fresh_token = await self.get_valid_access_token(actor=actor, force_refresh=True)
-            token_holder[0] = fresh_token
-            return await fn(fresh_token)
-
     async def _collect_inbox_message_ids(
         self,
         *,
-        actor: ActorContext,
-        token_holder: list[str],
+        runner: _SyncGmailRunner,
         query: str,
         limit: int,
     ) -> list[str]:
@@ -670,11 +697,7 @@ class EmailService:
                     page_token=pt,
                 )
 
-            page = await self._call_gmail_with_refresh(
-                actor=actor,
-                token_holder=token_holder,
-                fn=_fetch_page,
-            )
+            page = await runner.call(_fetch_page)
             for msg_id in page.message_ids:
                 if msg_id not in seen:
                     seen.add(msg_id)
@@ -690,8 +713,7 @@ class EmailService:
     async def _collect_history_message_ids(
         self,
         *,
-        actor: ActorContext,
-        token_holder: list[str],
+        runner: _SyncGmailRunner,
         start_history_id: str,
     ) -> tuple[list[str], str | None]:
         assert self._gmail_client is not None
@@ -716,11 +738,7 @@ class EmailService:
                     page_token=pt,
                 )
 
-            page = await self._call_gmail_with_refresh(
-                actor=actor,
-                token_holder=token_holder,
-                fn=_fetch_history_page,
-            )
+            page = await runner.call(_fetch_history_page)
             if page.latest_history_id:
                 latest_history_id = page.latest_history_id
             for msg_id in page.added_message_ids:
@@ -754,7 +772,7 @@ class EmailService:
         snippet_max_chars = (
             self._settings.email_snippet_max_chars if self._settings is not None else 2000
         )
-        token_holder = [initial_access_token]
+        runner = _SyncGmailRunner(self, actor, initial_access_token)
         fetched_count = 0
         total_count = 0
 
@@ -764,16 +782,11 @@ class EmailService:
             profile_email: str | None = None
 
             if mode == "initial":
-                profile = await self._call_gmail_with_refresh(
-                    actor=actor,
-                    token_holder=token_holder,
-                    fn=lambda tok: gmail_client.get_profile(access_token=tok),
-                )
+                profile = await runner.call(lambda tok: gmail_client.get_profile(access_token=tok))
                 profile_email = profile.email_address
                 next_history_id = profile.history_id
                 message_ids = await self._collect_inbox_message_ids(
-                    actor=actor,
-                    token_holder=token_holder,
+                    runner=runner,
                     query="in:inbox",
                     limit=sync_limit,
                 )
@@ -782,8 +795,7 @@ class EmailService:
                 if last_history_id:
                     try:
                         message_ids, next_history_id = await self._collect_history_message_ids(
-                            actor=actor,
-                            token_holder=token_holder,
+                            runner=runner,
                             start_history_id=last_history_id,
                         )
                     except GmailHistoryExpiredError:
@@ -794,30 +806,24 @@ class EmailService:
                             owner_id=str(actor.user_id),
                             stale_history_id=last_history_id,
                         )
-                        profile = await self._call_gmail_with_refresh(
-                            actor=actor,
-                            token_holder=token_holder,
-                            fn=lambda tok: gmail_client.get_profile(access_token=tok),
+                        profile = await runner.call(
+                            lambda tok: gmail_client.get_profile(access_token=tok)
                         )
                         profile_email = profile.email_address
                         next_history_id = profile.history_id
                         message_ids = await self._collect_inbox_message_ids(
-                            actor=actor,
-                            token_holder=token_holder,
+                            runner=runner,
                             query="in:inbox",
                             limit=sync_limit,
                         )
                 else:
-                    profile = await self._call_gmail_with_refresh(
-                        actor=actor,
-                        token_holder=token_holder,
-                        fn=lambda tok: gmail_client.get_profile(access_token=tok),
+                    profile = await runner.call(
+                        lambda tok: gmail_client.get_profile(access_token=tok)
                     )
                     profile_email = profile.email_address
                     next_history_id = profile.history_id
                     message_ids = await self._collect_inbox_message_ids(
-                        actor=actor,
-                        token_holder=token_holder,
+                        runner=runner,
                         query="in:inbox",
                         limit=sync_limit,
                     )
@@ -829,16 +835,13 @@ class EmailService:
                     else "in:inbox"
                 )
                 message_ids = await self._collect_inbox_message_ids(
-                    actor=actor,
-                    token_holder=token_holder,
+                    runner=runner,
                     query=query,
                     limit=fetch_more_limit,
                 )
                 if connection is not None and not connection.last_history_id:
-                    profile = await self._call_gmail_with_refresh(
-                        actor=actor,
-                        token_holder=token_holder,
-                        fn=lambda tok: gmail_client.get_profile(access_token=tok),
+                    profile = await runner.call(
+                        lambda tok: gmail_client.get_profile(access_token=tok)
                     )
                     profile_email = profile.email_address
                     next_history_id = profile.history_id
@@ -867,32 +870,24 @@ class EmailService:
                             message_id=mid,
                         )
 
-                    raw_msg = await self._call_gmail_with_refresh(
-                        actor=actor,
-                        token_holder=token_holder,
-                        fn=_fetch_message,
-                    )
+                    raw_msg = await runner.call(_fetch_message)
                     parsed_batch.append(
                         parse_gmail_message(raw_msg, snippet_max_chars=snippet_max_chars)
                     )
 
-                batch_threads = list({item.thread_id for item in parsed_batch if item.thread_id})
+                batch_threads = {item.thread_id for item in parsed_batch if item.thread_id}
 
                 async def _fetch_sent(
                     tok: str,
                     *,
-                    tids: list[str] = batch_threads,
+                    tids: set[str] = batch_threads,
                 ) -> set[str]:
                     return await gmail_client.list_sent_thread_ids(
                         access_token=tok,
-                        thread_ids=tids,
+                        target_thread_ids=tids,
                     )
 
-                sent_threads = await self._call_gmail_with_refresh(
-                    actor=actor,
-                    token_holder=token_holder,
-                    fn=_fetch_sent,
-                )
+                sent_threads = await runner.call(_fetch_sent)
 
                 synced_at = datetime.now(UTC)
                 upsert_rows = [
@@ -979,6 +974,26 @@ class EmailService:
                 total_count=total_count,
             )
             raise
+
+
+class _SyncGmailRunner:
+    """Tracks and refreshes the active Gmail access token across paginated sync calls."""
+
+    def __init__(self, service: EmailService, actor: ActorContext, access_token: str) -> None:
+        self._service = service
+        self._actor = actor
+        self.access_token = access_token
+
+    async def call(self, fn: Callable[[str], Awaitable[_T]]) -> _T:
+        try:
+            return await fn(self.access_token)
+        except GmailUnauthorizedError:
+            self.access_token = await self._service.get_valid_access_token(
+                actor=self._actor,
+                force_refresh=True,
+                failed_access_token=self.access_token,
+            )
+            return await fn(self.access_token)
 
 
 def _mode_to_trigger_type(mode: EmailSyncMode) -> EmailSyncTriggerType:

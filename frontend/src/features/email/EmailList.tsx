@@ -1,23 +1,12 @@
 import { ExternalLink, Reply } from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { EmailItem } from "./types";
+import { buildGmailThreadUrl, formatUtcTimestamp } from "./utils";
 
 interface EmailListProps {
   emails: EmailItem[];
   selectedEmailId: string | null;
   onSelectEmail: (emailId: string) => void;
-}
-
-function formatReceivedTimestamp(isoString: string): string {
-  const parsed = new Date(isoString);
-  if (Number.isNaN(parsed.getTime())) {
-    return isoString;
-  }
-  return parsed.toISOString().slice(0, 16).replace("T", " ") + " UTC";
-}
-
-function buildGmailThreadUrl(threadId: string): string {
-  return `https://mail.google.com/mail/u/0/#inbox/${encodeURIComponent(threadId)}`;
 }
 
 export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListProps) {
@@ -101,7 +90,7 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
                     className="font-mono-tech text-[12px] shrink-0"
                     style={{ color: "var(--ink-muted)" }}
                   >
-                    {formatReceivedTimestamp(email.received_at)}
+                    {formatUtcTimestamp(email.received_at)}
                   </span>
                 </div>
 
@@ -220,7 +209,7 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
                 href={buildGmailThreadUrl(email.thread_id)}
                 target="_blank"
                 rel="noopener noreferrer"
-                aria-label={`Open thread in Gmail: ${email.subject || "message"}`}
+                aria-label={`Open thread in Gmail: ${email.subject || "email"}`}
                 title="Open thread in Gmail"
                 onClick={(event) => event.stopPropagation()}
                 className="absolute right-3 bottom-3 inline-flex items-center gap-1 font-mono-tech text-[12px] px-2 py-1 rounded border transition-colors hover:opacity-80"

@@ -9,7 +9,11 @@ from uuid import uuid4
 import pytest
 
 from app.modules.email.drainer import EmailTriageDrainer
-from app.modules.email.errors import ClassifierAuthError, ClassifierRateLimitError
+from app.modules.email.errors import (
+    ClassifierAuthError,
+    ClassifierOutputError,
+    ClassifierRateLimitError,
+)
 from app.modules.email.ports import EmailTriageInput, TriageResult, UpsertEmailData
 from tests.conftest import DEFAULT_TEST_OWNER_ID, InMemoryEmailRepository
 
@@ -275,3 +279,29 @@ async def test_drainer_halts_on_auth_error_and_supports_shutdown() -> None:
     await sleeping.wait()
     await slow_drainer.shutdown()
     assert not slow_drainer.has_active_tasks
+
+
+@pytest.mark.asyncio
+async def test_drainer_concurrent_burst_handles_success_and_item_errors() -> None:
+    repo = InMemoryEmailRepository()
+    await _seed_emails(repo, 3)
+    classifier = _ScriptedClassifier()
+    classifier.scripted_errors = [None, ClassifierOutputError("malformed output"), None]
+
+    drainer = EmailTriageDrainer(
+        repository=repo,
+        classifier=classifier,
+        burst_size=3,
+        concurrency=2,
+        interval_seconds=0.0,
+    )
+    await drainer.start(owner_id=DEFAULT_TEST_OWNER_ID)
+    await drainer.wait_for_owner(DEFAULT_TEST_OWNER_ID)
+
+    state = await repo.get_triage_state(owner_id=DEFAULT_TEST_OWNER_ID)
+    assert state is not None
+    assert state.active is False
+    assert state.run_classified == 2
+    assert state.run_failed == 1
+    assert state.run_input_tokens == 600
+    assert state.last_error == "malformed output"

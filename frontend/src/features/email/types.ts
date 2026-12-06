@@ -73,11 +73,11 @@ export interface EmailItem {
   is_reply_to_me: boolean;
   gmail_is_unread: boolean;
   is_read: boolean;
-  tray: string | null;
-  effective_tray?: string | null;
-  predicted_tray?: string | null;
-  corrected_tray?: string | null;
-  topic: string | null;
+  tray: EmailTray | null;
+  effective_tray?: EmailTray | null;
+  predicted_tray?: EmailTray | null;
+  corrected_tray?: EmailTray | null;
+  topic: EmailTopic | null;
   urgency: number | null;
   is_handled: boolean;
   is_personal: number | null;

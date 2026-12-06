@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Sequence
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ import pytest
 from app.core.actor import ActorContext
 from app.core.crypto import SecretBox
 from app.modules.email.domain import GMAIL_READONLY_SCOPE
+from app.modules.email.drainer import EmailTriageDrainer
 from app.modules.email.errors import (
     EmailNotFoundError,
     GmailHistoryExpiredError,
@@ -20,10 +21,13 @@ from app.modules.email.errors import (
     GmailUnauthorizedError,
 )
 from app.modules.email.ports import (
+    EmailTriageInput,
     GmailHistoryPage,
     GmailMessageListPage,
     GmailProfile,
     OAuthTokenBundle,
+    TriageResult,
+    UpsertEmailData,
 )
 from app.modules.email.service import EmailService, _serialize_token_bundle
 from tests.conftest import (
@@ -93,12 +97,14 @@ class _FakeGmailClient:
         self,
         *,
         access_token: str,
-        thread_ids: Sequence[str] | None = None,
+        target_thread_ids: Collection[str] | None = None,
+        thread_ids: Collection[str] | None = None,
     ) -> set[str]:
         _ = access_token
-        if thread_ids is None:
+        raw_targets = target_thread_ids if target_thread_ids is not None else thread_ids
+        if raw_targets is None:
             return set(self.sent_thread_ids)
-        return self.sent_thread_ids.intersection(set(thread_ids))
+        return self.sent_thread_ids.intersection(set(raw_targets))
 
     async def list_history(
         self,
@@ -337,3 +343,85 @@ async def test_sync_concurrent_lock_and_invalid_grant_marks_reauth() -> None:
     assert latest_run is not None
     assert latest_run.status == "failed"
     assert len(repo.emails) == 1
+
+
+@pytest.mark.asyncio
+async def test_disconnect_with_purge_stops_active_drainer_before_purging() -> None:
+    repo = InMemoryEmailRepository()
+    oauth_client = FakeGmailOAuthClient()
+    secret_box = SecretBox("test-secret-key-at-least-32-bytes-long!!")
+    actor = _make_actor()
+    await _seed_connected_owner(repo, secret_box, owner_id=actor.user_id)
+
+    now = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    await repo.upsert_emails(
+        owner_id=actor.user_id,
+        emails=[
+            UpsertEmailData(
+                gmail_message_id="race-msg-1",
+                thread_id="race-th-1",
+                from_name="Sender",
+                from_email="sender@example.com",
+                from_domain="example.com",
+                subject="Pending email",
+                snippet="Body",
+                body_clean="Body",
+                received_at=now,
+                has_unsubscribe=False,
+                is_reply_to_me=False,
+                gmail_is_unread=True,
+                synced_at=now,
+            )
+        ],
+    )
+
+    classify_started = asyncio.Event()
+    allow_classify_finish = asyncio.Event()
+
+    class _BlockingClassifier:
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def classify(self, email: EmailTriageInput) -> TriageResult:
+            _ = email
+            classify_started.set()
+            await allow_classify_finish.wait()
+            return TriageResult(
+                tray="updates",
+                tray_probs={"updates": 1.0},
+                topic="general",
+                urgency=2,
+                is_personal=0.1,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=100,
+            )
+
+    drainer = EmailTriageDrainer(
+        repository=repo,
+        classifier=_BlockingClassifier(),
+        burst_size=5,
+        concurrency=1,
+        interval_seconds=310.0,
+    )
+    service = EmailService(
+        repository=repo,
+        oauth_client=oauth_client,
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        secret_box=secret_box,
+        drainer=drainer,
+    )
+
+    await service.start_triage(actor=actor)
+    await classify_started.wait()
+    assert drainer.has_active_tasks
+
+    view = await service.disconnect(actor=actor, purge_data=True)
+    assert view.status == "disconnected"
+    assert not drainer.has_active_tasks
+    assert oauth_client.revoked_tokens == ["1//refresh"]
+    assert [e for e in repo.emails.values() if e.owner_id == actor.user_id] == []
+    assert await repo.get_triage_state(owner_id=actor.user_id) is None

@@ -1,6 +1,7 @@
 import { Check, ExternalLink, Reply, RotateCcw, X } from "lucide-react";
 import type { EmailDetail, EmailItem, EmailTray } from "./types";
 import { EMAIL_TRAY_LABELS } from "./types";
+import { buildGmailThreadUrl, formatUtcTimestamp } from "./utils";
 
 interface EmailReaderPaneProps {
   email: EmailItem | null;
@@ -21,18 +22,6 @@ const TRAY_OPTIONS: readonly EmailTray[] = [
   "sales",
   "spam",
 ];
-
-function buildGmailThreadUrl(threadId: string): string {
-  return `https://mail.google.com/mail/u/0/#inbox/${encodeURIComponent(threadId)}`;
-}
-
-function formatDateTime(isoString: string): string {
-  const parsed = new Date(isoString);
-  if (Number.isNaN(parsed.getTime())) {
-    return isoString;
-  }
-  return parsed.toISOString().replace("T", " ").slice(0, 16) + " UTC";
-}
 
 function getTopTwoTrayProbs(
   trayProbs: Record<string, number> | null,
@@ -103,7 +92,7 @@ export function EmailReaderPane({
           <div className="max-w-[42ch] space-y-2">
             <h2 className="text-[16px] font-medium m-0">Nothing selected</h2>
             <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-              Select an email or press j / ↓ to inspect its sanitized plain-text message body.
+              Select an email or press j / ↓ to inspect its sanitized plain-text email body.
             </p>
           </div>
         </div>
@@ -120,7 +109,7 @@ export function EmailReaderPane({
                   : active.from_email}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{formatDateTime(active.received_at)}</span>
+              <span>{formatUtcTimestamp(active.received_at)}</span>
             </div>
 
             <h2 className="text-[19px] font-semibold leading-snug m-0">

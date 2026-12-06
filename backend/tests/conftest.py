@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -1246,14 +1246,16 @@ class InMemoryEmailRepository:
         *,
         owner_id: UUID,
         thread_id: str,
+        limit: int = 500,
     ) -> list[EmailSummaryRecord]:
+        bounded_limit = max(1, min(limit, 500))
         matches = [
             item
             for item in self.emails.values()
             if item.owner_id == owner_id and item.thread_id == thread_id
         ]
         matches.sort(key=lambda item: item.received_at)
-        return matches
+        return matches[:bounded_limit]
 
     async def count_pending_triage_emails(self, *, owner_id: UUID) -> int:
         return sum(
@@ -1625,12 +1627,14 @@ class FakeGmailClient:
         self,
         *,
         access_token: str,
-        thread_ids: Sequence[str] | None = None,
+        target_thread_ids: Collection[str] | None = None,
+        thread_ids: Collection[str] | None = None,
     ) -> set[str]:
         _ = access_token
-        if thread_ids is None:
+        raw_targets = target_thread_ids if target_thread_ids is not None else thread_ids
+        if raw_targets is None:
             return set(self.sent_thread_ids)
-        return self.sent_thread_ids.intersection(set(thread_ids))
+        return self.sent_thread_ids.intersection(set(raw_targets))
 
     async def list_history(
         self,

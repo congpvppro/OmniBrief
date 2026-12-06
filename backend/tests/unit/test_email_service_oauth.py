@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import is_dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
@@ -13,7 +14,7 @@ from app.bootstrap import build_container, get_email_facade
 from app.core.actor import ActorContext
 from app.core.crypto import SecretBox
 from app.modules.email.errors import GmailReauthRequiredError
-from app.modules.email.ports import EmailSummaryRecord, OAuthTokenBundle
+from app.modules.email.ports import EmailSummaryRecord, OAuthRefreshResult, OAuthTokenBundle
 from app.modules.email.public import EmailPublicFacade, EmailSummaryDTO, EmailThreadDTO
 from app.modules.email.service import EmailService, _serialize_token_bundle
 from tests.conftest import (
@@ -259,3 +260,51 @@ async def test_email_public_facade_chronological_thread_limit_10_and_bootstrap_w
 
     resolved_facade = get_email_facade(_DummyRequest(container))  # type: ignore[arg-type]
     assert resolved_facade is container.email_facade
+
+
+@pytest.mark.asyncio
+async def test_concurrent_get_valid_access_token_executes_single_refresh() -> None:
+    repo = InMemoryEmailRepository()
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+
+    class _SlowRefreshOAuthClient(FakeGmailOAuthClient):
+        async def refresh_access_token(self, *, refresh_token: str) -> OAuthRefreshResult:
+            refresh_started.set()
+            await release_refresh.wait()
+            return await super().refresh_access_token(refresh_token=refresh_token)
+
+    oauth_client = _SlowRefreshOAuthClient()
+    secret_box = SecretBox("test-secret-key-at-least-32-bytes-long!!")
+    service = EmailService(
+        repository=repo,
+        oauth_client=oauth_client,
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        secret_box=secret_box,
+    )
+    actor = _make_actor()
+    expired_bundle = OAuthTokenBundle(
+        access_token="ya29.expired",
+        refresh_token="1//fake-refresh-1",
+        expires_at_iso=(datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
+        scope="https://www.googleapis.com/auth/gmail.readonly",
+    )
+    await repo.upsert_connection(
+        owner_id=actor.user_id,
+        gmail_address="owner.inbox@gmail.com",
+        status="connected",
+        encrypted_tokens=secret_box.encrypt_json(_serialize_token_bundle(expired_bundle)),
+        scopes=expired_bundle.scope,
+        last_error=None,
+    )
+
+    t1 = asyncio.create_task(service.get_valid_access_token(actor=actor))
+    t2 = asyncio.create_task(service.get_valid_access_token(actor=actor))
+    await refresh_started.wait()
+    await asyncio.sleep(0)
+    release_refresh.set()
+
+    tok1, tok2 = await asyncio.gather(t1, t2)
+    assert tok1 == "ya29.refreshed-access-token"
+    assert tok2 == "ya29.refreshed-access-token"
+    assert len(oauth_client.refreshed_tokens) == 1

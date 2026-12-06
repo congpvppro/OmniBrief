@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -288,7 +288,8 @@ class GmailClient(Protocol):
         self,
         *,
         access_token: str,
-        thread_ids: Sequence[str] | None = None,
+        target_thread_ids: Collection[str] | None = None,
+        thread_ids: Collection[str] | None = None,
     ) -> set[str]: ...
 
     async def list_history(
@@ -465,6 +466,7 @@ class EmailRepository(Protocol):
         *,
         owner_id: UUID,
         thread_id: str,
+        limit: int = 500,
     ) -> list[EmailSummaryRecord]: ...
 
     async def count_pending_triage_emails(self, *, owner_id: UUID) -> int: ...

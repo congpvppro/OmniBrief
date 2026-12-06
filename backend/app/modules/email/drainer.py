@@ -22,6 +22,7 @@ from app.modules.email.ports import (
     EmailSummaryRecord,
     EmailTriageInput,
     EmailTriageStateRecord,
+    TriageResult,
 )
 
 logger = logging.getLogger("omnibrief.email.drainer")
@@ -358,6 +359,81 @@ class EmailTriageDrainer:
             skipped_ids=skipped_ids,
         )
 
+    async def _apply_item_outcome(
+        self,
+        *,
+        owner_id: UUID,
+        state: EmailTriageStateRecord,
+        item: EmailSummaryRecord,
+        outcome: TriageResult | ClassifierError,
+        skipped_ids: set[UUID],
+    ) -> tuple[EmailTriageStateRecord, float | None, bool]:
+        """Persist a single item's Triage outcome or error transition onto `state`."""
+        now = self._now_fn()
+        if isinstance(outcome, ClassifierRateLimitError):
+            cooldown = (
+                outcome.retry_after_seconds
+                if outcome.retry_after_seconds is not None and outcome.retry_after_seconds > 0
+                else self._interval_seconds
+            )
+            next_state = replace(
+                state,
+                active=True,
+                rate_limited=True,
+                next_retry_at=now + timedelta(seconds=cooldown),
+                last_tick_at=now,
+                last_error=outcome.detail[:500],
+                updated_at=now,
+            )
+            log_event(
+                logger,
+                logging.WARNING,
+                "email_triage_rate_limited",
+                owner_id=str(owner_id),
+                cooldown_seconds=cooldown,
+            )
+            return next_state, cooldown, False
+
+        if isinstance(outcome, (ClassifierAuthError, ClassifierNotConfiguredError)):
+            next_state = replace(
+                state,
+                active=False,
+                rate_limited=False,
+                next_retry_at=None,
+                last_tick_at=now,
+                run_finished_at=now,
+                run_failed=state.run_failed + 1,
+                last_error=outcome.detail[:500],
+                updated_at=now,
+            )
+            return next_state, None, True
+
+        if isinstance(outcome, ClassifierError):
+            skipped_ids.add(item.id)
+            next_state = replace(
+                state,
+                last_tick_at=now,
+                run_failed=state.run_failed + 1,
+                last_error=outcome.detail[:500],
+                updated_at=now,
+            )
+            return next_state, None, False
+
+        await self._repository.save_email_classification(
+            owner_id=owner_id,
+            email_id=item.id,
+            result=outcome,
+            classified_at=now,
+        )
+        next_state = replace(
+            state,
+            last_tick_at=now,
+            run_classified=state.run_classified + 1,
+            run_input_tokens=state.run_input_tokens + (outcome.input_tokens or 0),
+            updated_at=now,
+        )
+        return next_state, None, False
+
     async def _process_burst_sequential(
         self,
         *,
@@ -368,77 +444,22 @@ class EmailTriageDrainer:
     ) -> tuple[EmailTriageStateRecord, float | None, bool]:
         current = state
         for item in batch:
+            outcome: TriageResult | ClassifierError
             try:
-                result = await self._classifier.classify(_to_triage_input(item))
-            except ClassifierRateLimitError as exc:
-                now = self._now_fn()
-                cooldown = (
-                    exc.retry_after_seconds
-                    if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0
-                    else self._interval_seconds
-                )
-                next_retry = now + timedelta(seconds=cooldown)
-                current = replace(
-                    current,
-                    active=True,
-                    rate_limited=True,
-                    next_retry_at=next_retry,
-                    last_tick_at=now,
-                    last_error=exc.detail[:500],
-                    updated_at=now,
-                )
-                current = await self._repository.upsert_triage_state(state=current)
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    "email_triage_rate_limited",
-                    owner_id=str(owner_id),
-                    cooldown_seconds=cooldown,
-                )
-                return current, cooldown, False
-            except (ClassifierAuthError, ClassifierNotConfiguredError) as exc:
-                now = self._now_fn()
-                current = replace(
-                    current,
-                    active=False,
-                    rate_limited=False,
-                    next_retry_at=None,
-                    last_tick_at=now,
-                    run_finished_at=now,
-                    run_failed=current.run_failed + 1,
-                    last_error=exc.detail[:500],
-                    updated_at=now,
-                )
-                current = await self._repository.upsert_triage_state(state=current)
-                return current, None, True
+                outcome = await self._classifier.classify(_to_triage_input(item))
             except ClassifierError as exc:
-                now = self._now_fn()
-                skipped_ids.add(item.id)
-                current = replace(
-                    current,
-                    last_tick_at=now,
-                    run_failed=current.run_failed + 1,
-                    last_error=exc.detail[:500],
-                    updated_at=now,
-                )
-                current = await self._repository.upsert_triage_state(state=current)
-                continue
+                outcome = exc
 
-            now = self._now_fn()
-            await self._repository.save_email_classification(
+            current, cooldown, fatal_stop = await self._apply_item_outcome(
                 owner_id=owner_id,
-                email_id=item.id,
-                result=result,
-                classified_at=now,
-            )
-            current = replace(
-                current,
-                last_tick_at=now,
-                run_classified=current.run_classified + 1,
-                run_input_tokens=current.run_input_tokens + (result.input_tokens or 0),
-                updated_at=now,
+                state=current,
+                item=item,
+                outcome=outcome,
+                skipped_ids=skipped_ids,
             )
             current = await self._repository.upsert_triage_state(state=current)
+            if cooldown is not None or fatal_stop:
+                return current, cooldown, fatal_stop
 
         return current, None, False
 
@@ -455,7 +476,7 @@ class EmailTriageDrainer:
 
         async def _run_one(
             item: EmailSummaryRecord,
-        ) -> tuple[EmailSummaryRecord, object]:
+        ) -> tuple[EmailSummaryRecord, TriageResult | ClassifierError | None]:
             nonlocal stop_requested
             async with semaphore:
                 if stop_requested:
@@ -481,65 +502,17 @@ class EmailTriageDrainer:
         for item, outcome in outcomes:
             if outcome is None:
                 continue
-            now = self._now_fn()
-            if isinstance(outcome, ClassifierRateLimitError):
-                cooldown = (
-                    outcome.retry_after_seconds
-                    if outcome.retry_after_seconds is not None and outcome.retry_after_seconds > 0
-                    else self._interval_seconds
-                )
-                rate_limit_seconds = cooldown
-                current = replace(
-                    current,
-                    active=True,
-                    rate_limited=True,
-                    next_retry_at=now + timedelta(seconds=cooldown),
-                    last_tick_at=now,
-                    last_error=outcome.detail[:500],
-                    updated_at=now,
-                )
-                continue
-            if isinstance(outcome, (ClassifierAuthError, ClassifierNotConfiguredError)):
-                fatal_stop = True
-                current = replace(
-                    current,
-                    active=False,
-                    rate_limited=False,
-                    next_retry_at=None,
-                    last_tick_at=now,
-                    run_finished_at=now,
-                    run_failed=current.run_failed + 1,
-                    last_error=outcome.detail[:500],
-                    updated_at=now,
-                )
-                continue
-            if isinstance(outcome, ClassifierError):
-                skipped_ids.add(item.id)
-                current = replace(
-                    current,
-                    last_tick_at=now,
-                    run_failed=current.run_failed + 1,
-                    last_error=outcome.detail[:500],
-                    updated_at=now,
-                )
-                continue
-
-            from app.modules.email.ports import TriageResult
-
-            assert isinstance(outcome, TriageResult)
-            await self._repository.save_email_classification(
+            current, cooldown, item_fatal = await self._apply_item_outcome(
                 owner_id=owner_id,
-                email_id=item.id,
-                result=outcome,
-                classified_at=now,
+                state=current,
+                item=item,
+                outcome=outcome,
+                skipped_ids=skipped_ids,
             )
-            current = replace(
-                current,
-                last_tick_at=now,
-                run_classified=current.run_classified + 1,
-                run_input_tokens=current.run_input_tokens + (outcome.input_tokens or 0),
-                updated_at=now,
-            )
+            if cooldown is not None:
+                rate_limit_seconds = cooldown
+            if item_fatal:
+                fatal_stop = True
 
         current = await self._repository.upsert_triage_state(state=current)
         return current, rate_limit_seconds, fatal_stop

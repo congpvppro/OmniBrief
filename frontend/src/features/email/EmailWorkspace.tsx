@@ -21,6 +21,7 @@ import type { EmailConnection, EmailSyncRun } from "./types";
 import { EMAIL_TRAY_LABELS } from "./types";
 import { useEmailConnection } from "./useEmailConnection";
 import { useEmailInbox } from "./useEmailInbox";
+import { buildGmailThreadUrl, formatUtcTimestamp } from "./utils";
 
 interface EmailWorkspaceProps {
   errorMessage?: string | null;
@@ -86,17 +87,6 @@ function getStatusBadge(connection: EmailConnection | null): {
     border: "var(--border-hairline)",
     color: "var(--ink-muted)",
   };
-}
-
-function formatUtcTimestamp(isoString: string | null): string {
-  if (!isoString) {
-    return "shortly";
-  }
-  const parsed = new Date(isoString);
-  if (Number.isNaN(parsed.getTime())) {
-    return isoString;
-  }
-  return parsed.toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
 function formatSyncSummary(
@@ -244,10 +234,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
       }
       if (event.key === "o" && selectedEmail) {
         event.preventDefault();
-        const url = `https://mail.google.com/mail/u/0/#inbox/${encodeURIComponent(
-          selectedEmail.thread_id,
-        )}`;
-        window.open(url, "_blank", "noopener,noreferrer");
+        window.open(buildGmailThreadUrl(selectedEmail.thread_id), "_blank", "noopener,noreferrer");
       }
     }
 
@@ -606,7 +593,10 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
                 <span>
                   Triage paused for classifier rate limit (HTTP 429). Next retry at{" "}
                   <span className="font-mono-tech font-medium">
-                    {formatUtcTimestamp(stats.triage.next_retry_at)}
+                    {formatUtcTimestamp(stats.triage.next_retry_at, {
+                      includeSeconds: true,
+                      fallback: "shortly",
+                    })}
                   </span>{" "}
                   ({stats.triage.run_classified}/{stats.triage.run_total} classified).
                 </span>

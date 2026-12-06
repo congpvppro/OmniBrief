@@ -13,6 +13,7 @@ import type {
   EmailSyncRunEnvelope,
   EmailSyncStatus,
   EmailSyncTriggerType,
+  EmailTopic,
   EmailTray,
   EmailTriageState,
   LatestEmailSyncRunEnvelope,
@@ -43,6 +44,45 @@ function isSyncStatus(value: unknown): value is EmailSyncStatus {
 
 function isSyncPhase(value: unknown): value is EmailSyncPhase {
   return value === "listing" || value === "fetching" || value === "done";
+}
+
+function isEmailTray(value: unknown): value is EmailTray {
+  return (
+    value === "needs_reply" ||
+    value === "updates" ||
+    value === "promotional" ||
+    value === "sales" ||
+    value === "spam"
+  );
+}
+
+function isEmailTopic(value: unknown): value is EmailTopic {
+  return (
+    value === "career" ||
+    value === "school" ||
+    value === "finance" ||
+    value === "general"
+  );
+}
+
+function parseOptionalEmailTray(value: unknown, fieldName: string): EmailTray | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (!isEmailTray(value)) {
+    throw new Error(`Invalid ${fieldName} contract returned by API.`);
+  }
+  return value;
+}
+
+function parseOptionalEmailTopic(value: unknown): EmailTopic | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (!isEmailTopic(value)) {
+    throw new Error("Invalid topic contract returned by API.");
+  }
+  return value;
 }
 
 function parseEmailConnection(raw: unknown): EmailConnection {
@@ -152,16 +192,14 @@ function parseEmailItem(raw: unknown): EmailItem {
     is_reply_to_me: Boolean(raw.is_reply_to_me),
     gmail_is_unread: Boolean(raw.gmail_is_unread),
     is_read: Boolean(raw.is_read),
-    tray: typeof raw.tray === "string" ? raw.tray : null,
-    effective_tray:
-      typeof raw.effective_tray === "string"
-        ? raw.effective_tray
-        : typeof raw.tray === "string"
-          ? raw.tray
-          : null,
-    predicted_tray: typeof raw.predicted_tray === "string" ? raw.predicted_tray : null,
-    corrected_tray: typeof raw.corrected_tray === "string" ? raw.corrected_tray : null,
-    topic: typeof raw.topic === "string" ? raw.topic : null,
+    tray: parseOptionalEmailTray(raw.tray, "tray"),
+    effective_tray: parseOptionalEmailTray(
+      raw.effective_tray !== undefined ? raw.effective_tray : raw.tray,
+      "effective_tray",
+    ),
+    predicted_tray: parseOptionalEmailTray(raw.predicted_tray, "predicted_tray"),
+    corrected_tray: parseOptionalEmailTray(raw.corrected_tray, "corrected_tray"),
+    topic: parseOptionalEmailTopic(raw.topic),
     urgency: typeof raw.urgency === "number" ? raw.urgency : null,
     is_handled: Boolean(raw.is_handled),
     is_personal: typeof raw.is_personal === "number" ? raw.is_personal : null,
@@ -322,14 +360,14 @@ export async function fetchLatestEmailSync(
 function parseMarkTrayHandledResponse(raw: unknown): MarkTrayHandledResponse {
   if (
     !isRecord(raw) ||
-    typeof raw.tray !== "string" ||
+    !isEmailTray(raw.tray) ||
     typeof raw.count !== "number" ||
     !Array.isArray(raw.email_ids)
   ) {
     throw new Error("Invalid MarkTrayHandledResponse contract returned by API.");
   }
   return {
-    tray: raw.tray as EmailTray,
+    tray: raw.tray,
     count: raw.count,
     email_ids: raw.email_ids.filter((id): id is string => typeof id === "string"),
   };

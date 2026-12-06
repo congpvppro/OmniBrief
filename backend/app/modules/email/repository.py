@@ -11,7 +11,23 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import Subquery, case, delete, desc, func, or_, select, text, update
+from sqlalchemy import (
+    DateTime,
+    String,
+    Subquery,
+    and_,
+    case,
+    delete,
+    desc,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    text,
+    update,
+)
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -75,6 +91,7 @@ def _latest_feedback_subqueries(owner_id: UUID) -> tuple[Subquery, Subquery]:
         .where(
             EmailFeedbackModel.owner_id == owner_id,
             EmailFeedbackModel.kind == "corrected_tray",
+            EmailFeedbackModel.value.in_(TRAYS),
         )
         .distinct(EmailFeedbackModel.email_id)
         .order_by(
@@ -798,45 +815,40 @@ class SqlEmailRepository:
         effective_tray_expr = func.coalesce(
             latest_tray_sq.c.corrected_tray, EmailClassificationModel.tray
         )
+        select_stmt = (
+            select(
+                EmailModel.id,
+                literal(owner_id, PG_UUID(as_uuid=True)).label("owner_id"),
+                literal("handled", String(32)).label("kind"),
+                literal(created_at, DateTime(timezone=True)).label("created_at"),
+            )
+            .select_from(EmailModel)
+            .outerjoin(
+                EmailClassificationModel,
+                EmailClassificationModel.email_id == EmailModel.id,
+            )
+            .outerjoin(latest_tray_sq, latest_tray_sq.c.email_id == EmailModel.id)
+            .outerjoin(latest_handled_sq, latest_handled_sq.c.email_id == EmailModel.id)
+            .where(
+                EmailModel.owner_id == owner_id,
+                effective_tray_expr == tray,
+                or_(
+                    latest_handled_sq.c.handled_kind.is_(None),
+                    latest_handled_sq.c.handled_kind != "handled",
+                ),
+            )
+            .order_by(desc(EmailModel.received_at))
+            .limit(5000)
+        )
+        insert_stmt = (
+            insert(EmailFeedbackModel)
+            .from_select(["email_id", "owner_id", "kind", "created_at"], select_stmt)
+            .returning(EmailFeedbackModel.email_id)
+        )
         async with self._session_factory() as session:
             async with session.begin():
-                email_ids = list(
-                    (
-                        await session.scalars(
-                            select(EmailModel.id)
-                            .select_from(EmailModel)
-                            .outerjoin(
-                                EmailClassificationModel,
-                                EmailClassificationModel.email_id == EmailModel.id,
-                            )
-                            .outerjoin(latest_tray_sq, latest_tray_sq.c.email_id == EmailModel.id)
-                            .outerjoin(
-                                latest_handled_sq,
-                                latest_handled_sq.c.email_id == EmailModel.id,
-                            )
-                            .where(
-                                EmailModel.owner_id == owner_id,
-                                effective_tray_expr == tray,
-                                or_(
-                                    latest_handled_sq.c.handled_kind.is_(None),
-                                    latest_handled_sq.c.handled_kind != "handled",
-                                ),
-                            )
-                            .order_by(desc(EmailModel.received_at))
-                        )
-                    ).all()
-                )
-                for eid in email_ids:
-                    session.add(
-                        EmailFeedbackModel(
-                            email_id=eid,
-                            owner_id=owner_id,
-                            kind="handled",
-                            value=None,
-                            created_at=created_at,
-                        )
-                    )
-                return tuple(email_ids)
+                inserted_ids = (await session.scalars(insert_stmt)).all()
+                return tuple(inserted_ids)
 
     async def get_email_by_id(
         self,
@@ -901,7 +913,9 @@ class SqlEmailRepository:
         *,
         owner_id: UUID,
         thread_id: str,
+        limit: int = 500,
     ) -> list[EmailSummaryRecord]:
+        bounded_limit = max(1, min(limit, 500))
         async with self._session_factory() as session:
             stmt = (
                 select(EmailModel, EmailClassificationModel)
@@ -918,6 +932,7 @@ class SqlEmailRepository:
                     EmailModel.synced_at.asc(),
                     EmailModel.id.asc(),
                 )
+                .limit(bounded_limit)
             )
             rows = (await session.execute(stmt)).all()
             return await self._attach_feedback(session, owner_id=owner_id, rows=rows)
@@ -1231,31 +1246,95 @@ class SqlEmailRepository:
                 )
 
     async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord:
+        latest_tray_sq, latest_handled_sq = _latest_feedback_subqueries(owner_id)
+        effective_tray_expr = func.coalesce(
+            latest_tray_sq.c.corrected_tray, EmailClassificationModel.tray
+        )
+        is_handled_expr = latest_handled_sq.c.handled_kind == "handled"
+        not_handled_expr = or_(
+            latest_handled_sq.c.handled_kind.is_(None),
+            latest_handled_sq.c.handled_kind != "handled",
+        )
+        stats_stmt = (
+            select(
+                func.count(
+                    case((and_(not_handled_expr, effective_tray_expr == "needs_reply"), 1))
+                ).label("needs_reply"),
+                func.count(
+                    case((and_(not_handled_expr, effective_tray_expr == "updates"), 1))
+                ).label("updates"),
+                func.count(
+                    case((and_(not_handled_expr, effective_tray_expr == "promotional"), 1))
+                ).label("promotional"),
+                func.count(case((and_(not_handled_expr, effective_tray_expr == "sales"), 1))).label(
+                    "sales"
+                ),
+                func.count(case((and_(not_handled_expr, effective_tray_expr == "spam"), 1))).label(
+                    "spam"
+                ),
+                func.count(case((EmailClassificationModel.email_id.is_(None), 1))).label("pending"),
+                func.count(case((is_handled_expr, 1))).label("done"),
+                func.count(case((EmailClassificationModel.email_id.is_not(None), 1))).label(
+                    "classified"
+                ),
+                func.count(
+                    case(
+                        (
+                            and_(
+                                EmailClassificationModel.email_id.is_not(None),
+                                latest_tray_sq.c.corrected_tray.is_not(None),
+                                latest_tray_sq.c.corrected_tray != EmailClassificationModel.tray,
+                            ),
+                            1,
+                        )
+                    )
+                ).label("corrected"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    EmailClassificationModel.email_id.is_not(None),
+                                    EmailClassificationModel.provider != "llm",
+                                ),
+                                func.coalesce(EmailClassificationModel.input_tokens, 0),
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("jev_tokens"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    EmailClassificationModel.email_id.is_not(None),
+                                    EmailClassificationModel.provider == "llm",
+                                ),
+                                func.coalesce(EmailClassificationModel.input_tokens, 0),
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("llm_tokens"),
+            )
+            .select_from(EmailModel)
+            .outerjoin(
+                EmailClassificationModel,
+                EmailClassificationModel.email_id == EmailModel.id,
+            )
+            .outerjoin(latest_tray_sq, latest_tray_sq.c.email_id == EmailModel.id)
+            .outerjoin(latest_handled_sq, latest_handled_sq.c.email_id == EmailModel.id)
+            .where(EmailModel.owner_id == owner_id)
+        )
+
         async with self._session_factory() as session:
-            email_rows = (
-                await session.execute(
-                    select(
-                        EmailModel.id,
-                        EmailClassificationModel.tray,
-                        EmailClassificationModel.provider,
-                        EmailClassificationModel.input_tokens,
-                    )
-                    .outerjoin(
-                        EmailClassificationModel,
-                        EmailClassificationModel.email_id == EmailModel.id,
-                    )
-                    .where(EmailModel.owner_id == owner_id)
-                )
-            ).all()
-
-            fb_rows = (
-                await session.scalars(
-                    select(EmailFeedbackModel)
-                    .where(EmailFeedbackModel.owner_id == owner_id)
-                    .order_by(desc(EmailFeedbackModel.created_at), desc(EmailFeedbackModel.id))
-                )
-            ).all()
-
+            stats_row = cast(
+                tuple[int | None, ...],
+                tuple((await session.execute(stats_stmt)).one()),
+            )
             latest_sync_row = await session.scalar(
                 select(EmailSyncRunModel)
                 .where(EmailSyncRunModel.owner_id == owner_id)
@@ -1266,47 +1345,24 @@ class SqlEmailRepository:
                 select(EmailTriageStateModel).where(EmailTriageStateModel.owner_id == owner_id)
             )
 
-        latest_tray_by_email: dict[UUID, TrayName] = {}
-        handled_by_email: dict[UUID, bool] = {}
-        for fb in fb_rows:
-            if (
-                fb.kind == "corrected_tray"
-                and fb.email_id not in latest_tray_by_email
-                and fb.value in TRAYS
-            ):
-                latest_tray_by_email[fb.email_id] = cast(TrayName, fb.value)
-            elif fb.kind in ("handled", "unhandled") and fb.email_id not in handled_by_email:
-                handled_by_email[fb.email_id] = fb.kind == "handled"
+        (
+            needs_reply_cnt,
+            updates_cnt,
+            promotional_cnt,
+            sales_cnt,
+            spam_cnt,
+            pending_cnt,
+            done_cnt,
+            classified_cnt,
+            corrected_cnt,
+            jev_tokens_sum,
+            llm_tokens_sum,
+        ) = stats_row
 
-        tray_counts: dict[str, int] = {tray: 0 for tray in TRAYS}
-        pending = 0
-        done = 0
-        classified = 0
-        corrected = 0
-        jev_tokens = 0
-        llm_tokens = 0
-
-        for email_id, predicted_tray, provider, input_tokens in email_rows:
-            is_handled = handled_by_email.get(email_id, False)
-            corrected_tray = latest_tray_by_email.get(email_id)
-
-            if predicted_tray is None:
-                pending += 1
-            else:
-                classified += 1
-                if corrected_tray is not None and corrected_tray != predicted_tray:
-                    corrected += 1
-                tokens = int(input_tokens or 0)
-                if provider == "llm":
-                    llm_tokens += tokens
-                else:
-                    jev_tokens += tokens
-
-            effective_tray = corrected_tray if corrected_tray is not None else predicted_tray
-            if is_handled:
-                done += 1
-            elif effective_tray in tray_counts:
-                tray_counts[effective_tray] += 1
+        classified = int(classified_cnt or 0)
+        corrected = int(corrected_cnt or 0)
+        jev_tokens = int(jev_tokens_sum or 0)
+        llm_tokens = int(llm_tokens_sum or 0)
 
         now = datetime.now(UTC)
         triage_state = (
@@ -1329,13 +1385,13 @@ class SqlEmailRepository:
             )
         )
         return EmailStatsRecord(
-            needs_reply=tray_counts["needs_reply"],
-            updates=tray_counts["updates"],
-            promotional=tray_counts["promotional"],
-            sales=tray_counts["sales"],
-            spam=tray_counts["spam"],
-            pending=pending,
-            done=done,
+            needs_reply=int(needs_reply_cnt or 0),
+            updates=int(updates_cnt or 0),
+            promotional=int(promotional_cnt or 0),
+            sales=int(sales_cnt or 0),
+            spam=int(spam_cnt or 0),
+            pending=int(pending_cnt or 0),
+            done=int(done_cnt or 0),
             classified=classified,
             corrected=corrected,
             agreement=compute_agreement_ratio(classified=classified, corrected=corrected),
