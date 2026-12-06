@@ -47,6 +47,7 @@ from app.modules.email.ports import (
     EmailSyncAcquisition,
     EmailSyncRunRecord,
     EmailTriageInput,
+    EmailTriageResetRecord,
     EmailTriageStateRecord,
     GmailHistoryPage,
     GmailMessageListPage,
@@ -1315,6 +1316,61 @@ class InMemoryEmailRepository:
     ) -> EmailTriageStateRecord:
         self.triage_states[state.owner_id] = state
         return state
+
+    async def reset_triage(self, *, owner_id: UUID) -> EmailTriageResetRecord:
+        now = datetime.now(UTC)
+        owner_email_ids = [eid for eid, item in self.emails.items() if item.owner_id == owner_id]
+        cleared_classifications = 0
+        for eid in owner_email_ids:
+            if self.classifications.pop(eid, None) is not None:
+                cleared_classifications += 1
+            self.corrected_trays.pop(eid, None)
+            self.emails[eid] = replace(
+                self.emails[eid],
+                tray=None,
+                predicted_tray=None,
+                corrected_tray=None,
+                topic=None,
+                urgency=None,
+                is_personal=None,
+                low_confidence=False,
+                is_calibrated=None,
+                tray_probs=None,
+                classification_model=None,
+                classification_provider=None,
+            )
+
+        remaining_events: list[dict[str, object]] = []
+        cleared_corrections = 0
+        for ev in self.feedback_events:
+            if ev.get("owner_id") == owner_id and ev.get("kind") == "corrected_tray":
+                cleared_corrections += 1
+            else:
+                remaining_events.append(ev)
+        self.feedback_events = remaining_events
+
+        reset_state = EmailTriageStateRecord(
+            owner_id=owner_id,
+            active=False,
+            rate_limited=False,
+            next_retry_at=None,
+            last_tick_at=None,
+            run_started_at=None,
+            run_finished_at=None,
+            run_classified=0,
+            run_failed=0,
+            run_total=0,
+            run_input_tokens=0,
+            last_error=None,
+            updated_at=now,
+        )
+        self.triage_states[owner_id] = reset_state
+        return EmailTriageResetRecord(
+            cleared_classifications=cleared_classifications,
+            cleared_corrections=cleared_corrections,
+            pending_emails=len(owner_email_ids),
+            triage=reset_state,
+        )
 
     async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord:
         tray_counts: dict[str, int] = {tray: 0 for tray in TRAYS}

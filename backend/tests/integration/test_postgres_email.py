@@ -341,3 +341,22 @@ async def test_email_migrations_partial_index_and_connection_lifecycle_postgres(
             assert [item["gmail_message_id"] for item in nr_restored.json()["emails"]] == [
                 "pg-urgent-1"
             ]
+
+            # Verify EmailPublicFacade thread retrieval & POST /api/v1/email/triage/reset in PG.
+            thread_dto = await facade.get_email_thread(actor=actor, thread_id="pg-sync-thread-1")
+            assert thread_dto is not None
+            assert [msg.gmail_message_id for msg in thread_dto.messages] == ["pg-sync-1"]
+
+            reset_resp = await cli.post("/api/v1/email/triage/reset")
+            assert reset_resp.status_code == 200
+            reset_data = reset_resp.json()
+            assert reset_data["cleared_classifications"] == 2
+            assert reset_data["cleared_corrections"] == 1
+            assert reset_data["pending_emails"] == 2
+            assert reset_data["triage"]["active"] is False
+
+            stats_after_reset = (await cli.get("/api/v1/email/stats")).json()
+            assert stats_after_reset["pending"] == 2
+            assert stats_after_reset["classified"] == 0
+            assert stats_after_reset["corrected"] == 0
+            assert stats_after_reset["done"] == 1

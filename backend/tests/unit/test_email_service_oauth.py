@@ -2,23 +2,34 @@
 
 from __future__ import annotations
 
+from dataclasses import is_dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
 
+from app.bootstrap import build_container, get_email_facade
 from app.core.actor import ActorContext
 from app.core.crypto import SecretBox
 from app.modules.email.errors import GmailReauthRequiredError
 from app.modules.email.ports import EmailSummaryRecord, OAuthTokenBundle
-from app.modules.email.public import EmailPublicFacade
+from app.modules.email.public import EmailPublicFacade, EmailSummaryDTO, EmailThreadDTO
 from app.modules.email.service import EmailService, _serialize_token_bundle
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
+    FakeDatabaseHealthChecker,
+    FakeEmailClassifier,
+    FakeGmailClient,
     FakeGmailOAuthClient,
     InMemoryEmailRepository,
+    InMemoryNewsRepository,
+    make_test_email_settings,
+    make_test_embedding_settings,
     make_test_gmail_oauth_settings,
+    make_test_jev_settings,
+    make_test_llm_settings,
+    make_test_settings,
 )
 
 
@@ -160,7 +171,91 @@ async def test_email_public_facade_enforces_owner_scoping() -> None:
 
     found = await facade.search_emails(actor=owner_actor, query="thesis")
     assert [item.id for item in found] == [owner_email_id]
+    assert isinstance(found[0], EmailSummaryDTO)
+    assert is_dataclass(found[0])
 
     thread = await facade.get_email_thread(actor=owner_actor, thread_id="thread-shared")
     assert thread is not None
+    assert isinstance(thread, EmailThreadDTO)
     assert [msg.id for msg in thread.messages] == [owner_email_id]
+    assert await facade.get_email_thread(actor=owner_actor, thread_id="   ") is None
+    assert await facade.get_email_thread(actor=other_actor, thread_id="thread-missing") is None
+
+
+@pytest.mark.asyncio
+async def test_email_public_facade_chronological_thread_limit_10_and_bootstrap_wiring() -> None:
+    repo = InMemoryEmailRepository()
+    secret_box = SecretBox("test-secret-key-at-least-32-bytes-long!!")
+    service = EmailService(
+        repository=repo,
+        oauth_client=FakeGmailOAuthClient(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        secret_box=secret_box,
+    )
+    facade = EmailPublicFacade(service)
+    actor = _make_actor(DEFAULT_TEST_OWNER_ID)
+    base_ts = datetime(2026, 12, 6, 10, 0, tzinfo=UTC)
+
+    # Seed 12 matching emails to verify default limit=10 and chronological thread ordering.
+    for idx in range(12):
+        eid = uuid4()
+        repo.emails[eid] = EmailSummaryRecord(
+            id=eid,
+            owner_id=actor.user_id,
+            gmail_message_id=f"msg-{idx}",
+            thread_id="thread-chron" if idx in (1, 5, 9) else f"thread-{idx}",
+            from_name="Sender",
+            from_email="sender@example.com",
+            from_domain="example.com",
+            subject=f"Batch item {idx}",
+            snippet="Batch snippet",
+            body_clean="Batch body",
+            received_at=base_ts + timedelta(minutes=idx),
+            is_read=False,
+            tray="updates",
+            topic="general",
+            urgency=2,
+            is_handled=False,
+            is_personal=0.75,
+            is_reply_to_me=(idx == 5),
+        )
+
+    default_results = await facade.search_emails(actor=actor, query="Batch item")
+    assert len(default_results) == 10
+    assert default_results[0].is_personal == pytest.approx(0.75)
+
+    thread = await facade.get_email_thread(actor=actor, thread_id="thread-chron")
+    assert thread is not None
+    assert [msg.gmail_message_id for msg in thread.messages] == ["msg-1", "msg-5", "msg-9"]
+    assert thread.messages[1].is_reply_to_me is True
+
+    container = build_container(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(api_key=None),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        jev_settings=make_test_jev_settings(api_key=None),
+        email_settings=make_test_email_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        news_fetchers={},
+        email_repository=repo,
+        gmail_oauth_client=FakeGmailOAuthClient(),
+        gmail_client=FakeGmailClient(),
+        email_classifier=FakeEmailClassifier(),
+    )
+
+    class _DummyState:
+        pass
+
+    class _DummyApp:
+        def __init__(self, c: object) -> None:
+            self.state = _DummyState()
+            self.state.container = c  # type: ignore[attr-defined]
+
+    class _DummyRequest:
+        def __init__(self, c: object) -> None:
+            self.app = _DummyApp(c)
+
+    resolved_facade = get_email_facade(_DummyRequest(container))  # type: ignore[arg-type]
+    assert resolved_facade is container.email_facade

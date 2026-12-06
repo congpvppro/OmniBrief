@@ -23,6 +23,7 @@ from app.modules.email.ports import (
     EmailStatsRecord,
     EmailSummaryRecord,
     EmailSyncRunRecord,
+    EmailTriageResetRecord,
     EmailTriageStateRecord,
 )
 from app.modules.email.service import EmailConnectionView
@@ -287,6 +288,24 @@ class EmailTriageStateResponse(BaseModel):
             run_input_tokens=record.run_input_tokens,
             last_error=record.last_error,
             updated_at=record.updated_at,
+        )
+
+
+class EmailTriageResetResponse(BaseModel):
+    """Response payload returned after clearing Triage predictions and corrections."""
+
+    cleared_classifications: int
+    cleared_corrections: int
+    pending_emails: int
+    triage: EmailTriageStateResponse
+
+    @classmethod
+    def from_record(cls, record: EmailTriageResetRecord) -> EmailTriageResetResponse:
+        return cls(
+            cleared_classifications=record.cleared_classifications,
+            cleared_corrections=record.cleared_corrections,
+            pending_emails=record.pending_emails,
+            triage=EmailTriageStateResponse.from_record(record.triage),
         )
 
 

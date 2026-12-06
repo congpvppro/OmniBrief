@@ -36,6 +36,7 @@ from app.modules.email.ports import (
     GmailClient,
     GmailOAuthClient,
 )
+from app.modules.email.public import EmailFacade, EmailPublicFacade
 from app.modules.email.repository import SqlEmailRepository
 from app.modules.email.service import EmailService
 from app.modules.news.curation import NewsCurationWorkflow
@@ -63,6 +64,7 @@ from app.modules.news.service import (
     OutboundSourceUrlValidator,
     OwnerScraperCredentialStore,
 )
+from app.workers.email_scheduler import EmailSyncScheduler
 from app.workers.news_scheduler import NewsSyncScheduler
 
 
@@ -78,8 +80,10 @@ class AppContainer:
     db_health: DatabaseHealthChecker
     news_service: NewsService
     email_service: EmailService
+    email_facade: EmailFacade | None = None
     email_drainer: EmailTriageDrainer | None = None
     news_scheduler: NewsSyncScheduler | None = None
+    email_scheduler: EmailSyncScheduler | None = None
     db_manager: DatabaseManager | None = None
     http_client: httpx.AsyncClient | None = None
     browser_runner: BrowserPageFetcher | None = None
@@ -106,6 +110,7 @@ def build_container(
     gmail_oauth_client: GmailOAuthClient | None = None,
     gmail_client: GmailClient | None = None,
     email_classifier: EmailClassifier | None = None,
+    email_scheduler: EmailSyncScheduler | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -342,6 +347,22 @@ def build_container(
         drainer=email_drainer,
     )
 
+    resolved_email_scheduler: EmailSyncScheduler | None = None
+    if settings.email_scheduler_enabled:
+        resolved_email_scheduler = (
+            email_scheduler
+            if email_scheduler is not None
+            else EmailSyncScheduler(
+                email_service=email_service,
+                owner_id=settings.owner_id,
+                owner_email=settings.owner_email,
+                interval_seconds=float(settings.email_sync_interval_minutes) * 60.0,
+                run_timeout_seconds=600.0,
+            )
+        )
+
+    email_facade = EmailPublicFacade(email_service)
+
     return AppContainer(
         settings=settings,
         gmail_oauth_settings=resolved_gmail_oauth,
@@ -351,8 +372,10 @@ def build_container(
         db_health=resolved_health,
         news_service=news_service,
         email_service=email_service,
+        email_facade=email_facade,
         email_drainer=email_drainer,
         news_scheduler=resolved_scheduler,
+        email_scheduler=resolved_email_scheduler,
         db_manager=db_manager,
         http_client=http_client,
         browser_runner=owned_browser_runner,
@@ -387,3 +410,11 @@ def get_news_service(request: Request) -> NewsService:
 def get_email_service(request: Request) -> EmailService:
     """Resolve EmailService from the process container."""
     return cast(AppContainer, request.app.state.container).email_service
+
+
+def get_email_facade(request: Request) -> EmailFacade:
+    """Resolve the read-only EmailFacade for cross-module and Phase 4 callers."""
+    container = cast(AppContainer, request.app.state.container)
+    if container.email_facade is not None:
+        return container.email_facade
+    return EmailPublicFacade(container.email_service)

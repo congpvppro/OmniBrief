@@ -32,6 +32,8 @@ class EmailSummaryDTO:
     topic: TopicName | None
     urgency: int | None
     is_handled: bool
+    is_personal: float | None = None
+    is_reply_to_me: bool = False
 
 
 @dataclass(frozen=True)
@@ -46,7 +48,7 @@ class EmailFacade(Protocol):
     """Cross-module read-only protocol enforcing ActorContext at all callers (`ARC-04`)."""
 
     async def search_emails(
-        self, *, actor: ActorContext, query: str, limit: int = 20
+        self, *, actor: ActorContext, query: str, limit: int = 10
     ) -> list[EmailSummaryDTO]: ...
 
     async def get_email_thread(
@@ -71,6 +73,8 @@ def _to_email_summary_dto(record: EmailSummaryRecord) -> EmailSummaryDTO:
         topic=record.topic,
         urgency=record.urgency,
         is_handled=record.is_handled,
+        is_personal=record.is_personal,
+        is_reply_to_me=record.is_reply_to_me,
     )
 
 
@@ -81,18 +85,27 @@ class EmailPublicFacade:
         self._service = service
 
     async def search_emails(
-        self, *, actor: ActorContext, query: str, limit: int = 20
+        self, *, actor: ActorContext, query: str, limit: int = 10
     ) -> list[EmailSummaryDTO]:
-        records = await self._service.search_emails(actor=actor, query=query, limit=limit)
+        """Search sanitized Emails owned by `actor.user_id`."""
+        bounded_limit = max(1, min(limit, 100))
+        records = await self._service.search_emails(
+            actor=actor, query=query.strip(), limit=bounded_limit
+        )
         return [_to_email_summary_dto(item) for item in records]
 
     async def get_email_thread(
         self, *, actor: ActorContext, thread_id: str
     ) -> EmailThreadDTO | None:
-        records = await self._service.get_email_thread(actor=actor, thread_id=thread_id)
+        """Return chronological (oldest-to-newest) Emails in `thread_id` for `actor.user_id`."""
+        cleaned_thread_id = thread_id.strip()
+        if not cleaned_thread_id:
+            return None
+        records = await self._service.get_email_thread(actor=actor, thread_id=cleaned_thread_id)
         if not records:
             return None
+        ordered = sorted(records, key=lambda item: (item.received_at, str(item.id)))
         return EmailThreadDTO(
-            thread_id=thread_id,
-            messages=tuple(_to_email_summary_dto(item) for item in records),
+            thread_id=cleaned_thread_id,
+            messages=tuple(_to_email_summary_dto(item) for item in ordered),
         )
