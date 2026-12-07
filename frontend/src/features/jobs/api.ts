@@ -1,0 +1,293 @@
+import { apiRequest } from "../../shared/api/client";
+import type {
+  JobPosting,
+  JobPostingListResponse,
+  JobPostingStatus,
+  JobsBoardsMetadata,
+  JobsOnboardingPayload,
+  JobsOnboardingResponse,
+  JobSyncRun,
+  JobSyncRunEnvelope,
+  JobWatch,
+  JobWatchListResponse,
+  LatestJobSyncRunEnvelope,
+} from "./types";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function parseStringArray(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+}
+
+function parseJobWatch(raw: unknown): JobWatch {
+  if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.name !== "string") {
+    throw new Error("Invalid JobWatch contract returned by API.");
+  }
+  return {
+    id: raw.id,
+    name: raw.name,
+    keywords: parseStringArray(raw.keywords),
+    location: typeof raw.location === "string" ? raw.location : null,
+    country: typeof raw.country === "string" ? raw.country : "Vietnam",
+    include_remote: Boolean(raw.include_remote),
+    enabled_boards: parseStringArray(raw.enabled_boards),
+    ats_urls: parseStringArray(raw.ats_urls),
+    results_per_board: typeof raw.results_per_board === "number" ? raw.results_per_board : 25,
+    max_age_days: typeof raw.max_age_days === "number" ? raw.max_age_days : 21,
+    is_enabled: Boolean(raw.is_enabled),
+    last_scanned_at: typeof raw.last_scanned_at === "string" ? raw.last_scanned_at : null,
+    created_at: typeof raw.created_at === "string" ? raw.created_at : "",
+    updated_at: typeof raw.updated_at === "string" ? raw.updated_at : "",
+  };
+}
+
+function parseJobSyncRun(raw: unknown): JobSyncRun {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    typeof raw.status !== "string" ||
+    typeof raw.trigger_type !== "string" ||
+    typeof raw.started_at !== "string"
+  ) {
+    throw new Error("Invalid JobSyncRun contract returned by API.");
+  }
+  return {
+    id: raw.id,
+    trigger_type: raw.trigger_type as JobSyncRun["trigger_type"],
+    status: raw.status as JobSyncRun["status"],
+    boards_total: typeof raw.boards_total === "number" ? raw.boards_total : 0,
+    boards_completed: typeof raw.boards_completed === "number" ? raw.boards_completed : 0,
+    fetched_count: typeof raw.fetched_count === "number" ? raw.fetched_count : 0,
+    inserted_count: typeof raw.inserted_count === "number" ? raw.inserted_count : 0,
+    updated_count: typeof raw.updated_count === "number" ? raw.updated_count : 0,
+    deduped_count: typeof raw.deduped_count === "number" ? raw.deduped_count : 0,
+    pruned_count: typeof raw.pruned_count === "number" ? raw.pruned_count : 0,
+    board_results: isRecord(raw.board_results) ? raw.board_results : {},
+    started_at: raw.started_at,
+    finished_at: typeof raw.finished_at === "string" ? raw.finished_at : null,
+    error_summary: typeof raw.error_summary === "string" ? raw.error_summary : null,
+  };
+}
+
+function parseJobPosting(raw: unknown): JobPosting {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    typeof raw.title !== "string" ||
+    typeof raw.company !== "string" ||
+    typeof raw.apply_url !== "string"
+  ) {
+    throw new Error("Invalid JobPosting contract returned by API.");
+  }
+  const seenSources = Array.isArray(raw.seen_sources)
+    ? raw.seen_sources
+        .filter((entry): entry is Record<string, unknown> => isRecord(entry))
+        .map((entry) => ({
+          board: typeof entry.board === "string" ? entry.board : "unknown",
+          external_id: typeof entry.external_id === "string" ? entry.external_id : null,
+          apply_url: typeof entry.apply_url === "string" ? entry.apply_url : raw.apply_url as string,
+          seen_at: typeof entry.seen_at === "string" ? entry.seen_at : "",
+          ats_board_url: typeof entry.ats_board_url === "string" ? entry.ats_board_url : null,
+        }))
+    : [];
+
+  return {
+    id: raw.id,
+    primary_board: typeof raw.primary_board === "string" ? raw.primary_board : "linkedin",
+    external_id: typeof raw.external_id === "string" ? raw.external_id : null,
+    apply_url: raw.apply_url,
+    title: raw.title,
+    company: raw.company,
+    location_raw: typeof raw.location_raw === "string" ? raw.location_raw : null,
+    country: typeof raw.country === "string" ? raw.country : null,
+    city: typeof raw.city === "string" ? raw.city : null,
+    role_category: (typeof raw.role_category === "string"
+      ? raw.role_category
+      : "other") as JobPosting["role_category"],
+    work_mode: (typeof raw.work_mode === "string"
+      ? raw.work_mode
+      : "unknown") as JobPosting["work_mode"],
+    seniority: (typeof raw.seniority === "string"
+      ? raw.seniority
+      : "unknown") as JobPosting["seniority"],
+    employment_type: (typeof raw.employment_type === "string"
+      ? raw.employment_type
+      : "unknown") as JobPosting["employment_type"],
+    salary_min: typeof raw.salary_min === "number" ? raw.salary_min : null,
+    salary_max: typeof raw.salary_max === "number" ? raw.salary_max : null,
+    salary_currency: typeof raw.salary_currency === "string" ? raw.salary_currency : null,
+    salary_interval: (typeof raw.salary_interval === "string"
+      ? raw.salary_interval
+      : null) as JobPosting["salary_interval"],
+    salary_raw: typeof raw.salary_raw === "string" ? raw.salary_raw : null,
+    source_tags: parseStringArray(raw.source_tags),
+    labels: parseStringArray(raw.labels),
+    skills: parseStringArray(raw.skills),
+    description_clean: typeof raw.description_clean === "string" ? raw.description_clean : "",
+    seen_sources: seenSources,
+    status: (typeof raw.status === "string" ? raw.status : "new") as JobPostingStatus,
+    is_expired: Boolean(raw.is_expired),
+    expires_at: typeof raw.expires_at === "string" ? raw.expires_at : null,
+    posted_at: typeof raw.posted_at === "string" ? raw.posted_at : null,
+    first_seen_at: typeof raw.first_seen_at === "string" ? raw.first_seen_at : "",
+    last_seen_at: typeof raw.last_seen_at === "string" ? raw.last_seen_at : "",
+  };
+}
+
+function parseBoardsMetadata(raw: unknown): JobsBoardsMetadata {
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.boards) ||
+    !Array.isArray(raw.role_presets) ||
+    !Array.isArray(raw.ats_presets)
+  ) {
+    throw new Error("Invalid JobsBoardsMetadata contract returned by API.");
+  }
+  return {
+    boards: raw.boards as JobsBoardsMetadata["boards"],
+    role_presets: raw.role_presets as JobsBoardsMetadata["role_presets"],
+    ats_presets: raw.ats_presets as JobsBoardsMetadata["ats_presets"],
+  };
+}
+
+function parseWatchList(raw: unknown): JobWatchListResponse {
+  if (!isRecord(raw) || !Array.isArray(raw.watches)) {
+    throw new Error("Invalid JobWatchListResponse contract returned by API.");
+  }
+  return {
+    watches: raw.watches.map(parseJobWatch),
+  };
+}
+
+function parseSyncRunEnvelope(raw: unknown): JobSyncRunEnvelope {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid JobSyncRunEnvelope contract returned by API.");
+  }
+  return {
+    run: parseJobSyncRun(raw.run),
+    already_running: Boolean(raw.already_running),
+  };
+}
+
+function parseLatestSyncRunEnvelope(raw: unknown): LatestJobSyncRunEnvelope {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid LatestJobSyncRunEnvelope contract returned by API.");
+  }
+  return {
+    run: raw.run === null || raw.run === undefined ? null : parseJobSyncRun(raw.run),
+  };
+}
+
+function parseOnboardingResponse(raw: unknown): JobsOnboardingResponse {
+  if (!isRecord(raw) || !Array.isArray(raw.watches)) {
+    throw new Error("Invalid JobsOnboardingResponse contract returned by API.");
+  }
+  return {
+    watches: raw.watches.map(parseJobWatch),
+    sync: parseSyncRunEnvelope(raw.sync),
+  };
+}
+
+function parseJobPostingList(raw: unknown): JobPostingListResponse {
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.postings) ||
+    typeof raw.total !== "number" ||
+    typeof raw.limit !== "number" ||
+    typeof raw.offset !== "number"
+  ) {
+    throw new Error("Invalid JobPostingListResponse contract returned by API.");
+  }
+  return {
+    postings: raw.postings.map(parseJobPosting),
+    total: raw.total,
+    limit: raw.limit,
+    offset: raw.offset,
+  };
+}
+
+export async function fetchJobsBoards(signal?: AbortSignal): Promise<JobsBoardsMetadata> {
+  return apiRequest("/api/v1/jobs/boards", { method: "GET", signal }, parseBoardsMetadata);
+}
+
+export async function fetchJobWatches(signal?: AbortSignal): Promise<JobWatchListResponse> {
+  return apiRequest("/api/v1/jobs/watches", { method: "GET", signal }, parseWatchList);
+}
+
+export async function submitJobsOnboarding(
+  payload: JobsOnboardingPayload,
+): Promise<JobsOnboardingResponse> {
+  return apiRequest(
+    "/api/v1/jobs/watches/onboarding",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    parseOnboardingResponse,
+  );
+}
+
+export async function triggerJobsSync(
+  background = true,
+  watchId?: string,
+): Promise<JobSyncRunEnvelope> {
+  return apiRequest(
+    "/api/v1/jobs/sync",
+    {
+      method: "POST",
+      body: JSON.stringify({ watch_id: watchId ?? null, background }),
+    },
+    parseSyncRunEnvelope,
+  );
+}
+
+export async function fetchLatestJobsSync(
+  signal?: AbortSignal,
+): Promise<LatestJobSyncRunEnvelope> {
+  return apiRequest(
+    "/api/v1/jobs/sync/latest",
+    { method: "GET", signal },
+    parseLatestSyncRunEnvelope,
+  );
+}
+
+export async function fetchJobPostings(
+  params: {
+    status?: JobPostingStatus | null;
+    query?: string;
+    limit?: number;
+    offset?: number;
+  },
+  signal?: AbortSignal,
+): Promise<JobPostingListResponse> {
+  const search = new URLSearchParams();
+  if (params.status) {
+    search.set("status", params.status);
+  }
+  if (params.query && params.query.trim()) {
+    search.set("q", params.query.trim());
+  }
+  search.set("limit", String(params.limit ?? 50));
+  search.set("offset", String(params.offset ?? 0));
+  return apiRequest(
+    `/api/v1/jobs/postings?${search.toString()}`,
+    { method: "GET", signal },
+    parseJobPostingList,
+  );
+}
+
+export async function updateJobPostingStatus(
+  postingId: string,
+  status: JobPostingStatus,
+): Promise<JobPosting> {
+  return apiRequest(
+    `/api/v1/jobs/postings/${encodeURIComponent(postingId)}/status`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    },
+    parseJobPosting,
+  );
+}
