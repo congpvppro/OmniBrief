@@ -220,3 +220,68 @@ def test_env_example_contains_no_real_secrets() -> None:
     scan_env_example_file = _load_env_example_scanner()
     violations = scan_env_example_file(_REPO_ROOT / ".env.example")
     assert violations == [], f".env.example contains non-placeholder secrets: {violations}"
+
+
+def _has_list_annotation(annotation: ast.expr) -> bool:
+    for node in ast.walk(annotation):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            if node.value.id == "list":
+                return True
+    return False
+
+
+def _field_has_max_bound(value: ast.expr | None) -> bool:
+    if not isinstance(value, ast.Call):
+        return False
+    return any(kw.arg in {"max_length", "max_items"} for kw in value.keywords)
+
+
+def test_request_schemas_bound_list_fields() -> None:
+    """Enforce API-01/API-05: request Pydantic list fields must declare `max_length`."""
+    violations: list[str] = []
+    for path in sorted((_BACKEND_APP / "modules").glob("*/schemas.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef) or not node.name.endswith("Request"):
+                continue
+            is_pydantic = any(
+                (isinstance(base, ast.Name) and base.id == "BaseModel")
+                or (isinstance(base, ast.Attribute) and base.attr == "BaseModel")
+                for base in node.bases
+            )
+            if not is_pydantic:
+                continue
+            for stmt in node.body:
+                if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                    continue
+                if _has_list_annotation(stmt.annotation) and not _field_has_max_bound(stmt.value):
+                    violations.append(f"{path.parent.name}/schemas.py:{node.name}.{stmt.target.id}")
+    assert violations == [], (
+        f"Request schema list fields must declare max_length (API-01/API-05): {violations}"
+    )
+
+
+def _is_raw_str_call(node: ast.expr) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "str"
+
+
+def test_services_and_routers_do_not_expose_raw_exception_strings() -> None:
+    """Enforce API-08: disallow assigning `str(exc)` directly to public error fields."""
+    violations: list[str] = []
+    candidates = sorted(
+        list((_BACKEND_APP / "modules").glob("*/service.py"))
+        + list((_BACKEND_APP / "modules").glob("*/router.py"))
+    )
+    for path in candidates:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg in {"error_summary", "detail"} and _is_raw_str_call(kw.value):
+                    violations.append(
+                        f"{path.parent.name}/{path.name}:{node.lineno} ({kw.arg}=str(...))"
+                    )
+    assert violations == [], (
+        f"Services/routers must sanitize internal exceptions before exposing them: {violations}"
+    )

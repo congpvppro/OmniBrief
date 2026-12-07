@@ -143,7 +143,7 @@ class JobsOnboardingRequest(BaseModel):
     """1-click onboarding payload for `POST /api/v1/jobs/watches/onboarding`."""
 
     roles: list[RoleCategory] = Field(min_length=1, max_length=3)
-    work_modes: list[WorkMode] = Field(default_factory=_default_work_modes)
+    work_modes: list[WorkMode] = Field(default_factory=_default_work_modes, max_length=4)
     cities: list[str] = Field(default_factory=list, max_length=10)
     include_starter_ats: bool = False
     background: bool = False

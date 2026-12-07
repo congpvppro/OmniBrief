@@ -25,6 +25,16 @@ if [ -n "$STAGED_PY" ]; then
   git diff --cached --name-only --diff-filter=ACMR -z -- '*.py' | xargs -0 -r "$PYTHON" -m ruff check
   git diff --cached --name-only --diff-filter=ACMR -z -- '*.py' | xargs -0 -r "$PYTHON" -m ruff format --check
 fi
+
+STAGED_FE="$(git diff --cached --name-only --diff-filter=ACMR -- 'frontend/src/*.ts' 'frontend/src/*.tsx')"
+if [ -n "$STAGED_FE" ]; then
+  if command -v node >/dev/null 2>&1 && [ -d "frontend/node_modules" ]; then
+    node frontend/scripts/check-guardrails.mjs
+    npm --prefix frontend run typecheck
+  else
+    echo "pre-commit: node or frontend/node_modules missing; skipping frontend checks." >&2
+  fi
+fi
 '@
 
 $LfContent = $HookContent -replace "`r`n", "`n"
