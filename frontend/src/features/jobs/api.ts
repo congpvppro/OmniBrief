@@ -413,3 +413,13 @@ export async function updateJobPostingStatus(
     parseJobPosting,
   );
 }
+
+export async function deleteJobPosting(postingId: string): Promise<void> {
+  return apiRequest(
+    `/api/v1/jobs/postings/${encodeURIComponent(postingId)}`,
+    {
+      method: "DELETE",
+    },
+    () => undefined,
+  );
+}

@@ -219,6 +219,18 @@ class PersistJobPostingsResult:
 
 
 @dataclass(frozen=True)
+class PruneExpiredPostingsResult:
+    """Counters emitted by end-of-sync deadline pruning (`ADR-0005`)."""
+
+    deleted_count: int
+    marked_expired_count: int
+
+    @property
+    def total_count(self) -> int:
+        return self.deleted_count + self.marked_expired_count
+
+
+@dataclass(frozen=True)
 class JobSyncRunRecord:
     """Persisted Job Scout scan execution run scoped by `owner_id`."""
 
@@ -393,7 +405,18 @@ class JobsRepository(Protocol):
         owner_id: UUID,
         postings: Sequence[UpsertJobPostingData],
         dedup_window_days: int,
+        max_age_days: int | None = None,
     ) -> PersistJobPostingsResult: ...
+
+    async def prune_expired_postings(
+        self,
+        *,
+        owner_id: UUID,
+        now: datetime,
+        max_age_days: int,
+        completed_ats_urls: Sequence[str],
+        seen_ats_url_hashes: Mapping[str, frozenset[str] | set[str]],
+    ) -> PruneExpiredPostingsResult: ...
 
     async def list_job_postings(
         self,
@@ -423,3 +446,5 @@ class JobsRepository(Protocol):
         posting_id: UUID,
         status: JobPostingStatus,
     ) -> JobPostingRecord | None: ...
+
+    async def delete_job_posting(self, *, owner_id: UUID, posting_id: UUID) -> bool: ...

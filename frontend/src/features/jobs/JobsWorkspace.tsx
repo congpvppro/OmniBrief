@@ -48,7 +48,8 @@ function formatScanStatus(latestRun: JobSyncRun | null, isSyncing: boolean): str
     return `Last scan failed (${latestRun.error_summary ?? "error"})`;
   }
   const suffix = latestRun.status === "partial" ? " · partial" : "";
-  return `Scanned ${latestRun.boards_completed}/${latestRun.boards_total} boards · ${latestRun.inserted_count} new · ${latestRun.deduped_count} deduped${suffix}`;
+  const prunedPart = latestRun.pruned_count > 0 ? ` · ${latestRun.pruned_count} pruned` : "";
+  return `Scanned ${latestRun.boards_completed}/${latestRun.boards_total} boards · ${latestRun.inserted_count} new · ${latestRun.deduped_count} deduped${prunedPart}${suffix}`;
 }
 
 export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
@@ -98,6 +99,7 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
     completeOnboarding,
     scanNow,
     setPostingStatus,
+    deletePosting,
   } = useJobScout();
 
   const [isWatchesOpen, setWatchesOpen] = useState(false);
@@ -343,6 +345,7 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
               mutatingPostingId={mutatingPostingId}
               onOpenDetail={openPostingDrawer}
               onUpdateStatus={setPostingStatus}
+              onDeletePosting={deletePosting}
             />
 
             {(hasPrevPage || hasNextPage) && (
@@ -384,6 +387,7 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
         isMutating={selectedPosting !== null && mutatingPostingId === selectedPosting.id}
         onRetryDetail={retryPostingDetail}
         onUpdateStatus={setPostingStatus}
+        onDeletePosting={deletePosting}
         onSelectSkill={(clickedSkill) => {
           setSkill(filters.skill === clickedSkill ? null : clickedSkill);
           closePostingDrawer();

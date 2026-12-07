@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,10 +14,11 @@ from app.infrastructure.http_safety import UnsafeOutboundUrlError
 from app.modules.jobs.adapters.itviec import ItViecAdapter
 from app.modules.jobs.errors import (
     InvalidJobWatchConfigError,
+    JobPostingNotFoundError,
     JobWatchNotFoundError,
     UnsafeJobWatchUrlError,
 )
-from app.modules.jobs.ports import BoardFetchResult, RawJobCandidate
+from app.modules.jobs.ports import BoardFetchResult, JobPostingFilters, RawJobCandidate
 from app.modules.jobs.public import JobsPublicFacade
 from app.modules.jobs.service import JobsService, JobsSyncConfig
 from tests.conftest import (
@@ -441,3 +442,418 @@ async def test_bootstrap_wires_all_six_job_adapters_and_respects_vn_playwright_f
     assert itviec_disabled._browser_fetcher is None
     if container_disabled.http_client is not None:
         await container_disabled.http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_deadline_pruning_protects_saved_and_applied_and_counts_pruned() -> None:
+    repo = InMemoryJobRepository()
+    now = datetime.now(UTC)
+
+    class _MutableAdapter:
+        def __init__(self, board_name: str) -> None:
+            self.board_name = board_name
+            self.result = BoardFetchResult(board=board_name, candidates=())
+
+        async def fetch(self, *, watch: object, results_limit: int) -> BoardFetchResult:
+            _ = (watch, results_limit)
+            return self.result
+
+    linkedin = _MutableAdapter("linkedin")
+    ats = _MutableAdapter("ats")
+    service = JobsService(
+        repository=repo,
+        adapters={"linkedin": linkedin, "ats": ats},
+        sync_config=JobsSyncConfig(max_age_days=21, dedup_window_days=30),
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+    await service.create_watch(
+        actor=actor,
+        name="Prune Watch",
+        keywords=["Engineer"],
+        enabled_boards=["linkedin", "ats"],
+        ats_urls=["https://boards.greenhouse.io/anthropic"],
+    )
+
+    linkedin.result = BoardFetchResult(
+        board="linkedin",
+        candidates=(
+            RawJobCandidate(
+                board="linkedin",
+                external_id="exp-new",
+                apply_url="https://vn.linkedin.com/jobs/view/exp-new",
+                title="Expired New Role",
+                company="Alpha",
+                posted_at=now - timedelta(days=2),
+                expires_at=now - timedelta(hours=1),
+            ),
+            RawJobCandidate(
+                board="linkedin",
+                external_id="exp-saved",
+                apply_url="https://vn.linkedin.com/jobs/view/exp-saved",
+                title="Expired Saved Role",
+                company="Beta",
+                posted_at=now - timedelta(days=2),
+                expires_at=now + timedelta(days=5),
+            ),
+            RawJobCandidate(
+                board="linkedin",
+                external_id="old-ignored",
+                apply_url="https://vn.linkedin.com/jobs/view/old-ignored",
+                title="Old Undated Ignored Role",
+                company="Gamma",
+                posted_at=now - timedelta(days=25),
+            ),
+            RawJobCandidate(
+                board="linkedin",
+                external_id="active-new",
+                apply_url="https://vn.linkedin.com/jobs/view/active-new",
+                title="Active Fresh Role",
+                company="Delta",
+                posted_at=now - timedelta(days=1),
+            ),
+        ),
+    )
+    ats.result = BoardFetchResult(
+        board="ats",
+        candidates=(
+            RawJobCandidate(
+                board="ats",
+                external_id="ats-applied",
+                apply_url="https://boards.greenhouse.io/anthropic/jobs/101",
+                title="ATS Applied Role",
+                company="Anthropic",
+                posted_at=now - timedelta(days=1),
+                ats_board_url="https://boards.greenhouse.io/anthropic",
+            ),
+            RawJobCandidate(
+                board="ats",
+                external_id="ats-new-closed",
+                apply_url="https://boards.greenhouse.io/anthropic/jobs/102",
+                title="ATS Closed New Role",
+                company="Anthropic",
+                posted_at=now - timedelta(days=1),
+                ats_board_url="https://boards.greenhouse.io/anthropic",
+            ),
+        ),
+        board_scan_complete=True,
+        completed_ats_urls=("https://boards.greenhouse.io/anthropic",),
+    )
+
+    # First sync seeds all 6 roles; exp-new (expires_at in past) and old-ignored (posted_at > 21d)
+    # are already expired on arrival and pruned immediately (`new` -> hard-deleted).
+    run1 = await service.trigger_sync(actor=actor, background=False)
+    assert run1.run.inserted_count == 6
+    assert run1.run.pruned_count == 2
+
+    all_after_1, _ = await service.list_postings(actor=actor)
+    by_title = {item.title: item for item in all_after_1}
+    assert set(by_title) == {
+        "Expired Saved Role",
+        "Active Fresh Role",
+        "ATS Applied Role",
+        "ATS Closed New Role",
+    }
+
+    # Mark one saved and one applied, and expire the saved role's deadline in storage.
+    saved_rec = await service.update_posting_status(
+        actor=actor,
+        posting_id=by_title["Expired Saved Role"].id,
+        status="saved",
+    )
+    await service.update_posting_status(
+        actor=actor,
+        posting_id=by_title["ATS Applied Role"].id,
+        status="applied",
+    )
+    from dataclasses import replace
+
+    repo.postings[saved_rec.id] = replace(
+        repo.postings[saved_rec.id],
+        expires_at=now - timedelta(minutes=5),
+    )
+
+    # Second sync:
+    # - LinkedIn only returns Active Fresh Role.
+    # - ATS completes full scan for Anthropic with ONLY 0 jobs (both 101 & 102 closed!).
+    # Expect:
+    # - "ATS Closed New Role" (new) -> hard-deleted
+    # - "ATS Applied Role" (applied) -> preserved with is_expired=True
+    # - "Expired Saved Role" (saved, expires_at < now) -> preserved with is_expired=True
+    # - "Active Fresh Role" -> still active
+    # Total pruned_count = 3 (1 deleted + 2 newly flagged expired).
+    linkedin.result = BoardFetchResult(
+        board="linkedin",
+        candidates=(linkedin.result.candidates[3],),
+    )
+    ats.result = BoardFetchResult(
+        board="ats",
+        candidates=(),
+        board_scan_complete=True,
+        completed_ats_urls=("https://boards.greenhouse.io/anthropic",),
+    )
+
+    run2 = await service.trigger_sync(actor=actor, background=False)
+    assert run2.run.pruned_count == 3
+
+    active_only, active_total = await service.list_postings(actor=actor)
+    assert active_total == 1
+    assert active_only[0].title == "Active Fresh Role"
+
+    with_expired, total_with_expired = await service.list_postings(
+        actor=actor,
+        filters=JobPostingFilters(include_expired=True),
+    )
+    assert total_with_expired == 3
+    expired_map = {p.title: p for p in with_expired}
+    assert expired_map["Expired Saved Role"].is_expired is True
+    assert expired_map["Expired Saved Role"].status == "saved"
+    assert expired_map["ATS Applied Role"].is_expired is True
+    assert expired_map["ATS Applied Role"].status == "applied"
+
+    # Third sync with same state does NOT re-count already-expired protected postings.
+    run3 = await service.trigger_sync(actor=actor, background=False)
+    assert run3.run.pruned_count == 0
+
+    # If ATS role 101 re-opens and is re-seen on an active scan, is_expired clears back to False.
+    ats.result = BoardFetchResult(
+        board="ats",
+        candidates=(
+            RawJobCandidate(
+                board="ats",
+                external_id="ats-applied",
+                apply_url="https://boards.greenhouse.io/anthropic/jobs/101",
+                title="ATS Applied Role",
+                company="Anthropic",
+                posted_at=now,
+                ats_board_url="https://boards.greenhouse.io/anthropic",
+            ),
+        ),
+        board_scan_complete=True,
+        completed_ats_urls=("https://boards.greenhouse.io/anthropic",),
+    )
+    run4 = await service.trigger_sync(actor=actor, background=False)
+    assert run4.run.pruned_count == 0
+    reopened = await service.get_posting(actor=actor, posting_id=expired_map["ATS Applied Role"].id)
+    assert reopened.is_expired is False
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_never_prunes_ats_postings_when_scan_fails_or_is_incomplete() -> None:
+    repo = InMemoryJobRepository()
+    now = datetime.now(UTC)
+
+    class _AtsAdapter:
+        board_name = "ats"
+
+        def __init__(self) -> None:
+            self.fail = False
+
+        async def fetch(self, *, watch: object, results_limit: int) -> BoardFetchResult:
+            _ = (watch, results_limit)
+            if self.fail:
+                return BoardFetchResult(
+                    board="ats",
+                    candidates=(),
+                    board_scan_complete=False,
+                    completed_ats_urls=(),
+                    error="ats (https://boards.greenhouse.io/anthropic) timed out",
+                )
+            return BoardFetchResult(
+                board="ats",
+                candidates=(
+                    RawJobCandidate(
+                        board="ats",
+                        external_id="ats-1",
+                        apply_url="https://boards.greenhouse.io/anthropic/jobs/1",
+                        title="Research Engineer",
+                        company="Anthropic",
+                        posted_at=now,
+                        ats_board_url="https://boards.greenhouse.io/anthropic",
+                    ),
+                ),
+                board_scan_complete=True,
+                completed_ats_urls=("https://boards.greenhouse.io/anthropic",),
+            )
+
+    ats = _AtsAdapter()
+    linkedin = FakeJobSourceAdapter(
+        board_name="linkedin",
+        candidates=[
+            RawJobCandidate(
+                board="linkedin",
+                external_id="li-1",
+                apply_url="https://vn.linkedin.com/jobs/view/li-1",
+                title="Backend Engineer",
+                company="Acme",
+                posted_at=now,
+            ),
+        ],
+    )
+    service = JobsService(
+        repository=repo,
+        adapters={"ats": ats, "linkedin": linkedin},
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+
+    ats_watch = await service.create_watch(
+        actor=actor,
+        name="ATS Watch",
+        keywords=["Research"],
+        enabled_boards=["ats"],
+        ats_urls=["https://boards.greenhouse.io/anthropic"],
+    )
+    li_watch = await service.create_watch(
+        actor=actor,
+        name="LinkedIn Only Watch",
+        keywords=["Backend"],
+        enabled_boards=["linkedin"],
+        ats_urls=[],
+    )
+
+    initial_run = await service.trigger_sync(actor=actor, watch_id=ats_watch.id, background=False)
+    assert initial_run.run.inserted_count == 1
+
+    # Single-watch scan for LinkedIn only: ATS URL is not in completed_ats_urls -> keep ATS role.
+    li_run = await service.trigger_sync(actor=actor, watch_id=li_watch.id, background=False)
+    assert li_run.run.pruned_count == 0
+    postings_after_li, total_li = await service.list_postings(actor=actor)
+    assert total_li == 2
+    assert any(p.title == "Research Engineer" for p in postings_after_li)
+
+    # Full scan where ATS fails (partial run because LinkedIn succeeds):
+    # ATS role MUST NOT be pruned.
+    ats.fail = True
+    partial_run = await service.trigger_sync(actor=actor, background=False)
+    assert partial_run.run.status == "partial"
+    assert partial_run.run.pruned_count == 0
+    postings_after_fail, total_fail = await service.list_postings(actor=actor)
+    assert total_fail == 2
+    assert any(p.title == "Research Engineer" for p in postings_after_fail)
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_ignored_age_fallback_cross_source_ats_pruning_and_delete() -> None:
+    from dataclasses import replace
+
+    repo = InMemoryJobRepository()
+    now = datetime.now(UTC)
+
+    class _DynamicAdapter:
+        def __init__(self, board_name: str) -> None:
+            self.board_name = board_name
+            self.result = BoardFetchResult(board=board_name, candidates=())
+
+        async def fetch(self, *, watch: object, results_limit: int) -> BoardFetchResult:
+            _ = (watch, results_limit)
+            return self.result
+
+    linkedin = _DynamicAdapter("linkedin")
+    ats = _DynamicAdapter("ats")
+    service = JobsService(
+        repository=repo,
+        adapters={"linkedin": linkedin, "ats": ats},
+        sync_config=JobsSyncConfig(max_age_days=21, dedup_window_days=30),
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+    other = ActorContext(user_id=uuid4(), email="other@omnibrief.local", auth_mode="cookie")
+
+    # Watch specifies tighter max_age_days=7.
+    await service.create_watch(
+        actor=actor,
+        name="Short Window",
+        keywords=["AI"],
+        enabled_boards=["linkedin", "ats"],
+        ats_urls=["https://boards.greenhouse.io/scaleai"],
+        max_age_days=7,
+    )
+
+    linkedin.result = BoardFetchResult(
+        board="linkedin",
+        candidates=(
+            RawJobCandidate(
+                board="linkedin",
+                external_id="li-ignored-undated",
+                apply_url="https://vn.linkedin.com/jobs/view/ignored-undated",
+                title="Undated Ignored Role",
+                company="VNG",
+                posted_at=None,
+            ),
+            RawJobCandidate(
+                board="linkedin",
+                external_id="li-merged-ats",
+                apply_url="https://vn.linkedin.com/jobs/view/merged-ats",
+                title="Staff AI Systems Engineer",
+                company="Scale AI",
+                location_raw="Remote",
+                is_remote=True,
+                posted_at=now - timedelta(days=1),
+            ),
+        ),
+    )
+    ats.result = BoardFetchResult(
+        board="ats",
+        candidates=(
+            RawJobCandidate(
+                board="ats",
+                external_id="gh-merged",
+                apply_url="https://boards.greenhouse.io/scaleai/jobs/777",
+                title="Staff AI Systems Engineer",
+                company="Scale AI",
+                location_raw="Remote",
+                is_remote=True,
+                posted_at=now - timedelta(days=1),
+                ats_board_url="https://boards.greenhouse.io/scaleai",
+            ),
+        ),
+        board_scan_complete=True,
+        completed_ats_urls=("https://boards.greenhouse.io/scaleai",),
+    )
+
+    run1 = await service.trigger_sync(actor=actor, background=False)
+    assert run1.run.inserted_count == 2
+    assert run1.run.deduped_count == 1
+    assert run1.run.pruned_count == 0
+
+    items, _ = await service.list_postings(actor=actor)
+    by_title = {p.title: p for p in items}
+    ignored_rec = await service.update_posting_status(
+        actor=actor,
+        posting_id=by_title["Undated Ignored Role"].id,
+        status="ignored",
+    )
+    # Age first_seen_at past watch's 7-day max_age_days (with posted_at=None).
+    repo.postings[ignored_rec.id] = replace(
+        repo.postings[ignored_rec.id],
+        first_seen_at=now - timedelta(days=8),
+    )
+    linkedin.result = BoardFetchResult(board="linkedin", candidates=())
+
+    # On sync 2, Stage-2 merged posting is still returned by ATS -> MUST NOT be pruned!
+    # Meanwhile undated ignored posting (> 7d first_seen_at) IS hard-deleted!
+    run2 = await service.trigger_sync(actor=actor, background=False)
+    assert run2.run.pruned_count == 1
+    after_run2, total_run2 = await service.list_postings(actor=actor)
+    assert total_run2 == 1
+    merged_id = after_run2[0].id
+    assert after_run2[0].title == "Staff AI Systems Engineer"
+
+    # Now close it on ATS (empty completed scan) -> hard-deleted because status is `new`.
+    ats.result = BoardFetchResult(
+        board="ats",
+        candidates=(),
+        board_scan_complete=True,
+        completed_ats_urls=("https://boards.greenhouse.io/scaleai",),
+    )
+    run3 = await service.trigger_sync(actor=actor, background=False)
+    assert run3.run.pruned_count == 1
+    _, total_run3 = await service.list_postings(actor=actor)
+    assert total_run3 == 0
+
+    # Verify delete_posting service enforces owner scope and raises JobPostingNotFoundError.
+    with pytest.raises(JobPostingNotFoundError):
+        await service.delete_posting(actor=other, posting_id=merged_id)
+    with pytest.raises(JobPostingNotFoundError):
+        await service.delete_posting(actor=actor, posting_id=merged_id)

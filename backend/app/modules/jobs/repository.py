@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
@@ -38,6 +38,8 @@ from app.modules.jobs.domain import (
     SalaryInterval,
     SeniorityLevel,
     WorkMode,
+    canonicalize_job_url,
+    compute_canonical_url_hash,
 )
 from app.modules.jobs.models import JobPostingModel, JobSyncRunModel, JobWatchModel
 from app.modules.jobs.ports import (
@@ -50,6 +52,7 @@ from app.modules.jobs.ports import (
     JobWatchRecord,
     NewJobWatchData,
     PersistJobPostingsResult,
+    PruneExpiredPostingsResult,
     UpdateJobWatchData,
     UpsertJobPostingData,
 )
@@ -103,6 +106,72 @@ def merge_seen_sources(
                     merged_entry[field_key] = field_val
             merged[existing_idx] = merged_entry
     return tuple(merged)
+
+
+def normalize_ats_board_url(raw_url: str) -> str:
+    """Normalize an ATS board URL consistently across ingestion and deadline pruning."""
+    trimmed = raw_url.strip()
+    if not trimmed:
+        return ""
+    try:
+        return canonicalize_job_url(trimmed)
+    except ValueError:
+        return trimmed.rstrip("/")
+
+
+def _safe_url_hash(raw_url: str) -> str | None:
+    try:
+        return compute_canonical_url_hash(canonicalize_job_url(raw_url))
+    except ValueError:
+        return None
+
+
+def is_missing_from_completed_ats(
+    *,
+    canonical_url_hash: str,
+    apply_url: str,
+    raw_metadata_json: Mapping[str, object],
+    seen_sources: Sequence[Mapping[str, object]],
+    completed_ats_urls: Collection[str],
+    seen_ats_url_hashes: Mapping[str, Collection[str]],
+) -> bool:
+    """Return True when a posting's ATS board completed a full scan without seeing this role."""
+    if not completed_ats_urls:
+        return False
+
+    linked_sources: list[tuple[str, str]] = []
+    meta_ats_url = raw_metadata_json.get("ats_board_url")
+    if isinstance(meta_ats_url, str) and meta_ats_url.strip():
+        linked_sources.append((normalize_ats_board_url(meta_ats_url), apply_url))
+
+    for entry in seen_sources:
+        entry_ats_url = entry.get("ats_board_url")
+        if isinstance(entry_ats_url, str) and entry_ats_url.strip():
+            src_apply = entry.get("apply_url")
+            linked_sources.append(
+                (
+                    normalize_ats_board_url(entry_ats_url),
+                    str(src_apply) if isinstance(src_apply, str) and src_apply else apply_url,
+                )
+            )
+
+    if not linked_sources:
+        return False
+
+    completed_set = {normalize_ats_board_url(u) for u in completed_ats_urls if u.strip()}
+    for norm_ats_url, src_apply_url in linked_sources:
+        if norm_ats_url not in completed_set:
+            continue
+        seen_hashes = seen_ats_url_hashes.get(norm_ats_url, ())
+        candidate_hashes = {canonical_url_hash}
+        for url_candidate in (apply_url, src_apply_url):
+            hashed = _safe_url_hash(url_candidate)
+            if hashed is not None:
+                candidate_hashes.add(hashed)
+        if not any(h in seen_hashes for h in candidate_hashes):
+            return True
+
+    return False
 
 
 def _prefer_apply_url(
@@ -637,6 +706,7 @@ class SqlJobRepository:
         owner_id: UUID,
         postings: Sequence[UpsertJobPostingData],
         dedup_window_days: int,
+        max_age_days: int | None = None,
     ) -> PersistJobPostingsResult:
         if not postings:
             return PersistJobPostingsResult(0, 0, 0)
@@ -713,9 +783,13 @@ class SqlJobRepository:
                             matched.salary_interval = item.salary_interval
                         if matched.salary_raw is None and item.salary_raw is not None:
                             matched.salary_raw = item.salary_raw
-                        if matched.posted_at is None and item.posted_at is not None:
+                        if item.posted_at is not None and (
+                            matched.posted_at is None or item.posted_at > matched.posted_at
+                        ):
                             matched.posted_at = item.posted_at
-                        if matched.expires_at is None and item.expires_at is not None:
+                        if item.expires_at is not None and (
+                            matched.expires_at is None or item.expires_at > matched.expires_at
+                        ):
                             matched.expires_at = item.expires_at
                         if matched.city is None and item.city is not None:
                             matched.city = item.city
@@ -733,6 +807,18 @@ class SqlJobRepository:
                         ):
                             matched.employment_type = item.employment_type
                         matched.last_seen_at = max(matched.last_seen_at, item.fetched_at)
+                        if matched.is_expired:
+                            age_anchor = matched.posted_at or matched.first_seen_at
+                            expired_by_deadline = (
+                                matched.expires_at is not None and matched.expires_at < now
+                            )
+                            expired_by_age = (
+                                matched.expires_at is None
+                                and max_age_days is not None
+                                and age_anchor < now - timedelta(days=max(1, max_age_days))
+                            )
+                            if not expired_by_deadline and not expired_by_age:
+                                matched.is_expired = False
                         matched.updated_at = now
                         await session.flush()
 
@@ -958,3 +1044,129 @@ class SqlJobRepository:
                 )
                 row = (await session.execute(stmt)).scalar_one_or_none()
                 return _to_posting_record(row) if row is not None else None
+
+    async def prune_expired_postings(
+        self,
+        *,
+        owner_id: UUID,
+        now: datetime,
+        max_age_days: int,
+        completed_ats_urls: Sequence[str],
+        seen_ats_url_hashes: Mapping[str, frozenset[str] | set[str]],
+    ) -> PruneExpiredPostingsResult:
+        age_cutoff = now - timedelta(days=max(1, max_age_days))
+        normalized_completed = [
+            normalize_ats_board_url(url) for url in completed_ats_urls if url and url.strip()
+        ]
+        normalized_seen: dict[str, set[str]] = {
+            normalize_ats_board_url(board_url): set(hashes)
+            for board_url, hashes in seen_ats_url_hashes.items()
+            if board_url and board_url.strip()
+        }
+
+        async with self._session_factory() as session:
+            async with session.begin():
+                missing_ats_ids: list[UUID] = []
+                if normalized_completed:
+                    candidate_rows = (
+                        await session.execute(
+                            select(
+                                JobPostingModel.id,
+                                JobPostingModel.canonical_url_hash,
+                                JobPostingModel.apply_url,
+                                JobPostingModel.raw_metadata_json,
+                                JobPostingModel.seen_sources,
+                            ).where(
+                                JobPostingModel.owner_id == owner_id,
+                                or_(
+                                    JobPostingModel.status.in_(("new", "ignored")),
+                                    JobPostingModel.is_expired.is_(False),
+                                ),
+                            )
+                        )
+                    ).all()
+                    for row in candidate_rows:
+                        row_id, url_hash, apply_url, raw_meta, seen_srcs = cast(
+                            tuple[
+                                UUID,
+                                str,
+                                str,
+                                Mapping[str, object] | None,
+                                Sequence[Mapping[str, object]] | None,
+                            ],
+                            tuple(row),
+                        )
+                        if is_missing_from_completed_ats(
+                            canonical_url_hash=url_hash,
+                            apply_url=apply_url,
+                            raw_metadata_json=raw_meta or {},
+                            seen_sources=seen_srcs or (),
+                            completed_ats_urls=normalized_completed,
+                            seen_ats_url_hashes=normalized_seen,
+                        ):
+                            missing_ats_ids.append(row_id)
+
+                expired_clauses: list[ColumnElement[bool]] = [
+                    JobPostingModel.expires_at.is_not(None) & (JobPostingModel.expires_at < now),
+                    JobPostingModel.expires_at.is_(None)
+                    & (
+                        func.coalesce(JobPostingModel.posted_at, JobPostingModel.first_seen_at)
+                        < age_cutoff
+                    ),
+                ]
+                if missing_ats_ids:
+                    expired_clauses.append(JobPostingModel.id.in_(missing_ats_ids))
+                expired_expr = or_(*expired_clauses)
+
+                deleted_ids = (
+                    (
+                        await session.execute(
+                            delete(JobPostingModel)
+                            .where(
+                                JobPostingModel.owner_id == owner_id,
+                                JobPostingModel.status.in_(("new", "ignored")),
+                                expired_expr,
+                            )
+                            .returning(JobPostingModel.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+
+                marked_ids = (
+                    (
+                        await session.execute(
+                            update(JobPostingModel)
+                            .where(
+                                JobPostingModel.owner_id == owner_id,
+                                JobPostingModel.status.in_(("saved", "applied")),
+                                JobPostingModel.is_expired.is_(False),
+                                expired_expr,
+                            )
+                            .values(is_expired=True, updated_at=now)
+                            .returning(JobPostingModel.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+
+                return PruneExpiredPostingsResult(
+                    deleted_count=len(deleted_ids),
+                    marked_expired_count=len(marked_ids),
+                )
+
+    async def delete_job_posting(self, *, owner_id: UUID, posting_id: UUID) -> bool:
+        async with self._session_factory() as session:
+            async with session.begin():
+                stmt = (
+                    delete(JobPostingModel)
+                    .where(
+                        JobPostingModel.owner_id == owner_id,
+                        JobPostingModel.id == posting_id,
+                    )
+                    .returning(JobPostingModel.id)
+                )
+                deleted_id = (await session.execute(stmt)).scalar_one_or_none()
+                return deleted_id is not None

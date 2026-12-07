@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiProblemError } from "../../shared/api/client";
 import {
   createJobWatch,
+  deleteJobPosting,
   deleteJobWatch,
   fetchJobPostingDetail,
   fetchJobPostingFacets,
@@ -401,6 +402,45 @@ export function useJobScout() {
     setDetailError(null);
   }, []);
 
+  const deletePosting = useCallback(
+    async (postingId: string): Promise<boolean> => {
+      setMutatingPostingId(postingId);
+      setErrorMessage(null);
+      try {
+        await deleteJobPosting(postingId);
+        if (!mountedRef.current) {
+          return false;
+        }
+        setPostings((prev) => prev.filter((item) => item.id !== postingId));
+        setTotal((prev) => Math.max(0, prev - 1));
+        if (selectedPostingId === postingId || selectedPostingDetail?.id === postingId) {
+          closePostingDrawer();
+        }
+        const currentFilters = filtersRef.current;
+        void loadFacetsSafely(currentFilters.status, currentFilters.includeExpired).then(
+          (nextFacets) => {
+            if (mountedRef.current) {
+              setFacets(nextFacets);
+            }
+          },
+          () => undefined,
+        );
+        return true;
+      } catch (error: unknown) {
+        if (!mountedRef.current) {
+          return false;
+        }
+        setErrorMessage(toErrorMessage(error, "Failed to delete job posting."));
+        return false;
+      } finally {
+        if (mountedRef.current) {
+          setMutatingPostingId(null);
+        }
+      }
+    },
+    [closePostingDrawer, loadFacetsSafely, selectedPostingDetail?.id, selectedPostingId],
+  );
+
   const retryPostingDetail = useCallback((): void => {
     if (selectedPostingId) {
       void loadPostingDetail(selectedPostingId);
@@ -621,5 +661,6 @@ export function useJobScout() {
     completeOnboarding,
     scanNow,
     setPostingStatus,
+    deletePosting,
   };
 }

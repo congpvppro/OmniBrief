@@ -1,4 +1,4 @@
-import { Bookmark, Check, ExternalLink, EyeOff, Layers, MapPin } from "lucide-react";
+import { Bookmark, Check, ExternalLink, EyeOff, Layers, MapPin, Trash2 } from "lucide-react";
 import type { JobPosting, JobPostingStatus } from "./types";
 import {
   formatBoardName,
@@ -15,6 +15,7 @@ interface JobCardGridProps {
   mutatingPostingId: string | null;
   onOpenDetail: (postingId: string) => void;
   onUpdateStatus: (postingId: string, status: JobPostingStatus) => Promise<void>;
+  onDeletePosting: (postingId: string) => Promise<boolean>;
 }
 
 export function JobCardGrid({
@@ -22,6 +23,7 @@ export function JobCardGrid({
   mutatingPostingId,
   onOpenDetail,
   onUpdateStatus,
+  onDeletePosting,
 }: JobCardGridProps) {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -308,6 +310,21 @@ export function JobCardGrid({
                   title={isIgnored ? "Restore to New" : "Ignore"}
                 >
                   <EyeOff size={13} aria-hidden="true" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isMutating}
+                  aria-label={`Delete ${posting.title}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void onDeletePosting(posting.id);
+                  }}
+                  className="ob-btn ob-btn-secondary min-h-[32px] px-2 text-[12px]"
+                  style={{ color: "var(--danger)" }}
+                  title="Delete posting"
+                >
+                  <Trash2 size={13} aria-hidden="true" />
                 </button>
               </div>
 

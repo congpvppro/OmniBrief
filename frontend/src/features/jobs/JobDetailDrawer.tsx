@@ -6,6 +6,7 @@ import {
   EyeOff,
   Layers,
   MapPin,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
@@ -28,6 +29,7 @@ interface JobDetailDrawerProps {
   isMutating: boolean;
   onRetryDetail: () => void;
   onUpdateStatus: (postingId: string, status: JobPostingStatus) => Promise<void>;
+  onDeletePosting: (postingId: string) => Promise<boolean>;
   onSelectSkill?: (skill: string) => void;
   onSelectLabel?: (label: string) => void;
   onClose: () => void;
@@ -48,6 +50,7 @@ export function JobDetailDrawer({
   isMutating,
   onRetryDetail,
   onUpdateStatus,
+  onDeletePosting,
   onSelectSkill,
   onSelectLabel,
   onClose,
@@ -243,6 +246,17 @@ export function JobDetailDrawer({
             >
               <EyeOff size={14} aria-hidden="true" />
               <span>{isIgnored ? "Ignored" : "Ignore"}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isMutating}
+              onClick={() => void onDeletePosting(posting.id)}
+              className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+              style={{ color: "var(--danger)" }}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+              <span>Delete</span>
             </button>
           </div>
 

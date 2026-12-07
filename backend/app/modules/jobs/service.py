@@ -513,8 +513,14 @@ class JobsService:
             "apply_url": canonical_url,
             "seen_at": fetched_at.isoformat(),
         }
+        raw_meta = dict(candidate.raw_metadata)
         if candidate.ats_board_url:
-            seen_entry["ats_board_url"] = candidate.ats_board_url
+            try:
+                norm_ats_board = canonicalize_job_url(candidate.ats_board_url)
+            except ValueError:
+                norm_ats_board = candidate.ats_board_url.strip().rstrip("/")
+            seen_entry["ats_board_url"] = norm_ats_board
+            raw_meta.setdefault("ats_board_url", norm_ats_board)
 
         item = UpsertJobPostingData(
             primary_board=candidate.board,
@@ -542,7 +548,7 @@ class JobsService:
             skills=classified.skills,
             description_clean=classified.description_clean,
             seen_sources=(seen_entry,),
-            raw_metadata_json=dict(candidate.raw_metadata),
+            raw_metadata_json=raw_meta,
             expires_at=candidate.expires_at,
             posted_at=candidate.posted_at,
             fetched_at=fetched_at,
@@ -565,6 +571,13 @@ class JobsService:
         pruned_count = 0
         board_results: dict[str, object] = {}
         board_errors: list[str] = []
+        completed_ats_urls: set[str] = set()
+        seen_ats_url_hashes: dict[str, set[str]] = {}
+        effective_max_age_days = (
+            min(self._sync_config.max_age_days, *(w.max_age_days for w in watches))
+            if watches
+            else self._sync_config.max_age_days
+        )
 
         try:
             for watch in watches:
@@ -595,16 +608,49 @@ class JobsService:
                             "error": fetch_res.error,
                         }
                     else:
+                        for raw_ats_url in fetch_res.completed_ats_urls:
+                            trimmed_ats = raw_ats_url.strip()
+                            if not trimmed_ats:
+                                continue
+                            try:
+                                norm_completed_ats = canonicalize_job_url(trimmed_ats)
+                            except ValueError:
+                                norm_completed_ats = trimmed_ats.rstrip("/")
+                            completed_ats_urls.add(norm_completed_ats)
+
+                        single_completed_ats: str | None = None
+                        if (
+                            fetch_res.board == "ats"
+                            and fetch_res.error is None
+                            and len(fetch_res.completed_ats_urls) == 1
+                        ):
+                            raw_single = fetch_res.completed_ats_urls[0].strip()
+                            if raw_single:
+                                try:
+                                    single_completed_ats = canonicalize_job_url(raw_single)
+                                except ValueError:
+                                    single_completed_ats = raw_single.rstrip("/")
+
                         to_upsert: list[UpsertJobPostingData] = []
                         for cand in fetch_res.candidates:
                             built = await self._build_upsert_posting(cand, fetched_at=now)
                             if built is not None:
                                 to_upsert.append(built)
+                                raw_board_url = cand.ats_board_url or single_completed_ats
+                                if raw_board_url:
+                                    try:
+                                        norm_board_url = canonicalize_job_url(raw_board_url)
+                                    except ValueError:
+                                        norm_board_url = raw_board_url.strip().rstrip("/")
+                                    seen_ats_url_hashes.setdefault(norm_board_url, set()).add(
+                                        built.canonical_url_hash
+                                    )
 
                         persist_res = await self._repository.upsert_job_postings(
                             owner_id=actor.user_id,
                             postings=to_upsert,
                             dedup_window_days=self._sync_config.dedup_window_days,
+                            max_age_days=effective_max_age_days,
                         )
                         boards_completed += 1
                         fetched_count += len(fetch_res.candidates)
@@ -656,6 +702,15 @@ class JobsService:
                     pruned_count=pruned_count,
                     board_results_json=board_results,
                 )
+
+            prune_res = await self._repository.prune_expired_postings(
+                owner_id=actor.user_id,
+                now=datetime.now(UTC),
+                max_age_days=effective_max_age_days,
+                completed_ats_urls=sorted(completed_ats_urls),
+                seen_ats_url_hashes=seen_ats_url_hashes,
+            )
+            pruned_count = prune_res.total_count
 
             final_status: Literal["completed", "partial"] = (
                 "partial" if board_errors else "completed"
@@ -758,6 +813,15 @@ class JobsService:
         if updated is None:
             raise JobPostingNotFoundError("Requested Job Posting was not found.")
         return updated
+
+    async def delete_posting(self, *, actor: ActorContext, posting_id: UUID) -> None:
+        """Permanently delete a Job Posting owned by `actor.user_id` or raise 404."""
+        deleted = await self._repository.delete_job_posting(
+            owner_id=actor.user_id,
+            posting_id=posting_id,
+        )
+        if not deleted:
+            raise JobPostingNotFoundError("Requested Job Posting was not found.")
 
     async def shutdown(self) -> None:
         """Cancel and await any background job scans during application shutdown."""
