@@ -1,0 +1,236 @@
+"""Unit tests for SqlJobRepository query bounds and InMemoryJobRepository dedup/locking."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.dialects import postgresql
+
+from app.modules.jobs.domain import (
+    canonicalize_job_url,
+    compute_canonical_url_hash,
+    compute_dedup_fingerprint,
+    normalize_company_name,
+)
+from app.modules.jobs.ports import JobPostingFilters, NewJobWatchData, UpsertJobPostingData
+from app.modules.jobs.repository import SqlJobRepository
+from tests.conftest import InMemoryJobRepository
+
+
+class _FakeResult:
+    def __init__(self, *, scalar_value: Any = None, all_rows: list[Any] | None = None) -> None:
+        self._scalar_value = scalar_value
+        self._all_rows = all_rows or []
+
+    def scalars(self) -> _FakeResult:
+        return self
+
+    def all(self) -> list[Any]:
+        return list(self._all_rows)
+
+
+class _FakeAsyncSession:
+    def __init__(self, on_execute: Callable[[Any], _FakeResult]) -> None:
+        self._on_execute = on_execute
+
+    async def __aenter__(self) -> _FakeAsyncSession:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        return None
+
+    async def execute(self, stmt: Any, params: Any = None) -> _FakeResult:
+        _ = params
+        return self._on_execute(stmt)
+
+    async def scalar(self, stmt: Any, params: Any = None) -> Any:
+        _ = params
+        return self._on_execute(stmt)._scalar_value
+
+    async def scalars(self, stmt: Any, params: Any = None) -> _FakeResult:
+        _ = params
+        return self._on_execute(stmt)
+
+
+def _compile_pg(stmt: Any) -> str:
+    dialect_factory: Any = postgresql.dialect
+    return str(stmt.compile(dialect=dialect_factory()))
+
+
+@pytest.mark.asyncio
+async def test_sql_job_repository_list_postings_enforces_owner_scope_and_bounds() -> None:
+    owner_id = uuid4()
+    compiled_sql: list[str] = []
+
+    def _on_execute(stmt: Any) -> _FakeResult:
+        compiled_sql.append(_compile_pg(stmt))
+        return _FakeResult(scalar_value=0, all_rows=[])
+
+    repo = SqlJobRepository(lambda: _FakeAsyncSession(_on_execute))  # type: ignore[arg-type]
+    items, total = await repo.list_job_postings(
+        owner_id=owner_id,
+        filters=JobPostingFilters(status="new", role_category="ai_ml", query="100%_test"),
+        limit=25,
+        offset=10,
+    )
+
+    assert items == []
+    assert total == 0
+    assert len(compiled_sql) == 2
+    list_sql = compiled_sql[1].lower()
+    assert "job_postings.owner_id" in list_sql
+    assert "limit" in list_sql
+    assert "offset" in list_sql
+
+
+@pytest.mark.asyncio
+async def test_in_memory_job_repository_two_stage_dedup_and_single_run_lock() -> None:
+    repo = InMemoryJobRepository()
+    owner_id = uuid4()
+    other_owner_id = uuid4()
+    now = datetime.now(UTC)
+
+    watch = await repo.create_watch(
+        owner_id=owner_id,
+        data=NewJobWatchData(
+            name="AI Vietnam",
+            keywords=("AI Engineer",),
+            location="Ho Chi Minh City",
+            country="Vietnam",
+            include_remote=True,
+            enabled_boards=("linkedin", "indeed"),
+            ats_urls=(),
+        ),
+    )
+    assert len(await repo.list_watches(owner_id=owner_id)) == 1
+    assert await repo.list_watches(owner_id=other_owner_id) == []
+    assert watch.name == "AI Vietnam"
+
+    fp = compute_dedup_fingerprint(
+        company="Acme AI Corp",
+        title="Senior AI Engineer",
+        city="Ho Chi Minh City",
+        work_mode="hybrid",
+    )
+    li_url = canonicalize_job_url("https://vn.linkedin.com/jobs/view/111/")
+    in_url = canonicalize_job_url("https://vn.indeed.com/viewjob?jk=222")
+
+    res1 = await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[
+            UpsertJobPostingData(
+                primary_board="linkedin",
+                external_id="li-111",
+                apply_url=li_url,
+                canonical_url_hash=compute_canonical_url_hash(li_url),
+                dedup_fingerprint=fp,
+                title="Senior AI Engineer",
+                company="Acme AI Corp",
+                company_normalized=normalize_company_name("Acme AI Corp"),
+                location_raw="Ho Chi Minh City",
+                country="Vietnam",
+                city="Ho Chi Minh City",
+                role_category="ai_ml",
+                work_mode="hybrid",
+                seniority="senior",
+                employment_type="full_time",
+                salary_min=None,
+                salary_max=None,
+                salary_currency=None,
+                salary_interval=None,
+                salary_raw=None,
+                source_tags=("Python",),
+                labels=("ai-ml", "hybrid"),
+                skills=("Python",),
+                description_clean="Short summary.",
+                seen_sources=(
+                    {
+                        "board": "linkedin",
+                        "external_id": "li-111",
+                        "apply_url": li_url,
+                        "seen_at": now.isoformat(),
+                    },
+                ),
+                raw_metadata_json={"site": "linkedin"},
+                expires_at=None,
+                posted_at=now - timedelta(days=1),
+                fetched_at=now,
+            )
+        ],
+    )
+    assert res1.inserted_count == 1
+    assert res1.deduped_count == 0
+
+    # Stage 2 fingerprint merge from Indeed with richer description and salary.
+    res2 = await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[
+            UpsertJobPostingData(
+                primary_board="indeed",
+                external_id="in-222",
+                apply_url=in_url,
+                canonical_url_hash=compute_canonical_url_hash(in_url),
+                dedup_fingerprint=fp,
+                title="Senior AI Engineer",
+                company="Acme AI",
+                company_normalized=normalize_company_name("Acme AI"),
+                location_raw="TP.HCM",
+                country="Vietnam",
+                city="Ho Chi Minh City",
+                role_category="ai_ml",
+                work_mode="hybrid",
+                seniority="senior",
+                employment_type="full_time",
+                salary_min=40_000_000,
+                salary_max=60_000_000,
+                salary_currency="VND",
+                salary_interval="monthly",
+                salary_raw="40 - 60 triệu",
+                source_tags=("PyTorch",),
+                labels=("ai-ml", "hybrid", "salary-disclosed"),
+                skills=("PyTorch",),
+                description_clean="Full detailed job description with RAG and PyTorch stack.",
+                seen_sources=(
+                    {
+                        "board": "indeed",
+                        "external_id": "in-222",
+                        "apply_url": in_url,
+                        "seen_at": now.isoformat(),
+                    },
+                ),
+                raw_metadata_json={"site": "indeed"},
+                expires_at=None,
+                posted_at=now,
+                fetched_at=now,
+            )
+        ],
+    )
+    assert res2.inserted_count == 0
+    assert res2.deduped_count == 1
+
+    postings, total = await repo.list_job_postings(
+        owner_id=owner_id, filters=JobPostingFilters(), limit=20, offset=0
+    )
+    assert total == 1
+    merged = postings[0]
+    assert len(merged.seen_sources) == 2
+    assert merged.salary_min == 40_000_000
+    assert "Full detailed job description" in merged.description_clean
+    assert set(merged.skills) == {"Python", "PyTorch"}
+
+    # Per-owner single-run scan lock prevents concurrent runs.
+    async with repo.sync_execution_lock(
+        owner_id=owner_id, trigger_type="manual", boards_total=2, stale_after_seconds=600.0
+    ) as acq1:
+        assert acq1.acquired is True
+        async with repo.sync_execution_lock(
+            owner_id=owner_id, trigger_type="manual", boards_total=2, stale_after_seconds=600.0
+        ) as acq2:
+            assert acq2.acquired is False
+            assert acq2.run.id == acq1.run.id

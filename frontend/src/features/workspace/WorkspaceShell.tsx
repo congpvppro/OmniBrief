@@ -12,6 +12,7 @@ import type { OwnerSession } from "../../shared/api/types";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
 import { EmailWorkspace } from "../email/EmailWorkspace";
+import { JobsWorkspace } from "../jobs/JobsWorkspace";
 import { ArticleList } from "../news/ArticleList";
 import { ArticleReaderPane } from "../news/ArticleReaderPane";
 import { BriefFilterBar } from "../news/BriefFilterBar";
@@ -387,114 +388,6 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
   );
 }
 
-function JobsPlaceholderWorkspace({ errorMessage = null }: { errorMessage?: string | null }) {
-  return (
-    <main id="main-content" className="flex flex-col min-w-0">
-      <header
-        className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
-        style={{ borderColor: "var(--border-hairline)" }}
-      >
-        <div>
-          <div className="flex items-center gap-3">
-            <h1 className="font-editorial text-[26px] font-medium tracking-tight m-0">Jobs</h1>
-            <span
-              className="font-mono-tech text-[12px] px-2.5 py-0.5 rounded-md border"
-              style={{
-                backgroundColor: "var(--accent-soft)",
-                borderColor: "var(--accent)",
-                color: "var(--accent)",
-              }}
-            >
-              Job Scout · Phase 3
-            </span>
-          </div>
-          <p className="font-mono-tech text-[13px] mt-1 mb-0" style={{ color: "var(--ink-muted)" }}>
-            Full-canvas job discovery across JobSpy, direct company ATS boards, and Vietnam portals
-          </p>
-        </div>
-      </header>
-
-      {errorMessage && (
-        <div className="px-6 pt-4">
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
-            style={{
-              backgroundColor: "var(--danger-soft)",
-              borderColor: "var(--danger)",
-              color: "var(--danger)",
-            }}
-          >
-            <span>{errorMessage}</span>
-          </div>
-        </div>
-      )}
-
-      <section
-        aria-label="Jobs workspace"
-        className="flex-1 p-6 overflow-y-auto flex items-center justify-center"
-      >
-        <div
-          className="max-w-3xl w-full p-7 rounded-xl border space-y-6"
-          style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: "var(--border-hairline)",
-          }}
-        >
-          <div className="space-y-2">
-            <p
-              className="font-mono-tech text-[12px] uppercase tracking-wider m-0"
-              style={{ color: "var(--accent)" }}
-            >
-              Full-canvas discovery ready
-            </p>
-            <h2 className="font-editorial text-[24px] font-medium leading-snug m-0">
-              Engineering & AI Job Scout workspace
-            </h2>
-            <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-secondary)" }}>
-              Dedicated full-width canvas for multi-board job aggregation, Source-First Hybrid
-              Labeling, cross-source deduplication, and 21-day deadline pruning.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {[
-              {
-                title: "JobSpy Global & VN",
-                detail: "LinkedIn and Indeed queries across Vietnam and Global Remote roles.",
-              },
-              {
-                title: "Direct Company ATS",
-                detail: "Greenhouse, Lever, Ashby, and Workday primary-source career boards.",
-              },
-              {
-                title: "Vietnam Native Portals",
-                detail: "TopDev, VietnamWorks, and ITViec with native taxonomy and VND/USD salaries.",
-              },
-            ].map((track) => (
-              <div
-                key={track.title}
-                className="p-4 rounded-lg border space-y-1.5"
-                style={{
-                  backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--border-hairline)",
-                }}
-              >
-                <p className="text-[14px] font-semibold m-0" style={{ color: "var(--ink-primary)" }}>
-                  {track.title}
-                </p>
-                <p className="text-[13px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-                  {track.detail}
-                </p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
-    </main>
-  );
-}
-
 export function WorkspaceShell({
   actor,
   theme,
@@ -670,7 +563,7 @@ export function WorkspaceShell({
       </aside>
 
       {activeTab === "jobs" ? (
-        <JobsPlaceholderWorkspace errorMessage={errorMessage} />
+        <JobsWorkspace errorMessage={errorMessage} />
       ) : activeTab === "emails" ? (
         <EmailWorkspace errorMessage={errorMessage} />
       ) : (

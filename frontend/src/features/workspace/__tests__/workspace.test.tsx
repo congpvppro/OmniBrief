@@ -95,6 +95,18 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
       if (url.endsWith("/api/v1/news/sync/latest")) {
         return jsonResponse({ run: null });
       }
+      if (url.endsWith("/api/v1/jobs/boards")) {
+        return jsonResponse({ boards: [], role_presets: [], ats_presets: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/watches")) {
+        return jsonResponse({ watches: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      if (url.includes("/api/v1/jobs/postings")) {
+        return jsonResponse({ postings: [], total: 0, limit: 50, offset: 0 });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -146,6 +158,18 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
       }
       if (url.endsWith("/api/v1/news/sync/latest")) {
         return jsonResponse({ run: null });
+      }
+      if (url.endsWith("/api/v1/jobs/boards")) {
+        return jsonResponse({ boards: [], role_presets: [], ats_presets: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/watches")) {
+        return jsonResponse({ watches: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      if (url.includes("/api/v1/jobs/postings")) {
+        return jsonResponse({ postings: [], total: 0, limit: 50, offset: 0 });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -233,6 +257,18 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
       if (url.endsWith("/api/v1/news/sync/latest")) {
         return jsonResponse({ run: null });
       }
+      if (url.endsWith("/api/v1/jobs/boards")) {
+        return jsonResponse({ boards: [], role_presets: [], ats_presets: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/watches")) {
+        return jsonResponse({ watches: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      if (url.includes("/api/v1/jobs/postings")) {
+        return jsonResponse({ postings: [], total: 0, limit: 50, offset: 0 });
+      }
       throw new Error(`Unexpected fetch: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -258,6 +294,18 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
           email: "owner@omnibrief.local",
           auth_mode: "cookie",
         });
+      }
+      if (url.endsWith("/api/v1/jobs/boards")) {
+        return jsonResponse({ boards: [], role_presets: [], ats_presets: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/watches")) {
+        return jsonResponse({ watches: [] });
+      }
+      if (url.endsWith("/api/v1/jobs/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      if (url.includes("/api/v1/jobs/postings")) {
+        return jsonResponse({ postings: [], total: 0, limit: 50, offset: 0 });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });

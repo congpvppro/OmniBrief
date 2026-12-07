@@ -1,0 +1,191 @@
+"""Real PostgreSQL 16 integration tests for Job Scout tables, partial lock, and persistence."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from app.main import create_app
+from app.modules.jobs.models import JobSyncRunModel
+from app.modules.jobs.ports import BoardFetchResult, JobWatchRecord, RawJobCandidate
+from tests.conftest import (
+    DEFAULT_TEST_OWNER_ID,
+    make_test_email_settings,
+    make_test_embedding_settings,
+    make_test_gmail_oauth_settings,
+    make_test_jev_settings,
+    make_test_llm_settings,
+    make_test_settings,
+)
+
+_TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+def _normalize_asyncpg_url(url: str) -> str:
+    if url.startswith("postgresql://"):
+        return url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    return url
+
+
+class _PgFakeJobBoardAdapter:
+    def __init__(self, board_name: str, candidates: tuple[RawJobCandidate, ...]) -> None:
+        self._board_name = board_name
+        self._candidates = candidates
+
+    @property
+    def board_name(self) -> str:
+        return self._board_name
+
+    async def fetch(self, *, watch: JobWatchRecord, results_limit: int) -> BoardFetchResult:
+        _ = (watch, results_limit)
+        return BoardFetchResult(board=self._board_name, candidates=self._candidates)
+
+
+@pytest.mark.skipif(
+    not _TEST_DATABASE_URL,
+    reason="TEST_DATABASE_URL not set; requires PostgreSQL 16 + pgvector",
+)
+async def test_jobs_migrations_partial_index_onboarding_and_postings_postgres() -> None:
+    async_url = _normalize_asyncpg_url(_TEST_DATABASE_URL)
+
+    alembic_cfg = Config(str(_BACKEND_DIR / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+    alembic_cfg.set_main_option("sqlalchemy.url", async_url)
+    await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+
+    engine = create_async_engine(async_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "TRUNCATE TABLE job_postings, job_sync_runs, job_watches "
+                    "RESTART IDENTITY CASCADE"
+                )
+            )
+    finally:
+        await engine.dispose()
+
+    now = datetime.now(UTC)
+    linkedin_adapter = _PgFakeJobBoardAdapter(
+        "linkedin",
+        (
+            RawJobCandidate(
+                board="linkedin",
+                external_id="pg-li-1",
+                apply_url="https://vn.linkedin.com/jobs/view/pg-ai-1",
+                title="Senior AI Engineer",
+                company="VNG Cloud",
+                location_raw="TP.HCM",
+                country="Vietnam",
+                description_raw="<p>Build RAG systems. Lương 40 - 60 triệu.</p>",
+                posted_at=now,
+                source_tags=("PyTorch", "RAG"),
+            ),
+        ),
+    )
+    indeed_adapter = _PgFakeJobBoardAdapter(
+        "indeed",
+        (
+            RawJobCandidate(
+                board="indeed",
+                external_id="pg-in-1",
+                apply_url="https://vn.indeed.com/viewjob?jk=pg-in-1",
+                title="Senior AI Engineer",
+                company="VNG Cloud Corp",
+                location_raw="Ho Chi Minh City",
+                country="Vietnam",
+                description_raw="<p>Full JD with FastAPI & PostgreSQL.</p>",
+                posted_at=now,
+                source_tags=("FastAPI",),
+            ),
+        ),
+    )
+
+    app = create_app(
+        settings=make_test_settings(database_url=SecretStr(async_url)),
+        llm_settings=make_test_llm_settings(api_key=None),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        jev_settings=make_test_jev_settings(api_key=None),
+        email_settings=make_test_email_settings(),
+        job_adapters={"linkedin": linkedin_adapter, "indeed": indeed_adapter},
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            login_resp = await cli.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": "owner@omnibrief.local",
+                    "password": "correct-horse-battery-staple",
+                },
+            )
+            assert login_resp.status_code == 200
+
+            onboard_resp = await cli.post(
+                "/api/v1/jobs/watches/onboarding",
+                json={
+                    "roles": ["ai_ml"],
+                    "work_modes": ["remote", "hybrid"],
+                    "cities": ["Ho Chi Minh City"],
+                    "include_starter_ats": False,
+                    "background": False,
+                },
+            )
+            assert onboard_resp.status_code == 200
+            body = onboard_resp.json()
+            assert body["sync"]["run"]["status"] == "completed"
+            assert body["sync"]["run"]["inserted_count"] == 1
+            assert body["sync"]["run"]["deduped_count"] == 1
+
+            postings_resp = await cli.get("/api/v1/jobs/postings")
+            assert postings_resp.status_code == 200
+            postings_data = postings_resp.json()
+            assert postings_data["total"] == 1
+            assert len(postings_data["postings"][0]["seen_sources"]) == 2
+
+            # Verify partial unique index enforces at most one running job_sync_run per owner.
+            db_manager = app.state.container.db_manager
+            assert db_manager is not None
+            async with db_manager.session_factory() as session:
+                async with session.begin():
+                    session.add(
+                        JobSyncRunModel(
+                            id=uuid4(),
+                            owner_id=DEFAULT_TEST_OWNER_ID,
+                            trigger_type="manual",
+                            status="running",
+                            boards_total=2,
+                            boards_completed=0,
+                            started_at=datetime.now(UTC),
+                        )
+                    )
+            with pytest.raises(IntegrityError):
+                async with db_manager.session_factory() as session:
+                    async with session.begin():
+                        session.add(
+                            JobSyncRunModel(
+                                id=uuid4(),
+                                owner_id=DEFAULT_TEST_OWNER_ID,
+                                trigger_type="manual",
+                                status="running",
+                                boards_total=2,
+                                boards_completed=0,
+                                started_at=datetime.now(UTC),
+                            )
+                        )

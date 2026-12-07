@@ -30,6 +30,7 @@ from app.modules.email.ports import (
     TriageResult,
     UpsertEmailData,
 )
+from app.modules.jobs.ports import RawJobCandidate
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
     DEFAULT_MULTI_SOURCE_SEEDS,
@@ -58,7 +59,9 @@ from tests.conftest import (
     FakeDatabaseHealthChecker,
     FakeGmailClient,
     FakeGmailOAuthClient,
+    FakeJobSourceAdapter,
     InMemoryEmailRepository,
+    InMemoryJobRepository,
     InMemoryNewsRepository,
     make_test_embedding_settings,
     make_test_gmail_oauth_settings,
@@ -736,6 +739,7 @@ def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
     email_repo = InMemoryEmailRepository()
+    job_repo = InMemoryJobRepository()
     email_oauth_client = FakeGmailOAuthClient()
     email_gmail_client = FakeGmailClient()
     e2e_classifier = _DeterministicE2EClassifier()
@@ -779,6 +783,48 @@ def build_e2e_app() -> object:
         db_health=FakeDatabaseHealthChecker(ok=True, pgvector_enabled=True),
         news_repository=repo,
         email_repository=email_repo,
+        job_repository=job_repo,
+        job_adapters={
+            "linkedin": FakeJobSourceAdapter(
+                board_name="linkedin",
+                candidates=[
+                    RawJobCandidate(
+                        board="linkedin",
+                        external_id="e2e-li-1",
+                        apply_url="https://vn.linkedin.com/jobs/view/e2e-ai-1",
+                        title="Senior AI Engineer",
+                        company="Acme AI Vietnam",
+                        location_raw="TP.HCM",
+                        country="Vietnam",
+                        description_raw="<p>Build RAG agents. Lương 40 - 60 triệu.</p>",
+                        posted_at=datetime.now(UTC),
+                        source_tags=("Python", "PyTorch", "RAG"),
+                    )
+                ],
+            ),
+            "indeed": FakeJobSourceAdapter(
+                board_name="indeed",
+                candidates=[
+                    RawJobCandidate(
+                        board="indeed",
+                        external_id="e2e-in-1",
+                        apply_url="https://vn.indeed.com/viewjob?jk=e2e-in-1",
+                        title="Remote Backend Engineer",
+                        company="Global Systems",
+                        location_raw="Remote",
+                        country="USA",
+                        description_raw="<p>FastAPI & PostgreSQL services.</p>",
+                        posted_at=datetime.now(UTC),
+                        salary_min_amount=3000,
+                        salary_max_amount=4500,
+                        salary_currency="USD",
+                        salary_interval="monthly",
+                        is_remote=True,
+                        source_tags=("Python", "FastAPI", "PostgreSQL"),
+                    )
+                ],
+            ),
+        },
         gmail_oauth_client=email_oauth_client,
         gmail_client=email_gmail_client,
         email_classifier=e2e_classifier,
@@ -864,6 +910,9 @@ def build_e2e_app() -> object:
         email_repo.triage_states.clear()
         email_repo.sync_runs.clear()
         email_repo.sync_run_ids.clear()
+        job_repo.watches.clear()
+        job_repo.postings.clear()
+        job_repo.sync_runs.clear()
         e2e_classifier.fail_429_remaining = 0
         _seed_fake_gmail_client(email_gmail_client)
         email_oauth_client.exchanged_codes.clear()
