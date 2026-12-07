@@ -161,10 +161,13 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
     const activeNav = screen.getByRole("button", { name: /daily brief/i });
     expect(activeNav).toHaveAttribute("aria-current", "page");
 
-    for (const upcomingLabel of ["Emails", "Jobs", "Assistant"]) {
+    for (const upcomingLabel of ["Jobs", "Assistant"]) {
       const item = screen.getByRole("button", { name: new RegExp(upcomingLabel, "i") });
       expect(item).toBeDisabled();
     }
+
+    const emailsNav = screen.getByRole("button", { name: /emails/i });
+    expect(emailsNav).toBeEnabled();
 
     const themeToggle = screen.getByRole("button", { name: /switch to light theme/i });
     await user.click(themeToggle);

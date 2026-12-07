@@ -84,12 +84,16 @@ def _parse_duration_seconds(raw: str | None) -> float | None:
     return total
 
 
-def _parse_retry_after_seconds(headers: httpx.Headers) -> float | None:
+def parse_retry_after_seconds(headers: httpx.Headers) -> float | None:
+    """Parse standard Retry-After or rate-limit reset duration headers in seconds."""
     for header_name in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
         parsed = _parse_duration_seconds(headers.get(header_name))
         if parsed is not None:
             return parsed
     return None
+
+
+_parse_retry_after_seconds = parse_retry_after_seconds
 
 
 class OpenAICompatibleLlmClient:

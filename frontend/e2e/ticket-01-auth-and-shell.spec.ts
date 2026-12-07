@@ -32,8 +32,9 @@ test.describe("Ticket 01 Regression: Owner Auth, Persistence & Dark Mode Shell",
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await expect(page.getByText("No curated articles yet")).toBeVisible();
 
-    // Upcoming phase items remain quietly disabled.
-    for (const label of ["Emails", "Jobs", "Assistant"]) {
+    // Emails tab is enabled in Phase 2 while Jobs & Assistant remain disabled.
+    await expect(page.getByRole("button", { name: /emails/i })).toBeEnabled();
+    for (const label of ["Jobs", "Assistant"]) {
       await expect(page.getByRole("button", { name: new RegExp(label, "i") })).toBeDisabled();
     }
 

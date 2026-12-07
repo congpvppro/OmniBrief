@@ -228,8 +228,9 @@ node_modules/
 playwright-report/
 test-results/
 
-# Agent-generated docs, specs, and scratch files
+# Agent-generated docs, specs, worktrees, and scratch files
 .scratch/
+.worktrees/
 docs/
 GLOSSARY.md
 AGENTS.md

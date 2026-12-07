@@ -2,17 +2,62 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from typing import cast
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import SecretStr
 
-from app.core.config import EmbeddingSettings, LlmSettings, Settings
+from app.core.config import (
+    EmailSettings,
+    EmbeddingSettings,
+    GmailOAuthSettings,
+    JevSettings,
+    LlmSettings,
+    Settings,
+)
 from app.infrastructure.database.session import DatabaseHealthStatus
+from app.modules.email.domain import (
+    GMAIL_READONLY_SCOPE,
+    TRAYS,
+    ConnectionStatus,
+    EmailSyncPhase,
+    EmailSyncTriggerType,
+    EmailTrayFilter,
+    FeedbackKind,
+    TopicName,
+    TrayName,
+    compute_agreement_ratio,
+    estimate_triage_cost_usd,
+)
+from app.modules.email.errors import (
+    EmailNotFoundError,
+    GmailHistoryExpiredError,
+    GmailInvalidGrantError,
+    GmailOAuthScopeError,
+)
+from app.modules.email.ports import (
+    EmailConnectionRecord,
+    EmailStatsRecord,
+    EmailSummaryRecord,
+    EmailSyncAcquisition,
+    EmailSyncRunRecord,
+    EmailTriageInput,
+    EmailTriageResetRecord,
+    EmailTriageStateRecord,
+    GmailHistoryPage,
+    GmailMessageListPage,
+    GmailProfile,
+    OAuthExchangeResult,
+    OAuthRefreshResult,
+    OAuthTokenBundle,
+    TriageResult,
+    UpsertEmailData,
+)
 from app.modules.news.domain import (
     DefaultSourceSeed,
     canonicalize_url,
@@ -59,6 +104,7 @@ def make_test_settings(**overrides: object) -> Settings:
         "dev_auto_login": False,
         "timezone": "Asia/Ho_Chi_Minh",
         "news_scheduler_enabled": False,
+        "email_scheduler_enabled": False,
     }
     defaults.update(overrides)
     return Settings(**defaults)  # type: ignore[arg-type]
@@ -93,6 +139,47 @@ def make_test_embedding_settings(
     }
     defaults.update(overrides)
     return EmbeddingSettings(**defaults)  # type: ignore[arg-type]
+
+
+def make_test_gmail_oauth_settings(**overrides: object) -> GmailOAuthSettings:
+    """Build deterministic GmailOAuthSettings without reading `.env`."""
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "client_id": "test-gmail-client-id",
+        "client_secret": SecretStr("test-gmail-client-secret"),
+        "redirect_uri": "http://localhost:8000/api/v1/email/oauth/callback",
+        "frontend_redirect_url": "http://localhost:5173/?tab=emails",
+    }
+    defaults.update(overrides)
+    return GmailOAuthSettings(**defaults)  # type: ignore[arg-type]
+
+
+def make_test_jev_settings(
+    api_key: str | SecretStr | None = None,
+    **overrides: object,
+) -> JevSettings:
+    """Build deterministic JevSettings without reading `.env`."""
+    resolved_key = (
+        api_key if isinstance(api_key, SecretStr) or api_key is None else SecretStr(api_key)
+    )
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "base_url": "https://ai-gateway.vercel.sh/typesafe/v1/systemone",
+        "api_key": resolved_key,
+        "model": "typesafe-ai/jev",
+    }
+    defaults.update(overrides)
+    return JevSettings(**defaults)  # type: ignore[arg-type]
+
+
+def make_test_email_settings(**overrides: object) -> EmailSettings:
+    """Build deterministic EmailSettings without reading `.env`."""
+    defaults: dict[str, object] = {
+        "_env_file": None,
+        "classifier_provider": "auto",
+    }
+    defaults.update(overrides)
+    return EmailSettings(**defaults)  # type: ignore[arg-type]
 
 
 class FakeDatabaseHealthChecker:
@@ -661,3 +748,906 @@ class InMemoryNewsRepository:
 
     async def delete_scraper_credential(self, *, owner_id: UUID, provider: ScraperProvider) -> bool:
         return self.scraper_credentials.pop((owner_id, provider), None) is not None
+
+
+class InMemoryEmailRepository:
+    """In-memory fake at the EmailRepository port preserving owner_id scoping."""
+
+    def __init__(self) -> None:
+        self.connections: dict[UUID, EmailConnectionRecord] = {}
+        self.emails: dict[UUID, EmailSummaryRecord] = {}
+        self.classifications: dict[UUID, TriageResult] = {}
+        self.corrected_trays: dict[UUID, TrayName] = {}
+        self.feedback_events: list[dict[str, object]] = []
+        self.triage_states: dict[UUID, EmailTriageStateRecord] = {}
+        self.sync_runs: list[EmailSyncRunRecord] = []
+        self.sync_run_ids: dict[UUID, list[UUID]] = {}
+        self._sync_locks_held: set[UUID] = set()
+
+    async def get_connection(self, *, owner_id: UUID) -> EmailConnectionRecord | None:
+        return self.connections.get(owner_id)
+
+    async def upsert_connection(
+        self,
+        *,
+        owner_id: UUID,
+        gmail_address: str | None,
+        status: ConnectionStatus,
+        encrypted_tokens: str | None,
+        scopes: str | None,
+        last_error: str | None,
+    ) -> EmailConnectionRecord:
+        now = datetime.now(UTC)
+        existing = self.connections.get(owner_id)
+        record = EmailConnectionRecord(
+            id=existing.id if existing is not None else uuid4(),
+            owner_id=owner_id,
+            gmail_address=gmail_address,
+            status=status,
+            encrypted_tokens=encrypted_tokens,
+            scopes=scopes,
+            last_history_id=existing.last_history_id if existing is not None else None,
+            last_synced_at=existing.last_synced_at if existing is not None else None,
+            last_error=last_error,
+            created_at=existing.created_at if existing is not None else now,
+            updated_at=now,
+        )
+        self.connections[owner_id] = record
+        return record
+
+    async def update_connection_status(
+        self,
+        *,
+        owner_id: UUID,
+        status: ConnectionStatus,
+        last_error: str | None = None,
+        encrypted_tokens: str | None = None,
+        update_tokens: bool = False,
+    ) -> EmailConnectionRecord | None:
+        existing = self.connections.get(owner_id)
+        if existing is None:
+            return None
+        updated = replace(
+            existing,
+            status=status,
+            last_error=last_error,
+            encrypted_tokens=encrypted_tokens if update_tokens else existing.encrypted_tokens,
+            updated_at=datetime.now(UTC),
+        )
+        self.connections[owner_id] = updated
+        return updated
+
+    async def update_connection_sync_checkpoint(
+        self,
+        *,
+        owner_id: UUID,
+        last_history_id: str | None,
+        last_synced_at: datetime,
+        gmail_address: str | None = None,
+    ) -> EmailConnectionRecord | None:
+        existing = self.connections.get(owner_id)
+        if existing is None:
+            return None
+        updated = replace(
+            existing,
+            last_history_id=(
+                last_history_id if last_history_id is not None else existing.last_history_id
+            ),
+            last_synced_at=last_synced_at,
+            gmail_address=(
+                gmail_address
+                if gmail_address and not existing.gmail_address
+                else existing.gmail_address
+            ),
+            last_error=None,
+            updated_at=datetime.now(UTC),
+        )
+        self.connections[owner_id] = updated
+        return updated
+
+    async def disconnect_connection(
+        self,
+        *,
+        owner_id: UUID,
+        purge_data: bool,
+    ) -> EmailConnectionRecord | None:
+        if purge_data:
+            to_remove = [eid for eid, item in self.emails.items() if item.owner_id == owner_id]
+            for eid in to_remove:
+                self.emails.pop(eid, None)
+                self.classifications.pop(eid, None)
+                self.corrected_trays.pop(eid, None)
+            self.feedback_events = [
+                ev for ev in self.feedback_events if ev.get("owner_id") != owner_id
+            ]
+            self.triage_states.pop(owner_id, None)
+            self.sync_runs = [r for r in self.sync_runs if r.owner_id != owner_id]
+            self.sync_run_ids.pop(owner_id, None)
+
+        existing = self.connections.get(owner_id)
+        if existing is None:
+            return None
+        updated = replace(
+            existing,
+            status="disconnected",
+            encrypted_tokens=None,
+            last_error=None,
+            gmail_address=None if purge_data else existing.gmail_address,
+            scopes=None if purge_data else existing.scopes,
+            last_history_id=None if purge_data else existing.last_history_id,
+            last_synced_at=None if purge_data else existing.last_synced_at,
+            updated_at=datetime.now(UTC),
+        )
+        self.connections[owner_id] = updated
+        return updated
+
+    @asynccontextmanager
+    async def sync_execution_lock(
+        self,
+        *,
+        owner_id: UUID,
+        trigger_type: EmailSyncTriggerType,
+        stale_after_seconds: float,
+    ) -> AsyncIterator[EmailSyncAcquisition]:
+        now = datetime.now(UTC)
+        stale_cutoff = now - timedelta(seconds=stale_after_seconds)
+
+        if owner_id in self._sync_locks_held:
+            active = next(
+                (
+                    r
+                    for r in reversed(self.sync_runs)
+                    if r.owner_id == owner_id and r.status == "running"
+                ),
+                None,
+            )
+            if active is not None:
+                yield EmailSyncAcquisition(run=active, acquired=False)
+                return
+
+        active_fresh: EmailSyncRunRecord | None = None
+        updated_runs: list[EmailSyncRunRecord] = []
+        for run in self.sync_runs:
+            if run.owner_id == owner_id and run.status == "running":
+                if run.started_at >= stale_cutoff:
+                    active_fresh = run
+                    updated_runs.append(run)
+                else:
+                    updated_runs.append(
+                        replace(
+                            run,
+                            status="failed",
+                            phase="done",
+                            error_summary="Recovered stale running email sync.",
+                            finished_at=now,
+                        )
+                    )
+            else:
+                updated_runs.append(run)
+        self.sync_runs = updated_runs
+
+        if active_fresh is not None:
+            yield EmailSyncAcquisition(run=active_fresh, acquired=False)
+            return
+
+        self._sync_locks_held.add(owner_id)
+        created = EmailSyncRunRecord(
+            id=uuid4(),
+            owner_id=owner_id,
+            trigger_type=trigger_type,
+            status="running",
+            phase="listing",
+            fetched_count=0,
+            total_count=0,
+            started_at=now,
+            finished_at=None,
+            error_summary=None,
+        )
+        self.sync_runs.append(created)
+        self.sync_run_ids.setdefault(owner_id, []).append(created.id)
+        try:
+            yield EmailSyncAcquisition(run=created, acquired=True)
+        finally:
+            self._sync_locks_held.discard(owner_id)
+
+    async def update_sync_run_progress(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        phase: EmailSyncPhase,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            phase=phase,
+            fetched_count=fetched_count,
+            total_count=total_count,
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def complete_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            status="completed",
+            phase="done",
+            fetched_count=fetched_count,
+            total_count=total_count,
+            finished_at=datetime.now(UTC),
+            error_summary=None,
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def fail_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        error_summary: str,
+        fetched_count: int,
+        total_count: int,
+    ) -> EmailSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            status="failed",
+            phase="done",
+            fetched_count=fetched_count,
+            total_count=total_count,
+            finished_at=datetime.now(UTC),
+            error_summary=error_summary[:500],
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def get_latest_sync_run(self, *, owner_id: UUID) -> EmailSyncRunRecord | None:
+        owner_runs = [r for r in self.sync_runs if r.owner_id == owner_id]
+        return owner_runs[-1] if owner_runs else None
+
+    async def get_oldest_received_at(self, *, owner_id: UUID) -> datetime | None:
+        owner_dates = [e.received_at for e in self.emails.values() if e.owner_id == owner_id]
+        return min(owner_dates) if owner_dates else None
+
+    async def upsert_emails(
+        self,
+        *,
+        owner_id: UUID,
+        emails: Sequence[UpsertEmailData],
+    ) -> int:
+        if not emails:
+            return 0
+        existing_by_msg_id = {
+            e.gmail_message_id: eid for eid, e in self.emails.items() if e.owner_id == owner_id
+        }
+        for item in emails:
+            existing_id = existing_by_msg_id.get(item.gmail_message_id)
+            if existing_id is not None:
+                prev = self.emails[existing_id]
+                self.emails[existing_id] = replace(
+                    prev,
+                    thread_id=item.thread_id,
+                    from_name=item.from_name,
+                    from_email=item.from_email,
+                    from_domain=item.from_domain,
+                    subject=item.subject,
+                    snippet=item.snippet,
+                    body_clean=item.body_clean,
+                    received_at=item.received_at,
+                    has_unsubscribe=item.has_unsubscribe,
+                    is_reply_to_me=item.is_reply_to_me,
+                    gmail_is_unread=item.gmail_is_unread,
+                    synced_at=item.synced_at,
+                )
+            else:
+                new_id = uuid4()
+                self.emails[new_id] = EmailSummaryRecord(
+                    id=new_id,
+                    owner_id=owner_id,
+                    gmail_message_id=item.gmail_message_id,
+                    thread_id=item.thread_id,
+                    from_name=item.from_name,
+                    from_email=item.from_email,
+                    from_domain=item.from_domain,
+                    subject=item.subject,
+                    snippet=item.snippet,
+                    body_clean=item.body_clean,
+                    received_at=item.received_at,
+                    is_read=False,
+                    tray=None,
+                    topic=None,
+                    urgency=None,
+                    is_handled=False,
+                    has_unsubscribe=item.has_unsubscribe,
+                    is_reply_to_me=item.is_reply_to_me,
+                    gmail_is_unread=item.gmail_is_unread,
+                    synced_at=item.synced_at,
+                )
+                existing_by_msg_id[item.gmail_message_id] = new_id
+        return len(emails)
+
+    async def list_emails(
+        self,
+        *,
+        owner_id: UUID,
+        tray: EmailTrayFilter | None = None,
+        topic: TopicName | None = None,
+        include_handled: bool = False,
+        handled_only: bool = False,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[EmailSummaryRecord], int]:
+        needle = query.strip().lower() if query else ""
+        matches: list[EmailSummaryRecord] = []
+        for item in self.emails.values():
+            if item.owner_id != owner_id:
+                continue
+            if handled_only and not item.is_handled:
+                continue
+            if not handled_only and not include_handled and item.is_handled:
+                continue
+            if tray == "pending" and item.tray is not None:
+                continue
+            if tray in TRAYS and item.tray != tray:
+                continue
+            if topic is not None and item.topic != topic:
+                continue
+            if needle and not (
+                needle in item.subject.lower()
+                or needle in item.from_name.lower()
+                or needle in item.from_email.lower()
+                or needle in item.snippet.lower()
+                or needle in item.body_clean.lower()
+            ):
+                continue
+            matches.append(item)
+
+        if tray == "needs_reply":
+            matches.sort(
+                key=lambda item: (
+                    1 if (item.urgency or 0) >= 4 else 0,
+                    item.urgency or 0,
+                    item.received_at,
+                ),
+                reverse=True,
+            )
+        else:
+            matches.sort(key=lambda item: item.received_at, reverse=True)
+        bounded_limit = max(1, min(limit, 100))
+        bounded_offset = max(0, offset)
+        return matches[bounded_offset : bounded_offset + bounded_limit], len(matches)
+
+    async def set_email_read(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        is_read: bool,
+    ) -> EmailSummaryRecord | None:
+        existing = self.emails.get(email_id)
+        if existing is None or existing.owner_id != owner_id:
+            return None
+        updated = replace(existing, is_read=is_read)
+        self.emails[email_id] = updated
+        return updated
+
+    async def add_email_feedback(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        kind: FeedbackKind,
+        value: str | None,
+        created_at: datetime,
+    ) -> EmailSummaryRecord | None:
+        existing = self.emails.get(email_id)
+        if existing is None or existing.owner_id != owner_id:
+            return None
+        self.feedback_events.append(
+            {
+                "owner_id": owner_id,
+                "email_id": email_id,
+                "kind": kind,
+                "value": value,
+                "created_at": created_at,
+            }
+        )
+        if kind == "corrected_tray" and value in TRAYS:
+            corrected = cast(TrayName, value)
+            self.corrected_trays[email_id] = corrected
+            updated = replace(existing, tray=corrected, corrected_tray=corrected)
+        elif kind == "handled":
+            updated = replace(existing, is_handled=True)
+        else:
+            updated = replace(existing, is_handled=False)
+        self.emails[email_id] = updated
+        return updated
+
+    async def mark_tray_handled(
+        self,
+        *,
+        owner_id: UUID,
+        tray: TrayName,
+        created_at: datetime,
+    ) -> tuple[UUID, ...]:
+        affected: list[UUID] = []
+        candidates = sorted(
+            (
+                item
+                for item in self.emails.values()
+                if item.owner_id == owner_id and not item.is_handled and item.tray == tray
+            ),
+            key=lambda item: item.received_at,
+            reverse=True,
+        )
+        for item in candidates:
+            self.feedback_events.append(
+                {
+                    "owner_id": owner_id,
+                    "email_id": item.id,
+                    "kind": "handled",
+                    "value": None,
+                    "created_at": created_at,
+                }
+            )
+            self.emails[item.id] = replace(item, is_handled=True)
+            affected.append(item.id)
+        return tuple(affected)
+
+    async def get_email_by_id(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+    ) -> EmailSummaryRecord | None:
+        item = self.emails.get(email_id)
+        if item is None or item.owner_id != owner_id:
+            return None
+        return item
+
+    async def search_emails(
+        self,
+        *,
+        owner_id: UUID,
+        query: str,
+        limit: int = 20,
+    ) -> list[EmailSummaryRecord]:
+        needle = query.strip().lower()
+        matches = [
+            item
+            for item in self.emails.values()
+            if item.owner_id == owner_id
+            and (
+                not needle
+                or needle in item.subject.lower()
+                or needle in item.from_name.lower()
+                or needle in item.from_email.lower()
+                or needle in item.snippet.lower()
+                or needle in item.body_clean.lower()
+            )
+        ]
+        matches.sort(key=lambda item: item.received_at, reverse=True)
+        return matches[: max(1, min(limit, 100))]
+
+    async def get_email_thread(
+        self,
+        *,
+        owner_id: UUID,
+        thread_id: str,
+        limit: int = 500,
+    ) -> list[EmailSummaryRecord]:
+        bounded_limit = max(1, min(limit, 500))
+        matches = [
+            item
+            for item in self.emails.values()
+            if item.owner_id == owner_id and item.thread_id == thread_id
+        ]
+        matches.sort(key=lambda item: item.received_at)
+        return matches[:bounded_limit]
+
+    async def count_pending_triage_emails(self, *, owner_id: UUID) -> int:
+        return sum(
+            1
+            for eid, item in self.emails.items()
+            if item.owner_id == owner_id and eid not in self.classifications
+        )
+
+    async def list_unclassified_emails(
+        self,
+        *,
+        owner_id: UUID,
+        limit: int = 5,
+    ) -> list[EmailSummaryRecord]:
+        matches = [
+            item
+            for eid, item in self.emails.items()
+            if item.owner_id == owner_id and eid not in self.classifications
+        ]
+        matches.sort(key=lambda item: item.received_at, reverse=True)
+        return matches[: max(1, min(limit, 200))]
+
+    async def save_email_classification(
+        self,
+        *,
+        owner_id: UUID,
+        email_id: UUID,
+        result: TriageResult,
+        classified_at: datetime,
+    ) -> None:
+        _ = classified_at
+        existing = self.emails.get(email_id)
+        if existing is None or existing.owner_id != owner_id:
+            raise EmailNotFoundError("Requested email was not found.")
+        self.classifications[email_id] = result
+        corrected = self.corrected_trays.get(email_id)
+        effective_tray = corrected if corrected is not None else result.tray
+        self.emails[email_id] = replace(
+            existing,
+            tray=effective_tray,
+            predicted_tray=result.tray,
+            corrected_tray=corrected,
+            topic=result.topic,
+            urgency=result.urgency,
+            is_personal=result.is_personal,
+            low_confidence=result.low_confidence,
+            is_calibrated=result.is_calibrated,
+            tray_probs=dict(result.tray_probs),
+            classification_model=result.model,
+            classification_provider=result.provider,
+        )
+
+    async def get_triage_state(self, *, owner_id: UUID) -> EmailTriageStateRecord | None:
+        return self.triage_states.get(owner_id)
+
+    async def upsert_triage_state(
+        self,
+        *,
+        state: EmailTriageStateRecord,
+    ) -> EmailTriageStateRecord:
+        self.triage_states[state.owner_id] = state
+        return state
+
+    async def reset_triage(self, *, owner_id: UUID) -> EmailTriageResetRecord:
+        now = datetime.now(UTC)
+        owner_email_ids = [eid for eid, item in self.emails.items() if item.owner_id == owner_id]
+        cleared_classifications = 0
+        for eid in owner_email_ids:
+            if self.classifications.pop(eid, None) is not None:
+                cleared_classifications += 1
+            self.corrected_trays.pop(eid, None)
+            self.emails[eid] = replace(
+                self.emails[eid],
+                tray=None,
+                predicted_tray=None,
+                corrected_tray=None,
+                topic=None,
+                urgency=None,
+                is_personal=None,
+                low_confidence=False,
+                is_calibrated=None,
+                tray_probs=None,
+                classification_model=None,
+                classification_provider=None,
+            )
+
+        remaining_events: list[dict[str, object]] = []
+        cleared_corrections = 0
+        for ev in self.feedback_events:
+            if ev.get("owner_id") == owner_id and ev.get("kind") == "corrected_tray":
+                cleared_corrections += 1
+            else:
+                remaining_events.append(ev)
+        self.feedback_events = remaining_events
+
+        reset_state = EmailTriageStateRecord(
+            owner_id=owner_id,
+            active=False,
+            rate_limited=False,
+            next_retry_at=None,
+            last_tick_at=None,
+            run_started_at=None,
+            run_finished_at=None,
+            run_classified=0,
+            run_failed=0,
+            run_total=0,
+            run_input_tokens=0,
+            last_error=None,
+            updated_at=now,
+        )
+        self.triage_states[owner_id] = reset_state
+        return EmailTriageResetRecord(
+            cleared_classifications=cleared_classifications,
+            cleared_corrections=cleared_corrections,
+            pending_emails=len(owner_email_ids),
+            triage=reset_state,
+        )
+
+    async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord:
+        tray_counts: dict[str, int] = {tray: 0 for tray in TRAYS}
+        pending = 0
+        done = 0
+        classified = 0
+        corrected = 0
+        jev_tokens = 0
+        llm_tokens = 0
+
+        for eid, item in self.emails.items():
+            if item.owner_id != owner_id:
+                continue
+            cls = self.classifications.get(eid)
+            corrected_tray = self.corrected_trays.get(eid)
+            if cls is None:
+                pending += 1
+                effective_tray = corrected_tray or item.tray
+            else:
+                classified += 1
+                if corrected_tray is not None and corrected_tray != cls.tray:
+                    corrected += 1
+                tokens = int(cls.input_tokens or 0)
+                if cls.provider == "llm":
+                    llm_tokens += tokens
+                else:
+                    jev_tokens += tokens
+                effective_tray = corrected_tray or cls.tray
+
+            if item.is_handled:
+                done += 1
+            elif effective_tray in tray_counts:
+                tray_counts[effective_tray] += 1
+
+        now = datetime.now(UTC)
+        triage_state = self.triage_states.get(
+            owner_id,
+            EmailTriageStateRecord(
+                owner_id=owner_id,
+                active=False,
+                rate_limited=False,
+                next_retry_at=None,
+                last_tick_at=None,
+                run_started_at=None,
+                run_finished_at=None,
+                run_classified=0,
+                run_failed=0,
+                run_total=0,
+                run_input_tokens=0,
+                last_error=None,
+                updated_at=now,
+            ),
+        )
+        return EmailStatsRecord(
+            needs_reply=tray_counts["needs_reply"],
+            updates=tray_counts["updates"],
+            promotional=tray_counts["promotional"],
+            sales=tray_counts["sales"],
+            spam=tray_counts["spam"],
+            pending=pending,
+            done=done,
+            classified=classified,
+            corrected=corrected,
+            agreement=compute_agreement_ratio(classified=classified, corrected=corrected),
+            estimated_usd=estimate_triage_cost_usd(
+                jev_input_tokens=jev_tokens,
+                llm_input_tokens=llm_tokens,
+            ),
+            total_input_tokens=jev_tokens + llm_tokens,
+            latest_sync_run=await self.get_latest_sync_run(owner_id=owner_id),
+            triage=triage_state,
+        )
+
+
+class FakeEmailClassifier:
+    """Deterministic fake at the EmailClassifier port for tests."""
+
+    def __init__(self, *, is_configured: bool = True) -> None:
+        self._is_configured = is_configured
+        self.calls: list[str] = []
+
+    @property
+    def is_configured(self) -> bool:
+        return self._is_configured
+
+    async def classify(self, email: EmailTriageInput) -> TriageResult:
+        self.calls.append(email.subject)
+        subject_lower = email.subject.lower()
+        if (
+            "interview" in subject_lower
+            or "deadline" in subject_lower
+            or "checkpoint" in subject_lower
+        ):
+            return TriageResult(
+                tray="needs_reply",
+                tray_probs={
+                    "needs_reply": 0.82,
+                    "updates": 0.12,
+                    "promotional": 0.03,
+                    "sales": 0.02,
+                    "spam": 0.01,
+                },
+                topic="school" if "checkpoint" in subject_lower else "career",
+                urgency=5 if "interview" in subject_lower else 4,
+                is_personal=0.9,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=300,
+            )
+        if email.has_unsubscribe or "digest" in subject_lower or "newsletter" in subject_lower:
+            return TriageResult(
+                tray="promotional",
+                tray_probs={
+                    "needs_reply": 0.04,
+                    "updates": 0.14,
+                    "promotional": 0.78,
+                    "sales": 0.03,
+                    "spam": 0.01,
+                },
+                topic="general",
+                urgency=1,
+                is_personal=0.05,
+                low_confidence=False,
+                is_calibrated=True,
+                model="typesafe-ai/jev",
+                provider="jev",
+                input_tokens=250,
+            )
+        return TriageResult(
+            tray="updates",
+            tray_probs={
+                "needs_reply": 0.10,
+                "updates": 0.82,
+                "promotional": 0.04,
+                "sales": 0.03,
+                "spam": 0.01,
+            },
+            topic="finance"
+            if "statement" in subject_lower or "bank" in email.from_email.lower()
+            else "general",
+            urgency=2,
+            is_personal=0.08,
+            low_confidence=False,
+            is_calibrated=True,
+            model="typesafe-ai/jev",
+            provider="jev",
+            input_tokens=220,
+        )
+
+
+class FakeGmailOAuthClient:
+    """Deterministic fake at the GmailOAuthClient port for OAuth, refresh, and revoke tests."""
+
+    def __init__(
+        self,
+        *,
+        gmail_address: str = "owner.inbox@gmail.com",
+        granted_scope: str = GMAIL_READONLY_SCOPE,
+        fail_refresh_invalid_grant: bool = False,
+    ) -> None:
+        self.gmail_address = gmail_address
+        self.granted_scope = granted_scope
+        self.fail_refresh_invalid_grant = fail_refresh_invalid_grant
+        self.exchanged_codes: list[tuple[str, str, str]] = []
+        self.refreshed_tokens: list[str] = []
+        self.revoked_tokens: list[str] = []
+        self.exchange_counter = 0
+
+    async def exchange_code(
+        self,
+        *,
+        code: str,
+        code_verifier: str,
+        redirect_uri: str,
+    ) -> OAuthExchangeResult:
+        self.exchanged_codes.append((code, code_verifier, redirect_uri))
+        self.exchange_counter += 1
+        if "gmail.modify" in self.granted_scope or GMAIL_READONLY_SCOPE not in self.granted_scope:
+            raise GmailOAuthScopeError("Gmail OAuth token must remain strictly read-only.")
+        return OAuthExchangeResult(
+            tokens=OAuthTokenBundle(
+                access_token=f"ya29.fake-access-{self.exchange_counter}",
+                refresh_token=f"1//fake-refresh-{self.exchange_counter}",
+                expires_at_iso=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                token_type="Bearer",
+                scope=self.granted_scope,
+            ),
+            gmail_address=self.gmail_address,
+        )
+
+    async def refresh_access_token(self, *, refresh_token: str) -> OAuthRefreshResult:
+        self.refreshed_tokens.append(refresh_token)
+        if self.fail_refresh_invalid_grant:
+            raise GmailInvalidGrantError(
+                "Gmail authorization expired or was revoked. "
+                "Reconnect Gmail to resume background sync."
+            )
+        return OAuthRefreshResult(
+            access_token="ya29.refreshed-access-token",
+            expires_at_iso=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            refresh_token=refresh_token,
+            scope=self.granted_scope,
+        )
+
+    async def revoke_token(self, *, token: str) -> None:
+        self.revoked_tokens.append(token)
+
+
+class FakeGmailClient:
+    """Deterministic fake at the GmailClient port for API and E2E sync tests."""
+
+    def __init__(self) -> None:
+        self.profile = GmailProfile(email_address="owner.inbox@gmail.com", history_id="100")
+        self.inbox_message_ids: list[str] = []
+        self.older_message_ids: list[str] = []
+        self.new_history_message_ids: list[str] = []
+        self.new_history_id: str | None = "110"
+        self.expire_history_404: bool = False
+        self.messages: dict[str, dict[str, object]] = {}
+        self.sent_thread_ids: set[str] = set()
+
+    async def get_profile(self, *, access_token: str) -> GmailProfile:
+        _ = access_token
+        return self.profile
+
+    async def list_messages(
+        self,
+        *,
+        access_token: str,
+        query: str,
+        max_results: int,
+        page_token: str | None = None,
+    ) -> GmailMessageListPage:
+        _ = (access_token, page_token)
+        source = (
+            self.older_message_ids
+            if query.startswith("in:inbox before:")
+            else self.inbox_message_ids
+        )
+        return GmailMessageListPage(
+            message_ids=tuple(source[:max_results]),
+            next_page_token=None,
+        )
+
+    async def get_message(self, *, access_token: str, message_id: str) -> dict[str, object]:
+        _ = access_token
+        return self.messages[message_id]
+
+    async def list_sent_thread_ids(
+        self,
+        *,
+        access_token: str,
+        target_thread_ids: Collection[str] | None = None,
+        thread_ids: Collection[str] | None = None,
+    ) -> set[str]:
+        _ = access_token
+        raw_targets = target_thread_ids if target_thread_ids is not None else thread_ids
+        if raw_targets is None:
+            return set(self.sent_thread_ids)
+        return self.sent_thread_ids.intersection(set(raw_targets))
+
+    async def list_history(
+        self,
+        *,
+        access_token: str,
+        start_history_id: str,
+        page_token: str | None = None,
+    ) -> GmailHistoryPage:
+        _ = (access_token, start_history_id, page_token)
+        if self.expire_history_404:
+            raise GmailHistoryExpiredError("History cursor expired.")
+        return GmailHistoryPage(
+            added_message_ids=tuple(self.new_history_message_ids),
+            latest_history_id=self.new_history_id,
+            next_page_token=None,
+        )

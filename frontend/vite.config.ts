@@ -6,6 +6,10 @@ const apiProxyTarget = process.env.VITE_API_PROXY_TARGET ?? "http://localhost:80
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Required for Vitest runner resolution when Windows git worktrees link node_modules via NTFS junctions.
+  resolve: {
+    preserveSymlinks: true,
+  },
   server: {
     port: 5173,
     proxy: {
