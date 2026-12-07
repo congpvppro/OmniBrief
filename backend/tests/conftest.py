@@ -58,6 +58,23 @@ from app.modules.email.ports import (
     TriageResult,
     UpsertEmailData,
 )
+from app.modules.jobs.domain import (
+    JobPostingStatus,
+    JobSyncTriggerType,
+)
+from app.modules.jobs.ports import (
+    BoardFetchResult,
+    JobPostingFilters,
+    JobPostingRecord,
+    JobSyncAcquisition,
+    JobSyncRunRecord,
+    JobWatchRecord,
+    NewJobWatchData,
+    PersistJobPostingsResult,
+    RawJobCandidate,
+    UpsertJobPostingData,
+)
+from app.modules.jobs.repository import merge_seen_sources, merge_unique_strings
 from app.modules.news.domain import (
     DefaultSourceSeed,
     canonicalize_url,
@@ -105,6 +122,7 @@ def make_test_settings(**overrides: object) -> Settings:
         "timezone": "Asia/Ho_Chi_Minh",
         "news_scheduler_enabled": False,
         "email_scheduler_enabled": False,
+        "jobs_scheduler_enabled": False,
     }
     defaults.update(overrides)
     return Settings(**defaults)  # type: ignore[arg-type]
@@ -1651,3 +1669,491 @@ class FakeGmailClient:
             latest_history_id=self.new_history_id,
             next_page_token=None,
         )
+
+
+class FakeJobSourceAdapter:
+    """Deterministic fake at the `JobSourceAdapter` port for unit/API/E2E tests."""
+
+    def __init__(
+        self,
+        *,
+        board_name: str,
+        candidates: Sequence[RawJobCandidate] = (),
+        error: str | None = None,
+        completed_ats_urls: Sequence[str] = (),
+    ) -> None:
+        self._board_name = board_name
+        self.candidates = list(candidates)
+        self.error = error
+        self.completed_ats_urls = tuple(completed_ats_urls)
+        self.calls: list[tuple[UUID, int]] = []
+
+    @property
+    def board_name(self) -> str:
+        return self._board_name
+
+    async def fetch(
+        self,
+        *,
+        watch: JobWatchRecord,
+        results_limit: int,
+    ) -> BoardFetchResult:
+        self.calls.append((watch.id, results_limit))
+        if self.error is not None:
+            return BoardFetchResult(
+                board=self._board_name,
+                candidates=(),
+                board_scan_complete=False,
+                error=self.error,
+            )
+        return BoardFetchResult(
+            board=self._board_name,
+            candidates=tuple(self.candidates[:results_limit]),
+            board_scan_complete=bool(self.completed_ats_urls),
+            completed_ats_urls=self.completed_ats_urls,
+        )
+
+
+class InMemoryJobRepository:
+    """In-memory fake at the `JobsRepository` port preserving dedup, lock, and owner scope."""
+
+    def __init__(self) -> None:
+        self.watches: dict[UUID, JobWatchRecord] = {}
+        self.postings: dict[UUID, JobPostingRecord] = {}
+        self.sync_runs: list[JobSyncRunRecord] = []
+        self._sync_locks_held: set[UUID] = set()
+
+    async def list_watches(self, *, owner_id: UUID) -> list[JobWatchRecord]:
+        items = [w for w in self.watches.values() if w.owner_id == owner_id]
+        return sorted(items, key=lambda w: (w.created_at, w.name), reverse=True)
+
+    async def get_watch(self, *, owner_id: UUID, watch_id: UUID) -> JobWatchRecord | None:
+        watch = self.watches.get(watch_id)
+        if watch is None or watch.owner_id != owner_id:
+            return None
+        return watch
+
+    async def create_watch(self, *, owner_id: UUID, data: NewJobWatchData) -> JobWatchRecord:
+        now = datetime.now(UTC)
+        record = JobWatchRecord(
+            id=uuid4(),
+            owner_id=owner_id,
+            name=data.name,
+            keywords=tuple(data.keywords),
+            location=data.location,
+            country=data.country,
+            include_remote=data.include_remote,
+            enabled_boards=tuple(data.enabled_boards),
+            ats_urls=tuple(data.ats_urls),
+            results_per_board=data.results_per_board,
+            max_age_days=data.max_age_days,
+            is_enabled=data.is_enabled,
+            last_scanned_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        self.watches[record.id] = record
+        return record
+
+    async def mark_watch_scanned(
+        self, *, owner_id: UUID, watch_id: UUID, scanned_at: datetime
+    ) -> None:
+        existing = self.watches.get(watch_id)
+        if existing is not None and existing.owner_id == owner_id:
+            self.watches[watch_id] = replace(
+                existing,
+                last_scanned_at=scanned_at,
+                updated_at=scanned_at,
+            )
+
+    @asynccontextmanager
+    async def sync_execution_lock(
+        self,
+        *,
+        owner_id: UUID,
+        trigger_type: JobSyncTriggerType,
+        boards_total: int,
+        stale_after_seconds: float,
+    ) -> AsyncIterator[JobSyncAcquisition]:
+        now = datetime.now(UTC)
+        stale_cutoff = now - timedelta(seconds=stale_after_seconds)
+
+        if owner_id in self._sync_locks_held:
+            active = next(
+                (
+                    r
+                    for r in reversed(self.sync_runs)
+                    if r.owner_id == owner_id and r.status == "running"
+                ),
+                None,
+            )
+            if active is not None:
+                yield JobSyncAcquisition(run=active, acquired=False)
+                return
+
+        active_fresh: JobSyncRunRecord | None = None
+        updated_runs: list[JobSyncRunRecord] = []
+        for run in self.sync_runs:
+            if run.owner_id == owner_id and run.status == "running":
+                if run.started_at >= stale_cutoff:
+                    active_fresh = run
+                    updated_runs.append(run)
+                else:
+                    updated_runs.append(
+                        replace(
+                            run,
+                            status="failed",
+                            error_summary="Recovered stale running job scan.",
+                            finished_at=now,
+                        )
+                    )
+            else:
+                updated_runs.append(run)
+        self.sync_runs = updated_runs
+
+        if active_fresh is not None:
+            yield JobSyncAcquisition(run=active_fresh, acquired=False)
+            return
+
+        self._sync_locks_held.add(owner_id)
+        created = JobSyncRunRecord(
+            id=uuid4(),
+            owner_id=owner_id,
+            trigger_type=trigger_type,
+            status="running",
+            boards_total=boards_total,
+            boards_completed=0,
+            fetched_count=0,
+            inserted_count=0,
+            updated_count=0,
+            deduped_count=0,
+            pruned_count=0,
+            board_results_json={},
+            started_at=now,
+            finished_at=None,
+            error_summary=None,
+        )
+        self.sync_runs.append(created)
+        try:
+            yield JobSyncAcquisition(run=created, acquired=True)
+        finally:
+            self._sync_locks_held.discard(owner_id)
+
+    async def update_sync_run_progress(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        boards_total: int,
+        boards_completed: int,
+        fetched_count: int,
+        inserted_count: int,
+        updated_count: int,
+        deduped_count: int,
+        pruned_count: int,
+        board_results_json: dict[str, object],
+    ) -> JobSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            boards_total=boards_total,
+            boards_completed=boards_completed,
+            fetched_count=fetched_count,
+            inserted_count=inserted_count,
+            updated_count=updated_count,
+            deduped_count=deduped_count,
+            pruned_count=pruned_count,
+            board_results_json=dict(board_results_json),
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def complete_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        status: str,
+        boards_total: int,
+        boards_completed: int,
+        fetched_count: int,
+        inserted_count: int,
+        updated_count: int,
+        deduped_count: int,
+        pruned_count: int,
+        board_results_json: dict[str, object],
+        error_summary: str | None = None,
+    ) -> JobSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            status=status,  # type: ignore[arg-type]
+            boards_total=boards_total,
+            boards_completed=boards_completed,
+            fetched_count=fetched_count,
+            inserted_count=inserted_count,
+            updated_count=updated_count,
+            deduped_count=deduped_count,
+            pruned_count=pruned_count,
+            board_results_json=dict(board_results_json),
+            finished_at=datetime.now(UTC),
+            error_summary=error_summary[:500] if error_summary else None,
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def fail_sync_run(
+        self,
+        *,
+        run_id: UUID,
+        owner_id: UUID,
+        error_summary: str,
+        boards_total: int,
+        boards_completed: int,
+        fetched_count: int,
+        inserted_count: int,
+        updated_count: int,
+        deduped_count: int,
+        pruned_count: int,
+        board_results_json: dict[str, object],
+    ) -> JobSyncRunRecord:
+        current = next(r for r in self.sync_runs if r.id == run_id and r.owner_id == owner_id)
+        updated = replace(
+            current,
+            status="failed",
+            boards_total=boards_total,
+            boards_completed=boards_completed,
+            fetched_count=fetched_count,
+            inserted_count=inserted_count,
+            updated_count=updated_count,
+            deduped_count=deduped_count,
+            pruned_count=pruned_count,
+            board_results_json=dict(board_results_json),
+            finished_at=datetime.now(UTC),
+            error_summary=error_summary[:500],
+        )
+        self.sync_runs = [updated if r.id == run_id else r for r in self.sync_runs]
+        return updated
+
+    async def get_latest_sync_run(self, *, owner_id: UUID) -> JobSyncRunRecord | None:
+        owner_runs = [r for r in self.sync_runs if r.owner_id == owner_id]
+        return owner_runs[-1] if owner_runs else None
+
+    async def upsert_job_postings(
+        self,
+        *,
+        owner_id: UUID,
+        postings: Sequence[UpsertJobPostingData],
+        dedup_window_days: int,
+    ) -> PersistJobPostingsResult:
+        now = datetime.now(UTC)
+        dedup_cutoff = now - timedelta(days=max(1, dedup_window_days))
+        inserted_count = 0
+        updated_count = 0
+        deduped_count = 0
+
+        for item in postings:
+            owner_items = [p for p in self.postings.values() if p.owner_id == owner_id]
+            matched = next(
+                (p for p in owner_items if p.canonical_url_hash == item.canonical_url_hash),
+                None,
+            )
+            is_stage2 = False
+            if matched is None:
+                candidates = [
+                    p
+                    for p in owner_items
+                    if p.dedup_fingerprint == item.dedup_fingerprint
+                    and p.last_seen_at >= dedup_cutoff
+                ]
+                if candidates:
+                    matched = max(candidates, key=lambda p: p.last_seen_at)
+                    is_stage2 = True
+
+            if matched is not None:
+                use_incoming_ats = item.primary_board == "ats" and matched.primary_board != "ats"
+                merged_desc = (
+                    item.description_clean
+                    if len(item.description_clean) > len(matched.description_clean)
+                    else matched.description_clean
+                )
+                self.postings[matched.id] = replace(
+                    matched,
+                    primary_board=item.primary_board if use_incoming_ats else matched.primary_board,
+                    apply_url=item.apply_url if use_incoming_ats else matched.apply_url,
+                    description_clean=merged_desc,
+                    source_tags=merge_unique_strings(matched.source_tags, item.source_tags),
+                    labels=merge_unique_strings(matched.labels, item.labels),
+                    skills=merge_unique_strings(matched.skills, item.skills),
+                    seen_sources=merge_seen_sources(matched.seen_sources, item.seen_sources),
+                    salary_min=(
+                        matched.salary_min if matched.salary_min is not None else item.salary_min
+                    ),
+                    salary_max=(
+                        matched.salary_max if matched.salary_max is not None else item.salary_max
+                    ),
+                    salary_currency=(
+                        matched.salary_currency
+                        if matched.salary_currency is not None
+                        else item.salary_currency
+                    ),
+                    salary_interval=(
+                        matched.salary_interval
+                        if matched.salary_interval is not None
+                        else item.salary_interval
+                    ),
+                    salary_raw=(
+                        matched.salary_raw if matched.salary_raw is not None else item.salary_raw
+                    ),
+                    posted_at=(
+                        matched.posted_at if matched.posted_at is not None else item.posted_at
+                    ),
+                    expires_at=(
+                        matched.expires_at if matched.expires_at is not None else item.expires_at
+                    ),
+                    city=matched.city if matched.city is not None else item.city,
+                    country=matched.country if matched.country is not None else item.country,
+                    work_mode=(
+                        item.work_mode if matched.work_mode == "unknown" else matched.work_mode
+                    ),
+                    role_category=(
+                        item.role_category
+                        if matched.role_category == "other"
+                        else matched.role_category
+                    ),
+                    seniority=(
+                        item.seniority if matched.seniority == "unknown" else matched.seniority
+                    ),
+                    last_seen_at=max(matched.last_seen_at, item.fetched_at),
+                    updated_at=now,
+                )
+                if is_stage2:
+                    deduped_count += 1
+                else:
+                    updated_count += 1
+                continue
+
+            new_record = JobPostingRecord(
+                id=uuid4(),
+                owner_id=owner_id,
+                primary_board=item.primary_board,
+                external_id=item.external_id,
+                apply_url=item.apply_url,
+                canonical_url_hash=item.canonical_url_hash,
+                dedup_fingerprint=item.dedup_fingerprint,
+                title=item.title,
+                company=item.company,
+                company_normalized=item.company_normalized,
+                location_raw=item.location_raw,
+                country=item.country,
+                city=item.city,
+                role_category=item.role_category,
+                work_mode=item.work_mode,
+                seniority=item.seniority,
+                employment_type=item.employment_type,
+                salary_min=item.salary_min,
+                salary_max=item.salary_max,
+                salary_currency=item.salary_currency,
+                salary_interval=item.salary_interval,
+                salary_raw=item.salary_raw,
+                source_tags=item.source_tags,
+                labels=item.labels,
+                skills=item.skills,
+                description_clean=item.description_clean,
+                seen_sources=item.seen_sources,
+                raw_metadata_json=item.raw_metadata_json,
+                status="new",
+                is_expired=False,
+                expires_at=item.expires_at,
+                posted_at=item.posted_at,
+                first_seen_at=item.fetched_at,
+                last_seen_at=item.fetched_at,
+                created_at=now,
+                updated_at=now,
+            )
+            self.postings[new_record.id] = new_record
+            inserted_count += 1
+
+        return PersistJobPostingsResult(
+            inserted_count=inserted_count,
+            updated_count=updated_count,
+            deduped_count=deduped_count,
+        )
+
+    async def list_job_postings(
+        self,
+        *,
+        owner_id: UUID,
+        filters: JobPostingFilters,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[JobPostingRecord], int]:
+        needle = filters.query.strip().lower() if filters.query else ""
+        matches: list[JobPostingRecord] = []
+        for item in self.postings.values():
+            if item.owner_id != owner_id:
+                continue
+            if not filters.include_expired and item.is_expired:
+                continue
+            if filters.status is not None and item.status != filters.status:
+                continue
+            if filters.role_category is not None and item.role_category != filters.role_category:
+                continue
+            if filters.work_mode is not None and item.work_mode != filters.work_mode:
+                continue
+            if filters.seniority is not None and item.seniority != filters.seniority:
+                continue
+            if filters.board is not None and item.primary_board != filters.board:
+                continue
+            if filters.label is not None and filters.label not in item.labels:
+                continue
+            if filters.skill is not None and filters.skill not in item.skills:
+                continue
+            if filters.salary_disclosed and item.salary_min is None and item.salary_max is None:
+                continue
+            if needle and not (
+                needle in item.title.lower()
+                or needle in item.company.lower()
+                or needle in item.description_clean.lower()
+                or needle in (item.location_raw or "").lower()
+            ):
+                continue
+            matches.append(item)
+
+        if filters.sort == "salary_desc":
+            matches.sort(
+                key=lambda p: (
+                    p.salary_max if p.salary_max is not None else (p.salary_min or -1),
+                    p.posted_at or p.last_seen_at,
+                ),
+                reverse=True,
+            )
+        else:
+            matches.sort(
+                key=lambda p: (p.posted_at or p.last_seen_at, p.last_seen_at),
+                reverse=True,
+            )
+
+        bounded_limit = max(1, min(limit, 100))
+        bounded_offset = max(0, offset)
+        return matches[bounded_offset : bounded_offset + bounded_limit], len(matches)
+
+    async def get_job_posting(self, *, owner_id: UUID, posting_id: UUID) -> JobPostingRecord | None:
+        item = self.postings.get(posting_id)
+        if item is None or item.owner_id != owner_id:
+            return None
+        return item
+
+    async def update_job_posting_status(
+        self,
+        *,
+        owner_id: UUID,
+        posting_id: UUID,
+        status: JobPostingStatus,
+    ) -> JobPostingRecord | None:
+        existing = self.postings.get(posting_id)
+        if existing is None or existing.owner_id != owner_id:
+            return None
+        updated = replace(existing, status=status, updated_at=datetime.now(UTC))
+        self.postings[posting_id] = updated
+        return updated
