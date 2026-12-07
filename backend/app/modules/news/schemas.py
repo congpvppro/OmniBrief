@@ -106,8 +106,8 @@ class ScraperCookieInput(BaseModel):
     domain: str | None = Field(default=None, max_length=255)
     path: str = Field(default="/", min_length=1, max_length=255)
     secure: bool | None = None
-    httpOnly: bool | None = None
-    sameSite: Literal["Strict", "Lax", "None"] | None = None
+    httpOnly: bool | None = None  # noqa: N815  # Chrome cookie JSON wire field
+    sameSite: Literal["Strict", "Lax", "None"] | None = None  # noqa: N815  # Chrome cookie field
 
 
 class UpsertScraperCredentialRequest(BaseModel):

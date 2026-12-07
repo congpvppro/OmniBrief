@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 
 const DANGEROUS_HTML_TOKEN = "dangerouslySetInnerHTML";
 const UNSAFE_API_CAST_PATTERN = /\bas\s+(?!const\b|Record<string,\s*unknown>)[A-Za-z_]/;
+const EXPLICIT_ANY_PATTERN = /(?:\bas\s+any\b|:\s*any\b)/;
+const TS_SUPPRESSION_PATTERN = /@ts-ignore\b|@ts-nocheck\b/;
 
 function toPosixPath(filePath) {
   return filePath.split(path.sep).join("/");
@@ -55,6 +57,9 @@ export function scanFrontendGuardrails(srcRoot) {
       const line = lines[idx];
       const lineNo = idx + 1;
 
+      const trimmed = line.trim();
+      const isCommentOrImport = isCommentOrImportLine(trimmed);
+
       if (line.includes(DANGEROUS_HTML_TOKEN)) {
         violations.push({
           rule: "ING-05/UI-02",
@@ -64,16 +69,31 @@ export function scanFrontendGuardrails(srcRoot) {
         });
       }
 
-      if (isFeatureApiFile) {
-        const trimmed = line.trim();
-        if (!isCommentOrImportLine(trimmed) && UNSAFE_API_CAST_PATTERN.test(line)) {
-          violations.push({
-            rule: "UI-01/STYLE-02",
-            file: relPath,
-            line: lineNo,
-            message: "Unvalidated `as` type assertion in API parser; use runtime type guards.",
-          });
-        }
+      if (!isCommentOrImport && EXPLICIT_ANY_PATTERN.test(line)) {
+        violations.push({
+          rule: "STYLE-02",
+          file: relPath,
+          line: lineNo,
+          message: "Disallowed explicit `any` type; use concrete domain types or `unknown`.",
+        });
+      }
+
+      if (TS_SUPPRESSION_PATTERN.test(line)) {
+        violations.push({
+          rule: "STYLE-04",
+          file: relPath,
+          line: lineNo,
+          message: "Disallowed TypeScript suppression (`@ts-ignore` / `@ts-nocheck`).",
+        });
+      }
+
+      if (isFeatureApiFile && !isCommentOrImport && UNSAFE_API_CAST_PATTERN.test(line)) {
+        violations.push({
+          rule: "UI-01/STYLE-02",
+          file: relPath,
+          line: lineNo,
+          message: "Unvalidated `as` type assertion in API parser; use runtime type guards.",
+        });
       }
     }
   }

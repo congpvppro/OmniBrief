@@ -188,7 +188,10 @@ def build_container(
         or email_classifier is None
         or job_adapters is None
     ):
-        http_client = httpx.AsyncClient(follow_redirects=False)
+        http_client = httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=httpx.Timeout(30.0),
+        )
 
     secret_box = SecretBox(settings.effective_credential_secret)
     credential_store = OwnerScraperCredentialStore(

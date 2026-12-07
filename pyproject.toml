@@ -4,7 +4,11 @@ target-version = "py313"
 src = ["backend"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "ASYNC"]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "DTZ", "N", "T20", "S110", "S112", "S608"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*.py" = ["T20"]
+"backend/tests/**/*.py" = ["T20"]
 
 [tool.mypy]
 python_version = "3.13"

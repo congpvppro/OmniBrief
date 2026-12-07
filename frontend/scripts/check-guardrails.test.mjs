@@ -15,6 +15,7 @@ test("scanFrontendGuardrails catches dangerouslySetInnerHTML and unsafe API cast
 
     const apiFile = path.join(apiDir, "api.ts");
     const uiFile = path.join(uiDir, "BadView.tsx");
+    const suppressFile = path.join(uiDir, "Suppressed.tsx");
 
     fs.writeFileSync(
       apiFile,
@@ -28,14 +29,19 @@ test("scanFrontendGuardrails catches dangerouslySetInnerHTML and unsafe API cast
     );
     fs.writeFileSync(
       uiFile,
-      'export function BadView() { return <div dangerouslySetInnerHTML={{ __html: "x" }} />; }\n',
+      'export function BadView(props: { data: any }) { return <div dangerouslySetInnerHTML={{ __html: props.data }} />; }\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      suppressFile,
+      "// @ts-ignore legacy workaround\nexport const x = 1;\n",
       "utf8",
     );
 
     const redViolations = scanFrontendGuardrails(root);
     assert.deepEqual(
       redViolations.map((v) => v.rule),
-      ["ING-05/UI-02", "UI-01/STYLE-02"],
+      ["ING-05/UI-02", "STYLE-02", "STYLE-04", "UI-01/STYLE-02"],
     );
 
     fs.writeFileSync(
@@ -51,6 +57,7 @@ test("scanFrontendGuardrails catches dangerouslySetInnerHTML and unsafe API cast
       "utf8",
     );
     fs.writeFileSync(uiFile, "export function GoodView() { return <div>x</div>; }\n", "utf8");
+    fs.writeFileSync(suppressFile, "export const x = 1;\n", "utf8");
 
     assert.deepEqual(scanFrontendGuardrails(root), []);
   } finally {
