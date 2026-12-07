@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -64,6 +65,8 @@ from app.modules.jobs.domain import (
 )
 from app.modules.jobs.ports import (
     BoardFetchResult,
+    JobFacetCount,
+    JobPostingFacets,
     JobPostingFilters,
     JobPostingRecord,
     JobSyncAcquisition,
@@ -72,6 +75,7 @@ from app.modules.jobs.ports import (
     NewJobWatchData,
     PersistJobPostingsResult,
     RawJobCandidate,
+    UpdateJobWatchData,
     UpsertJobPostingData,
 )
 from app.modules.jobs.repository import merge_seen_sources, merge_unique_strings
@@ -1755,6 +1759,57 @@ class InMemoryJobRepository:
         self.watches[record.id] = record
         return record
 
+    async def update_watch(
+        self,
+        *,
+        owner_id: UUID,
+        watch_id: UUID,
+        data: UpdateJobWatchData,
+    ) -> JobWatchRecord | None:
+        existing = self.watches.get(watch_id)
+        if existing is None or existing.owner_id != owner_id:
+            return None
+        next_location = (
+            None
+            if data.clear_location
+            else (data.location if data.location is not None else existing.location)
+        )
+        updated = replace(
+            existing,
+            name=data.name if data.name is not None else existing.name,
+            keywords=tuple(data.keywords) if data.keywords is not None else existing.keywords,
+            location=next_location,
+            country=data.country if data.country is not None else existing.country,
+            include_remote=(
+                data.include_remote if data.include_remote is not None else existing.include_remote
+            ),
+            enabled_boards=(
+                tuple(data.enabled_boards)
+                if data.enabled_boards is not None
+                else existing.enabled_boards
+            ),
+            ats_urls=tuple(data.ats_urls) if data.ats_urls is not None else existing.ats_urls,
+            results_per_board=(
+                data.results_per_board
+                if data.results_per_board is not None
+                else existing.results_per_board
+            ),
+            max_age_days=(
+                data.max_age_days if data.max_age_days is not None else existing.max_age_days
+            ),
+            is_enabled=data.is_enabled if data.is_enabled is not None else existing.is_enabled,
+            updated_at=datetime.now(UTC),
+        )
+        self.watches[watch_id] = updated
+        return updated
+
+    async def delete_watch(self, *, owner_id: UUID, watch_id: UUID) -> bool:
+        existing = self.watches.get(watch_id)
+        if existing is None or existing.owner_id != owner_id:
+            return False
+        del self.watches[watch_id]
+        return True
+
     async def mark_watch_scanned(
         self, *, owner_id: UUID, watch_id: UUID, scanned_at: datetime
     ) -> None:
@@ -2137,6 +2192,55 @@ class InMemoryJobRepository:
         bounded_limit = max(1, min(limit, 100))
         bounded_offset = max(0, offset)
         return matches[bounded_offset : bounded_offset + bounded_limit], len(matches)
+
+    async def get_job_posting_facets(
+        self,
+        *,
+        owner_id: UUID,
+        status: JobPostingStatus | None = None,
+        include_expired: bool = False,
+    ) -> JobPostingFacets:
+        role_counts: Counter[str] = Counter()
+        work_mode_counts: Counter[str] = Counter()
+        seniority_counts: Counter[str] = Counter()
+        board_counts: Counter[str] = Counter()
+        label_counts: Counter[str] = Counter()
+        skill_counts: Counter[str] = Counter()
+
+        for item in self.postings.values():
+            if item.owner_id != owner_id:
+                continue
+            if not include_expired and item.is_expired:
+                continue
+            if status is not None and item.status != status:
+                continue
+            role_counts[item.role_category] += 1
+            work_mode_counts[item.work_mode] += 1
+            seniority_counts[item.seniority] += 1
+            board_counts[item.primary_board] += 1
+            for label in dict.fromkeys(item.labels):
+                if label.strip():
+                    label_counts[label] += 1
+            for skill in dict.fromkeys(item.skills):
+                if skill.strip():
+                    skill_counts[skill] += 1
+
+        def _sorted(
+            counter: Counter[str], *, limit: int | None = None
+        ) -> tuple[JobFacetCount, ...]:
+            ordered = sorted(counter.items(), key=lambda pair: (-pair[1], pair[0]))
+            if limit is not None:
+                ordered = ordered[:limit]
+            return tuple(JobFacetCount(value=k, count=v) for k, v in ordered)
+
+        return JobPostingFacets(
+            role_categories=_sorted(role_counts),
+            work_modes=_sorted(work_mode_counts),
+            seniorities=_sorted(seniority_counts),
+            boards=_sorted(board_counts),
+            top_labels=_sorted(label_counts, limit=25),
+            top_skills=_sorted(skill_counts, limit=25),
+        )
 
     async def get_job_posting(self, *, owner_id: UUID, posting_id: UUID) -> JobPostingRecord | None:
         item = self.postings.get(posting_id)

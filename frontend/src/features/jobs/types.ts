@@ -153,3 +153,50 @@ export interface JobPostingListResponse {
   limit: number;
   offset: number;
 }
+
+export type JobPostingSort = "newest" | "salary_desc";
+
+export interface JobFacetCount {
+  value: string;
+  count: number;
+}
+
+export interface JobPostingFacets {
+  role_categories: JobFacetCount[];
+  work_modes: JobFacetCount[];
+  seniorities: JobFacetCount[];
+  boards: JobFacetCount[];
+  top_labels: JobFacetCount[];
+  top_skills: JobFacetCount[];
+}
+
+export interface JobPostingFilters {
+  status: JobPostingStatus | null;
+  includeExpired: boolean;
+  roleCategory: RoleCategory | null;
+  workMode: WorkMode | null;
+  seniority: SeniorityLevel | null;
+  board: string | null;
+  label: string | null;
+  skill: string | null;
+  salaryDisclosed: boolean;
+  query: string;
+  sort: JobPostingSort;
+  limit: number;
+  offset: number;
+}
+
+export interface CreateJobWatchPayload {
+  name: string;
+  keywords: string[];
+  location?: string | null;
+  country?: string;
+  include_remote?: boolean;
+  enabled_boards?: string[];
+  ats_urls?: string[];
+  results_per_board?: number;
+  max_age_days?: number;
+  is_enabled?: boolean;
+}
+
+export type UpdateJobWatchPayload = Partial<CreateJobWatchPayload>;

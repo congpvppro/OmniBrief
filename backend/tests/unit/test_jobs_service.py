@@ -10,7 +10,11 @@ import pytest
 
 from app.core.actor import ActorContext
 from app.infrastructure.http_safety import UnsafeOutboundUrlError
-from app.modules.jobs.errors import InvalidJobWatchConfigError, UnsafeJobWatchUrlError
+from app.modules.jobs.errors import (
+    InvalidJobWatchConfigError,
+    JobWatchNotFoundError,
+    UnsafeJobWatchUrlError,
+)
 from app.modules.jobs.ports import RawJobCandidate
 from app.modules.jobs.public import JobsPublicFacade
 from app.modules.jobs.service import JobsService, JobsSyncConfig
@@ -176,3 +180,68 @@ async def test_jobs_service_single_run_scan_lock_returns_already_running() -> No
 
     release_event.set()
     await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_update_and_delete_watch_enforces_owner_and_ssrf() -> None:
+    repo = InMemoryJobRepository()
+    service = JobsService(
+        repository=repo,
+        adapters={},
+        url_validator=_reject_internal_url,
+    )
+    owner = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+    other = ActorContext(user_id=uuid4(), email="other@omnibrief.local", auth_mode="cookie")
+
+    created = await service.create_watch(
+        actor=owner,
+        name="AI Vietnam",
+        keywords=["AI Engineer"],
+        location="Ho Chi Minh City",
+        country="Vietnam",
+        include_remote=True,
+        enabled_boards=["linkedin", "indeed"],
+        ats_urls=["https://boards.greenhouse.io/anthropic"],
+    )
+
+    # Other owner cannot update or delete.
+    with pytest.raises(JobWatchNotFoundError):
+        await service.update_watch(actor=other, watch_id=created.id, is_enabled=False)
+    with pytest.raises(JobWatchNotFoundError):
+        await service.delete_watch(actor=other, watch_id=created.id)
+
+    # SSRF ATS URL rejected on update.
+    with pytest.raises(UnsafeJobWatchUrlError):
+        await service.update_watch(
+            actor=owner,
+            watch_id=created.id,
+            ats_urls=["http://localhost:8080/admin"],
+        )
+
+    # Empty keywords + ats_urls rejected on update.
+    with pytest.raises(InvalidJobWatchConfigError):
+        await service.update_watch(
+            actor=owner,
+            watch_id=created.id,
+            keywords=[],
+            ats_urls=[],
+        )
+
+    updated = await service.update_watch(
+        actor=owner,
+        watch_id=created.id,
+        name="Backend & AI",
+        keywords=["Backend Engineer", "AI Engineer"],
+        location=None,
+        clear_location=True,
+        is_enabled=False,
+    )
+    assert updated.name == "Backend & AI"
+    assert updated.keywords == ("Backend Engineer", "AI Engineer")
+    assert updated.location is None
+    assert updated.is_enabled is False
+
+    await service.delete_watch(actor=owner, watch_id=created.id)
+    assert await service.list_watches(actor=owner) == []
+    with pytest.raises(JobWatchNotFoundError):
+        await service.delete_watch(actor=owner, watch_id=created.id)

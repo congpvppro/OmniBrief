@@ -39,6 +39,7 @@ from app.modules.jobs.labeling import classify_job_fields
 from app.modules.jobs.ports import (
     BoardFetchResult,
     JobEnricher,
+    JobPostingFacets,
     JobPostingFilters,
     JobPostingRecord,
     JobSourceAdapter,
@@ -49,6 +50,7 @@ from app.modules.jobs.ports import (
     NewJobWatchData,
     NoOpJobEnricher,
     RawJobCandidate,
+    UpdateJobWatchData,
     UpsertJobPostingData,
 )
 
@@ -195,6 +197,101 @@ class JobsService:
             is_enabled=is_enabled,
         )
         return await self._repository.create_watch(owner_id=actor.user_id, data=data)
+
+    async def update_watch(
+        self,
+        *,
+        actor: ActorContext,
+        watch_id: UUID,
+        name: str | None = None,
+        keywords: Sequence[str] | None = None,
+        location: str | None = None,
+        clear_location: bool = False,
+        country: str | None = None,
+        include_remote: bool | None = None,
+        enabled_boards: Sequence[str] | None = None,
+        ats_urls: Sequence[str] | None = None,
+        results_per_board: int | None = None,
+        max_age_days: int | None = None,
+        is_enabled: bool | None = None,
+    ) -> JobWatchRecord:
+        """Validate partial updates, enforce SSRF policy, and persist Job Watch changes."""
+        existing = await self._repository.get_watch(owner_id=actor.user_id, watch_id=watch_id)
+        if existing is None:
+            raise JobWatchNotFoundError("Requested Job Watch was not found.")
+
+        cleaned_name: str | None = None
+        if name is not None:
+            cleaned_name = name.strip()
+            if not cleaned_name:
+                raise InvalidJobWatchConfigError("Job Watch name cannot be empty.")
+
+        cleaned_keywords: tuple[str, ...] | None = None
+        if keywords is not None:
+            cleaned_keywords = tuple(kw.strip() for kw in keywords if kw and kw.strip())
+
+        validated_ats_urls: tuple[str, ...] | None = None
+        if ats_urls is not None:
+            validated_ats_urls = await self._validate_ats_urls(ats_urls)
+
+        effective_keywords = cleaned_keywords if cleaned_keywords is not None else existing.keywords
+        effective_ats_urls = (
+            validated_ats_urls if validated_ats_urls is not None else existing.ats_urls
+        )
+        if not effective_keywords and not effective_ats_urls:
+            raise InvalidJobWatchConfigError(
+                "Provide at least one search keyword or ATS board URL."
+            )
+
+        cleaned_boards: tuple[str, ...] | None = None
+        if enabled_boards is not None:
+            cleaned_boards = tuple(
+                dict.fromkeys(b.strip().lower() for b in enabled_boards if b and b.strip())
+            )
+            if not cleaned_boards:
+                raise InvalidJobWatchConfigError("Select at least one Job Board.")
+
+        cleaned_country: str | None = None
+        if country is not None:
+            cleaned_country = country.strip() or "Vietnam"
+
+        resolved_location: str | None = None
+        resolved_clear_location = clear_location
+        if location is not None:
+            trimmed_location = location.strip()
+            if trimmed_location:
+                resolved_location = trimmed_location
+                resolved_clear_location = False
+            else:
+                resolved_clear_location = True
+
+        data = UpdateJobWatchData(
+            name=cleaned_name,
+            keywords=cleaned_keywords,
+            location=resolved_location,
+            clear_location=resolved_clear_location,
+            country=cleaned_country,
+            include_remote=include_remote,
+            enabled_boards=cleaned_boards,
+            ats_urls=validated_ats_urls,
+            results_per_board=results_per_board,
+            max_age_days=max_age_days,
+            is_enabled=is_enabled,
+        )
+        updated = await self._repository.update_watch(
+            owner_id=actor.user_id,
+            watch_id=watch_id,
+            data=data,
+        )
+        if updated is None:
+            raise JobWatchNotFoundError("Requested Job Watch was not found.")
+        return updated
+
+    async def delete_watch(self, *, actor: ActorContext, watch_id: UUID) -> None:
+        """Delete a Job Watch owned by `actor.user_id` or raise 404."""
+        deleted = await self._repository.delete_watch(owner_id=actor.user_id, watch_id=watch_id)
+        if not deleted:
+            raise JobWatchNotFoundError("Requested Job Watch was not found.")
 
     async def onboard_watches(
         self,
@@ -600,6 +697,20 @@ class JobsService:
             filters=filters if filters is not None else JobPostingFilters(),
             limit=limit,
             offset=offset,
+        )
+
+    async def get_posting_facets(
+        self,
+        *,
+        actor: ActorContext,
+        status: JobPostingStatus | None = None,
+        include_expired: bool = False,
+    ) -> JobPostingFacets:
+        """Return Owner-scoped facet counts across Job Postings."""
+        return await self._repository.get_job_posting_facets(
+            owner_id=actor.user_id,
+            status=status,
+            include_expired=include_expired,
         )
 
     async def get_posting(

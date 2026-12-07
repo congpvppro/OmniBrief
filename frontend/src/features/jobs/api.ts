@@ -1,6 +1,10 @@
 import { apiRequest } from "../../shared/api/client";
 import type {
+  CreateJobWatchPayload,
+  JobFacetCount,
   JobPosting,
+  JobPostingFacets,
+  JobPostingFilters,
   JobPostingListResponse,
   JobPostingStatus,
   JobsBoardsMetadata,
@@ -11,6 +15,7 @@ import type {
   JobWatch,
   JobWatchListResponse,
   LatestJobSyncRunEnvelope,
+  UpdateJobWatchPayload,
 } from "./types";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -208,6 +213,33 @@ function parseJobPostingList(raw: unknown): JobPostingListResponse {
   };
 }
 
+function parseFacetCountArray(raw: unknown): JobFacetCount[] {
+  if (!Array.isArray(raw)) {
+    throw new Error("Invalid JobPostingFacets contract returned by API.");
+  }
+  return raw
+    .filter((entry): entry is Record<string, unknown> => isRecord(entry))
+    .map((entry) => ({
+      value: typeof entry.value === "string" ? entry.value : "",
+      count: typeof entry.count === "number" ? entry.count : 0,
+    }))
+    .filter((entry) => entry.value.length > 0);
+}
+
+function parseJobPostingFacets(raw: unknown): JobPostingFacets {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid JobPostingFacets contract returned by API.");
+  }
+  return {
+    role_categories: parseFacetCountArray(raw.role_categories),
+    work_modes: parseFacetCountArray(raw.work_modes),
+    seniorities: parseFacetCountArray(raw.seniorities),
+    boards: parseFacetCountArray(raw.boards),
+    top_labels: parseFacetCountArray(raw.top_labels),
+    top_skills: parseFacetCountArray(raw.top_skills),
+  };
+}
+
 export async function fetchJobsBoards(signal?: AbortSignal): Promise<JobsBoardsMetadata> {
   return apiRequest("/api/v1/jobs/boards", { method: "GET", signal }, parseBoardsMetadata);
 }
@@ -254,27 +286,117 @@ export async function fetchLatestJobsSync(
 }
 
 export async function fetchJobPostings(
-  params: {
-    status?: JobPostingStatus | null;
-    query?: string;
-    limit?: number;
-    offset?: number;
-  },
+  params: Partial<JobPostingFilters>,
   signal?: AbortSignal,
 ): Promise<JobPostingListResponse> {
   const search = new URLSearchParams();
   if (params.status) {
     search.set("status", params.status);
   }
+  if (params.includeExpired) {
+    search.set("include_expired", "true");
+  }
+  if (params.roleCategory) {
+    search.set("role_category", params.roleCategory);
+  }
+  if (params.workMode) {
+    search.set("work_mode", params.workMode);
+  }
+  if (params.seniority) {
+    search.set("seniority", params.seniority);
+  }
+  if (params.board) {
+    search.set("board", params.board);
+  }
+  if (params.label) {
+    search.set("label", params.label);
+  }
+  if (params.skill) {
+    search.set("skill", params.skill);
+  }
+  if (params.salaryDisclosed) {
+    search.set("salary_disclosed", "true");
+  }
   if (params.query && params.query.trim()) {
     search.set("q", params.query.trim());
   }
-  search.set("limit", String(params.limit ?? 50));
+  if (params.sort) {
+    search.set("sort", params.sort);
+  }
+  search.set("limit", String(params.limit ?? 24));
   search.set("offset", String(params.offset ?? 0));
   return apiRequest(
     `/api/v1/jobs/postings?${search.toString()}`,
     { method: "GET", signal },
     parseJobPostingList,
+  );
+}
+
+export async function fetchJobPostingFacets(
+  params: {
+    status?: JobPostingStatus | null;
+    includeExpired?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<JobPostingFacets> {
+  const search = new URLSearchParams();
+  if (params.status) {
+    search.set("status", params.status);
+  }
+  if (params.includeExpired) {
+    search.set("include_expired", "true");
+  }
+  const qs = search.toString();
+  return apiRequest(
+    qs ? `/api/v1/jobs/postings/facets?${qs}` : "/api/v1/jobs/postings/facets",
+    { method: "GET", signal },
+    parseJobPostingFacets,
+  );
+}
+
+export async function fetchJobPostingDetail(
+  postingId: string,
+  signal?: AbortSignal,
+): Promise<JobPosting> {
+  return apiRequest(
+    `/api/v1/jobs/postings/${encodeURIComponent(postingId)}`,
+    { method: "GET", signal },
+    parseJobPosting,
+  );
+}
+
+export async function createJobWatch(payload: CreateJobWatchPayload): Promise<JobWatch> {
+  return apiRequest(
+    "/api/v1/jobs/watches",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    parseJobWatch,
+  );
+}
+
+export async function updateJobWatch(
+  watchId: string,
+  payload: UpdateJobWatchPayload,
+): Promise<JobWatch> {
+  return apiRequest(
+    `/api/v1/jobs/watches/${encodeURIComponent(watchId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    },
+    parseJobWatch,
+  );
+}
+
+export async function deleteJobWatch(watchId: string): Promise<void> {
+  return apiRequest(
+    `/api/v1/jobs/watches/${encodeURIComponent(watchId)}`,
+    {
+      method: "DELETE",
+    },
+    () => undefined,
   );
 }
 

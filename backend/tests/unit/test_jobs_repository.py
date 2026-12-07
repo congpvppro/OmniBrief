@@ -16,7 +16,12 @@ from app.modules.jobs.domain import (
     compute_dedup_fingerprint,
     normalize_company_name,
 )
-from app.modules.jobs.ports import JobPostingFilters, NewJobWatchData, UpsertJobPostingData
+from app.modules.jobs.ports import (
+    JobPostingFilters,
+    NewJobWatchData,
+    UpdateJobWatchData,
+    UpsertJobPostingData,
+)
 from app.modules.jobs.repository import SqlJobRepository
 from tests.conftest import InMemoryJobRepository
 
@@ -28,6 +33,9 @@ class _FakeResult:
 
     def scalars(self) -> _FakeResult:
         return self
+
+    def scalar_one_or_none(self) -> Any:
+        return self._scalar_value
 
     def all(self) -> list[Any]:
         return list(self._all_rows)
@@ -234,3 +242,69 @@ async def test_in_memory_job_repository_two_stage_dedup_and_single_run_lock() ->
         ) as acq2:
             assert acq2.acquired is False
             assert acq2.run.id == acq1.run.id
+
+    # Facets respect owner_id, status, and include_expired.
+    facets_all = await repo.get_job_posting_facets(owner_id=owner_id)
+    assert [(f.value, f.count) for f in facets_all.role_categories] == [("ai_ml", 1)]
+    assert [(f.value, f.count) for f in facets_all.boards] == [("linkedin", 1)]
+    assert {f.value: f.count for f in facets_all.top_skills} == {"Python": 1, "PyTorch": 1}
+    other_facets = await repo.get_job_posting_facets(owner_id=other_owner_id)
+    assert other_facets.role_categories == ()
+
+
+@pytest.mark.asyncio
+async def test_sql_job_repository_facets_enforces_owner_scope_and_filters() -> None:
+    owner_id = uuid4()
+    compiled_sql: list[str] = []
+
+    def _on_execute(stmt: Any) -> _FakeResult:
+        compiled_sql.append(_compile_pg(stmt))
+        return _FakeResult(all_rows=[])
+
+    repo = SqlJobRepository(lambda: _FakeAsyncSession(_on_execute))  # type: ignore[arg-type]
+    facets = await repo.get_job_posting_facets(
+        owner_id=owner_id,
+        status="saved",
+        include_expired=False,
+    )
+
+    assert facets.role_categories == ()
+    assert len(compiled_sql) == 6
+    for sql_text in compiled_sql:
+        lowered = sql_text.lower()
+        assert "job_postings.owner_id" in lowered
+        assert "job_postings.is_expired" in lowered
+        assert "job_postings.status" in lowered
+
+
+@pytest.mark.asyncio
+async def test_sql_job_repository_watch_update_and_delete_enforce_owner_scope() -> None:
+    owner_id = uuid4()
+    watch_id = uuid4()
+    compiled_sql: list[str] = []
+
+    def _on_execute(stmt: Any) -> _FakeResult:
+        compiled_sql.append(_compile_pg(stmt))
+        return _FakeResult(scalar_value=None)
+
+    class _FakeSessionWithBegin(_FakeAsyncSession):
+        def begin(self) -> _FakeSessionWithBegin:
+            return self
+
+    repo = SqlJobRepository(lambda: _FakeSessionWithBegin(_on_execute))  # type: ignore[arg-type]
+    updated = await repo.update_watch(
+        owner_id=owner_id,
+        watch_id=watch_id,
+        data=UpdateJobWatchData(name="Updated AI Watch", is_enabled=False),
+    )
+    assert updated is None
+
+    deleted = await repo.delete_watch(owner_id=owner_id, watch_id=watch_id)
+    assert deleted is False
+    assert len(compiled_sql) == 2
+    assert "update job_watches" in compiled_sql[0].lower()
+    assert "job_watches.owner_id" in compiled_sql[0].lower()
+    assert "job_watches.id" in compiled_sql[0].lower()
+    assert "delete from job_watches" in compiled_sql[1].lower()
+    assert "job_watches.owner_id" in compiled_sql[1].lower()
+    assert "job_watches.id" in compiled_sql[1].lower()

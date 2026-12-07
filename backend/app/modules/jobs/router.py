@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Response, status
 
 from app.bootstrap import get_jobs_service
 from app.core.actor import ActorContext
@@ -14,6 +14,7 @@ from app.modules.jobs.domain import JobPostingStatus, RoleCategory, SeniorityLev
 from app.modules.jobs.ports import JobPostingFilters, JobPostingSort
 from app.modules.jobs.schemas import (
     CreateJobWatchRequest,
+    JobPostingFacetsResponse,
     JobPostingItemResponse,
     JobPostingListResponse,
     JobsBoardsMetadataResponse,
@@ -26,6 +27,7 @@ from app.modules.jobs.schemas import (
     JobWatchResponse,
     LatestJobSyncRunEnvelope,
     UpdateJobPostingStatusRequest,
+    UpdateJobWatchRequest,
 )
 from app.modules.jobs.service import JobsService
 
@@ -73,6 +75,46 @@ async def create_job_watch(
         is_enabled=payload.is_enabled,
     )
     return JobWatchResponse.from_record(created)
+
+
+@router.patch("/watches/{watch_id}", response_model=JobWatchResponse)
+async def update_job_watch(
+    watch_id: UUID,
+    payload: UpdateJobWatchRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[JobsService, Depends(get_jobs_service)],
+) -> JobWatchResponse:
+    """Update a Job Watch owned by the verified Actor after SSRF validation."""
+    clear_location = "location" in payload.model_fields_set and (
+        payload.location is None or not payload.location.strip()
+    )
+    updated = await service.update_watch(
+        actor=actor,
+        watch_id=watch_id,
+        name=payload.name,
+        keywords=payload.keywords,
+        location=payload.location,
+        clear_location=clear_location,
+        country=payload.country,
+        include_remote=payload.include_remote,
+        enabled_boards=payload.enabled_boards,
+        ats_urls=payload.ats_urls,
+        results_per_board=payload.results_per_board,
+        max_age_days=payload.max_age_days,
+        is_enabled=payload.is_enabled,
+    )
+    return JobWatchResponse.from_record(updated)
+
+
+@router.delete("/watches/{watch_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_job_watch(
+    watch_id: UUID,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[JobsService, Depends(get_jobs_service)],
+) -> Response:
+    """Delete a Job Watch owned by the verified Actor."""
+    await service.delete_watch(actor=actor, watch_id=watch_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/watches/onboarding", response_model=JobsOnboardingResponse)
@@ -178,6 +220,22 @@ async def list_job_postings(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/postings/facets", response_model=JobPostingFacetsResponse)
+async def get_job_posting_facets(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[JobsService, Depends(get_jobs_service)],
+    status: Annotated[JobPostingStatus | None, Query()] = None,
+    include_expired: Annotated[bool, Query()] = False,
+) -> JobPostingFacetsResponse:
+    """Return Owner-scoped facet counts across Job Postings."""
+    facets = await service.get_posting_facets(
+        actor=actor,
+        status=status,
+        include_expired=include_expired,
+    )
+    return JobPostingFacetsResponse.from_record(facets)
 
 
 @router.get("/postings/{posting_id}", response_model=JobPostingItemResponse)
