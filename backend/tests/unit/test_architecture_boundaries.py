@@ -128,50 +128,32 @@ def test_jobs_public_facade_does_not_leak_orm_or_repository_internals() -> None:
     assert violations == [], f"jobs/public.py must only depend on contracts/services: {violations}"
 
 
-def test_jobs_does_not_import_news_or_email_internals() -> None:
-    jobs_files = sorted((_BACKEND_APP / "modules" / "jobs").rglob("*.py"))
+def test_feature_modules_only_cross_import_via_public_facade() -> None:
+    """Enforce ARC-03/ARC-04 symmetrically across news, email, and jobs."""
+    feature_modules = ("news", "email", "jobs")
     violations: list[str] = []
-    for path in jobs_files:
-        for mod in _imported_modules(path):
-            if (
-                (mod == "app.modules.news" or mod.startswith("app.modules.news."))
-                and mod != "app.modules.news.public"
-            ) or (
-                (mod == "app.modules.email" or mod.startswith("app.modules.email."))
-                and mod != "app.modules.email.public"
-            ):
-                violations.append(f"{path.name}:{mod}")
-    assert violations == [], f"jobs module must not import news/email internals: {violations}"
-
-
-def test_email_and_news_do_not_import_each_others_internals() -> None:
-    email_files = sorted((_BACKEND_APP / "modules" / "email").rglob("*.py"))
-    news_files = sorted((_BACKEND_APP / "modules" / "news").rglob("*.py"))
-
-    email_violations: list[str] = []
-    for path in email_files:
-        for mod in _imported_modules(path):
-            if (
-                mod == "app.modules.news" or mod.startswith("app.modules.news.")
-            ) and mod != "app.modules.news.public":
-                email_violations.append(f"{path.name}:{mod}")
-
-    news_violations: list[str] = []
-    for path in news_files:
-        for mod in _imported_modules(path):
-            if (
-                mod == "app.modules.email" or mod.startswith("app.modules.email.")
-            ) and mod != "app.modules.email.public":
-                news_violations.append(f"{path.name}:{mod}")
-
-    assert email_violations == [], (
-        f"email module must not import news internals: {email_violations}"
+    for source_module in feature_modules:
+        module_files = sorted((_BACKEND_APP / "modules" / source_module).rglob("*.py"))
+        assert module_files, f"Expected files in module {source_module}"
+        for target_module in feature_modules:
+            if target_module == source_module:
+                continue
+            target_prefix = f"app.modules.{target_module}"
+            allowed_public = f"{target_prefix}.public"
+            for path in module_files:
+                for mod in _imported_modules(path):
+                    if (
+                        mod == target_prefix or mod.startswith(f"{target_prefix}.")
+                    ) and mod != allowed_public:
+                        violations.append(f"{source_module}/{path.name}:{mod}")
+    assert violations == [], (
+        f"Feature modules may only import sibling modules via `.public`: {violations}"
     )
-    assert news_violations == [], f"news module must not import email internals: {news_violations}"
 
 
 def test_workers_do_not_import_orm_models_or_repositories() -> None:
     worker_files = sorted((_BACKEND_APP / "workers").rglob("*.py"))
+    assert (_BACKEND_APP / "workers" / "jobs_scheduler.py") in worker_files
     violations: list[str] = []
     for path in worker_files:
         for mod in _imported_modules(path):
@@ -213,11 +195,14 @@ def test_email_and_new_services_do_not_import_global_settings() -> None:
 
 def test_http_clients_do_not_call_raw_asyncio_sleep() -> None:
     """Enforce IO-02: HTTP adapters/classifiers must not hardcode raw `asyncio.sleep(...)`."""
+    jobs_adapters = list((_BACKEND_APP / "modules" / "jobs" / "adapters").glob("*.py"))
+    assert len(jobs_adapters) >= 6
     candidates = (
         list((_BACKEND_APP / "modules").glob("*/*client*.py"))
         + list((_BACKEND_APP / "modules").glob("*/classifier.py"))
         + list((_BACKEND_APP / "modules").glob("*/*oauth*.py"))
         + list((_BACKEND_APP / "modules").glob("*/adapters/*.py"))
+        + jobs_adapters
     )
     violations: list[str] = []
     for path in sorted(set(candidates)):
