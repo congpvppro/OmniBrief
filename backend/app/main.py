@@ -49,6 +49,7 @@ from app.modules.news.ports import (
 )
 from app.modules.news.router import router as news_router
 from app.workers.email_scheduler import EmailSyncScheduler
+from app.workers.jobs_scheduler import JobsSyncScheduler
 from app.workers.news_scheduler import NewsSyncScheduler
 
 logger = logging.getLogger("omnibrief.main")
@@ -80,6 +81,7 @@ def create_app(
     job_adapters: Mapping[str, JobSourceAdapter] | None = None,
     job_enricher: JobEnricher | None = None,
     job_url_validator: UrlValidator | None = None,
+    jobs_scheduler: JobsSyncScheduler | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -112,6 +114,7 @@ def create_app(
             job_adapters=job_adapters,
             job_enricher=job_enricher,
             job_url_validator=job_url_validator,
+            jobs_scheduler=jobs_scheduler,
         )
         app.state.container = container
         if container.db_manager is not None and news_repository is None:
@@ -135,6 +138,8 @@ def create_app(
             container.news_scheduler.start()
         if container.email_scheduler is not None:
             container.email_scheduler.start()
+        if container.jobs_scheduler is not None:
+            container.jobs_scheduler.start()
         try:
             yield
         finally:
@@ -142,6 +147,8 @@ def create_app(
                 await container.news_scheduler.stop()
             if container.email_scheduler is not None:
                 await container.email_scheduler.stop()
+            if container.jobs_scheduler is not None:
+                await container.jobs_scheduler.stop()
             await container.email_service.shutdown()
             await container.jobs_service.shutdown()
             await container.news_service.shutdown()
