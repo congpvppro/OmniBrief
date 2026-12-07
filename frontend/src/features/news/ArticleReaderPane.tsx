@@ -167,7 +167,7 @@ export function ArticleReaderPane({
       {article === null ? (
         <div className="flex-1 flex items-center justify-center">
           <div className="max-w-[42ch] space-y-2">
-            <h2 className="text-[16px] font-medium m-0">Nothing selected</h2>
+            <h2 className="font-editorial text-[19px] font-medium m-0">Nothing selected</h2>
             <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
               Select an article from your Daily Brief to inspect source provenance and Vietnamese
               takeaways.
@@ -202,7 +202,9 @@ export function ArticleReaderPane({
               </div>
             )}
 
-            <h2 className="text-[19px] font-semibold leading-snug m-0">{article.title}</h2>
+            <h2 className="font-editorial text-[24px] font-medium leading-snug m-0">
+              {article.title}
+            </h2>
             <SourceSignalBadges article={article} showExtended />
           </div>
 

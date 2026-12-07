@@ -39,6 +39,15 @@ from app.modules.email.ports import (
 from app.modules.email.public import EmailFacade, EmailPublicFacade
 from app.modules.email.repository import SqlEmailRepository
 from app.modules.email.service import EmailService, EmailSyncConfig
+from app.modules.jobs.adapters.ats_adapter import AtsJobSourceAdapter
+from app.modules.jobs.adapters.itviec import ItViecAdapter
+from app.modules.jobs.adapters.jobspy_adapter import JobSpyAdapter
+from app.modules.jobs.adapters.topdev import TopDevAdapter
+from app.modules.jobs.adapters.vietnamworks import VietnamWorksAdapter
+from app.modules.jobs.ports import JobEnricher, JobSourceAdapter, JobsRepository
+from app.modules.jobs.public import JobsFacade, JobsPublicFacade
+from app.modules.jobs.repository import SqlJobRepository
+from app.modules.jobs.service import JobsService, JobsSyncConfig, UrlValidator
 from app.modules.news.curation import NewsCurationWorkflow
 from app.modules.news.embeddings import (
     NewsArticleEmbedder,
@@ -65,6 +74,7 @@ from app.modules.news.service import (
     OwnerScraperCredentialStore,
 )
 from app.workers.email_scheduler import EmailSyncScheduler
+from app.workers.jobs_scheduler import JobsSyncScheduler
 from app.workers.news_scheduler import NewsSyncScheduler
 
 
@@ -80,10 +90,13 @@ class AppContainer:
     db_health: DatabaseHealthChecker
     news_service: NewsService
     email_service: EmailService
+    jobs_service: JobsService
     email_facade: EmailFacade | None = None
+    jobs_facade: JobsFacade | None = None
     email_drainer: EmailTriageDrainer | None = None
     news_scheduler: NewsSyncScheduler | None = None
     email_scheduler: EmailSyncScheduler | None = None
+    jobs_scheduler: JobsSyncScheduler | None = None
     db_manager: DatabaseManager | None = None
     http_client: httpx.AsyncClient | None = None
     browser_runner: BrowserPageFetcher | None = None
@@ -111,6 +124,11 @@ def build_container(
     gmail_client: GmailClient | None = None,
     email_classifier: EmailClassifier | None = None,
     email_scheduler: EmailSyncScheduler | None = None,
+    job_repository: JobsRepository | None = None,
+    job_adapters: Mapping[str, JobSourceAdapter] | None = None,
+    job_enricher: JobEnricher | None = None,
+    job_url_validator: UrlValidator | None = None,
+    jobs_scheduler: JobsSyncScheduler | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -125,7 +143,12 @@ def build_container(
     resolved_email_settings = email_settings if email_settings is not None else EmailSettings()
 
     db_manager: DatabaseManager | None = None
-    if db_health is None or news_repository is None or email_repository is None:
+    if (
+        db_health is None
+        or news_repository is None
+        or email_repository is None
+        or job_repository is None
+    ):
         db_manager = DatabaseManager(
             database_url=settings.database_url.get_secret_value(),
             pool_size=settings.database_pool_size,
@@ -148,6 +171,12 @@ def build_container(
         assert db_manager is not None
         resolved_email_repo = SqlEmailRepository(db_manager.session_factory)
 
+    if job_repository is not None:
+        resolved_job_repo: JobsRepository = job_repository
+    else:
+        assert db_manager is not None
+        resolved_job_repo = SqlJobRepository(db_manager.session_factory)
+
     http_client: httpx.AsyncClient | None = None
     if (
         news_fetchers is None
@@ -157,6 +186,7 @@ def build_container(
         or gmail_oauth_client is None
         or gmail_client is None
         or email_classifier is None
+        or job_adapters is None
     ):
         http_client = httpx.AsyncClient(follow_redirects=False)
 
@@ -169,10 +199,9 @@ def build_container(
 
     owned_browser_runner: BrowserPageFetcher | None = None
     resolved_browser_fetcher: BrowserPageFetcher | None = browser_fetcher
-    if (
-        resolved_browser_fetcher is None
-        and news_fetchers is None
-        and settings.news_playwright_enabled
+    if resolved_browser_fetcher is None and (
+        (news_fetchers is None and settings.news_playwright_enabled)
+        or (job_adapters is None and settings.jobs_playwright_vn_fallback)
     ):
         owned_browser_runner = PlaywrightBrowserRunner(
             timeout_seconds=settings.news_playwright_timeout_seconds,
@@ -367,6 +396,73 @@ def build_container(
 
     email_facade = EmailPublicFacade(email_service)
 
+    resolved_job_adapters: Mapping[str, JobSourceAdapter]
+    if job_adapters is not None:
+        resolved_job_adapters = job_adapters
+    else:
+        assert http_client is not None
+        proxies = settings.parsed_jobs_proxies
+        resolved_job_adapters = {
+            "linkedin": JobSpyAdapter(
+                site_name="linkedin",
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+                proxies=proxies,
+            ),
+            "indeed": JobSpyAdapter(
+                site_name="indeed",
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+                proxies=proxies,
+            ),
+            "ats": AtsJobSourceAdapter(
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+                proxies=proxies,
+            ),
+            "topdev": TopDevAdapter(
+                http_client=http_client,
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+            ),
+            "vietnamworks": VietnamWorksAdapter(
+                http_client=http_client,
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+            ),
+            "itviec": ItViecAdapter(
+                http_client=http_client,
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+                browser_fetcher=(
+                    resolved_browser_fetcher if settings.jobs_playwright_vn_fallback else None
+                ),
+            ),
+        }
+
+    jobs_service = JobsService(
+        repository=resolved_job_repo,
+        adapters=resolved_job_adapters,
+        sync_config=JobsSyncConfig(
+            max_age_days=settings.jobs_max_age_days,
+            dedup_window_days=settings.jobs_dedup_window_days,
+            fetch_timeout_seconds=settings.jobs_fetch_timeout_seconds,
+            sync_timeout_seconds=settings.jobs_sync_timeout_seconds,
+            results_per_board=settings.jobs_results_per_board,
+        ),
+        enricher=job_enricher,
+        url_validator=job_url_validator,
+    )
+    jobs_facade = JobsPublicFacade(jobs_service)
+
+    resolved_jobs_scheduler: JobsSyncScheduler | None = None
+    if settings.jobs_scheduler_enabled:
+        resolved_jobs_scheduler = (
+            jobs_scheduler
+            if jobs_scheduler is not None
+            else JobsSyncScheduler(
+                jobs_service=jobs_service,
+                owner_id=settings.owner_id,
+                owner_email=settings.owner_email,
+                interval_seconds=float(settings.jobs_sync_interval_minutes) * 60.0,
+                run_timeout_seconds=settings.jobs_sync_timeout_seconds + 15.0,
+            )
+        )
+
     return AppContainer(
         settings=settings,
         gmail_oauth_settings=resolved_gmail_oauth,
@@ -376,10 +472,13 @@ def build_container(
         db_health=resolved_health,
         news_service=news_service,
         email_service=email_service,
+        jobs_service=jobs_service,
         email_facade=email_facade,
+        jobs_facade=jobs_facade,
         email_drainer=email_drainer,
         news_scheduler=resolved_scheduler,
         email_scheduler=resolved_email_scheduler,
+        jobs_scheduler=resolved_jobs_scheduler,
         db_manager=db_manager,
         http_client=http_client,
         browser_runner=owned_browser_runner,
@@ -422,3 +521,16 @@ def get_email_facade(request: Request) -> EmailFacade:
     if container.email_facade is not None:
         return container.email_facade
     return EmailPublicFacade(container.email_service)
+
+
+def get_jobs_service(request: Request) -> JobsService:
+    """Resolve JobsService from the process container."""
+    return cast(AppContainer, request.app.state.container).jobs_service
+
+
+def get_jobs_facade(request: Request) -> JobsFacade:
+    """Resolve JobsFacade for cross-module and Phase 4 callers."""
+    container = cast(AppContainer, request.app.state.container)
+    if container.jobs_facade is not None:
+        return container.jobs_facade
+    return JobsPublicFacade(container.jobs_service)

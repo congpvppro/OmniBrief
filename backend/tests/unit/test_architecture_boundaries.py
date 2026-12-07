@@ -98,34 +98,62 @@ def test_email_public_facade_does_not_leak_orm_or_repository_internals() -> None
     assert violations == [], f"email/public.py must only depend on contracts/services: {violations}"
 
 
-def test_email_and_news_do_not_import_each_others_internals() -> None:
-    email_files = sorted((_BACKEND_APP / "modules" / "email").rglob("*.py"))
-    news_files = sorted((_BACKEND_APP / "modules" / "news").rglob("*.py"))
+def test_jobs_domain_and_labeling_remain_framework_and_sdk_free() -> None:
+    forbidden_prefixes = ("fastapi", "sqlalchemy", "httpx", "pydantic")
+    for filename in ("domain.py", "labeling.py"):
+        imports = _imported_modules(_BACKEND_APP / "modules" / "jobs" / filename)
+        violations = [
+            mod
+            for mod in imports
+            if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden_prefixes)
+        ]
+        assert violations == [], (
+            f"jobs/{filename} must not import frameworks/ORMs/SDKs: {violations}"
+        )
 
-    email_violations: list[str] = []
-    for path in email_files:
-        for mod in _imported_modules(path):
-            if (
-                mod == "app.modules.news" or mod.startswith("app.modules.news.")
-            ) and mod != "app.modules.news.public":
-                email_violations.append(f"{path.name}:{mod}")
 
-    news_violations: list[str] = []
-    for path in news_files:
-        for mod in _imported_modules(path):
-            if (
-                mod == "app.modules.email" or mod.startswith("app.modules.email.")
-            ) and mod != "app.modules.email.public":
-                news_violations.append(f"{path.name}:{mod}")
+def test_jobs_public_facade_does_not_leak_orm_or_repository_internals() -> None:
+    imports = _imported_modules(_BACKEND_APP / "modules" / "jobs" / "public.py")
+    forbidden = {
+        "app.modules.jobs.models",
+        "app.modules.jobs.repository",
+        "sqlalchemy",
+        "fastapi",
+    }
+    violations = [
+        mod
+        for mod in imports
+        if any(mod == item or mod.startswith(f"{item}.") for item in forbidden)
+    ]
+    assert violations == [], f"jobs/public.py must only depend on contracts/services: {violations}"
 
-    assert email_violations == [], (
-        f"email module must not import news internals: {email_violations}"
+
+def test_feature_modules_only_cross_import_via_public_facade() -> None:
+    """Enforce ARC-03/ARC-04 symmetrically across news, email, and jobs."""
+    feature_modules = ("news", "email", "jobs")
+    violations: list[str] = []
+    for source_module in feature_modules:
+        module_files = sorted((_BACKEND_APP / "modules" / source_module).rglob("*.py"))
+        assert module_files, f"Expected files in module {source_module}"
+        for target_module in feature_modules:
+            if target_module == source_module:
+                continue
+            target_prefix = f"app.modules.{target_module}"
+            allowed_public = f"{target_prefix}.public"
+            for path in module_files:
+                for mod in _imported_modules(path):
+                    if (
+                        mod == target_prefix or mod.startswith(f"{target_prefix}.")
+                    ) and mod != allowed_public:
+                        violations.append(f"{source_module}/{path.name}:{mod}")
+    assert violations == [], (
+        f"Feature modules may only import sibling modules via `.public`: {violations}"
     )
-    assert news_violations == [], f"news module must not import email internals: {news_violations}"
 
 
 def test_workers_do_not_import_orm_models_or_repositories() -> None:
     worker_files = sorted((_BACKEND_APP / "workers").rglob("*.py"))
+    assert (_BACKEND_APP / "workers" / "jobs_scheduler.py") in worker_files
     violations: list[str] = []
     for path in worker_files:
         for mod in _imported_modules(path):
@@ -167,10 +195,14 @@ def test_email_and_new_services_do_not_import_global_settings() -> None:
 
 def test_http_clients_do_not_call_raw_asyncio_sleep() -> None:
     """Enforce IO-02: HTTP adapters/classifiers must not hardcode raw `asyncio.sleep(...)`."""
+    jobs_adapters = list((_BACKEND_APP / "modules" / "jobs" / "adapters").glob("*.py"))
+    assert len(jobs_adapters) >= 6
     candidates = (
         list((_BACKEND_APP / "modules").glob("*/*client*.py"))
         + list((_BACKEND_APP / "modules").glob("*/classifier.py"))
         + list((_BACKEND_APP / "modules").glob("*/*oauth*.py"))
+        + list((_BACKEND_APP / "modules").glob("*/adapters/*.py"))
+        + jobs_adapters
     )
     violations: list[str] = []
     for path in sorted(set(candidates)):
@@ -188,3 +220,68 @@ def test_env_example_contains_no_real_secrets() -> None:
     scan_env_example_file = _load_env_example_scanner()
     violations = scan_env_example_file(_REPO_ROOT / ".env.example")
     assert violations == [], f".env.example contains non-placeholder secrets: {violations}"
+
+
+def _has_list_annotation(annotation: ast.expr) -> bool:
+    for node in ast.walk(annotation):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            if node.value.id == "list":
+                return True
+    return False
+
+
+def _field_has_max_bound(value: ast.expr | None) -> bool:
+    if not isinstance(value, ast.Call):
+        return False
+    return any(kw.arg in {"max_length", "max_items"} for kw in value.keywords)
+
+
+def test_request_schemas_bound_list_fields() -> None:
+    """Enforce API-01/API-05: request Pydantic list fields must declare `max_length`."""
+    violations: list[str] = []
+    for path in sorted((_BACKEND_APP / "modules").glob("*/schemas.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef) or not node.name.endswith("Request"):
+                continue
+            is_pydantic = any(
+                (isinstance(base, ast.Name) and base.id == "BaseModel")
+                or (isinstance(base, ast.Attribute) and base.attr == "BaseModel")
+                for base in node.bases
+            )
+            if not is_pydantic:
+                continue
+            for stmt in node.body:
+                if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                    continue
+                if _has_list_annotation(stmt.annotation) and not _field_has_max_bound(stmt.value):
+                    violations.append(f"{path.parent.name}/schemas.py:{node.name}.{stmt.target.id}")
+    assert violations == [], (
+        f"Request schema list fields must declare max_length (API-01/API-05): {violations}"
+    )
+
+
+def _is_raw_str_call(node: ast.expr) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "str"
+
+
+def test_services_and_routers_do_not_expose_raw_exception_strings() -> None:
+    """Enforce API-08: disallow assigning `str(exc)` directly to public error fields."""
+    violations: list[str] = []
+    candidates = sorted(
+        list((_BACKEND_APP / "modules").glob("*/service.py"))
+        + list((_BACKEND_APP / "modules").glob("*/router.py"))
+    )
+    for path in candidates:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg in {"error_summary", "detail"} and _is_raw_str_call(kw.value):
+                    violations.append(
+                        f"{path.parent.name}/{path.name}:{node.lineno} ({kw.arg}=str(...))"
+                    )
+    assert violations == [], (
+        f"Services/routers must sanitize internal exceptions before exposing them: {violations}"
+    )

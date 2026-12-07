@@ -42,13 +42,13 @@ export function EmailDisconnectModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: "rgba(0, 0, 0, 0.65)" }}
+      style={{ backgroundColor: "rgba(18, 18, 16, 0.68)" }}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="disconnect-gmail-title"
-        className="w-full max-w-md rounded-lg border p-6 space-y-4"
+        className="w-full max-w-md rounded-xl border p-6 space-y-4"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-strong)",
@@ -58,7 +58,7 @@ export function EmailDisconnectModal({
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <ShieldAlert size={18} aria-hidden="true" style={{ color: "var(--danger)" }} />
-            <h2 id="disconnect-gmail-title" className="text-[17px] font-semibold m-0">
+            <h2 id="disconnect-gmail-title" className="font-editorial text-[20px] font-medium m-0">
               Disconnect Gmail
             </h2>
           </div>

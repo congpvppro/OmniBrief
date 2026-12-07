@@ -12,6 +12,7 @@ import type { OwnerSession } from "../../shared/api/types";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
 import { EmailWorkspace } from "../email/EmailWorkspace";
+import { JobsWorkspace } from "../jobs/JobsWorkspace";
 import { ArticleList } from "../news/ArticleList";
 import { ArticleReaderPane } from "../news/ArticleReaderPane";
 import { BriefFilterBar } from "../news/BriefFilterBar";
@@ -28,10 +29,19 @@ interface WorkspaceShellProps {
   errorMessage?: string | null;
 }
 
-type ActiveModuleTab = "news" | "emails";
+type ActiveModuleTab = "news" | "emails" | "jobs";
 
-const UPCOMING_PHASES = [
-  { label: "Jobs", phase: "Phase 3", Icon: Briefcase },
+const PRIMARY_MODULES: ReadonlyArray<{
+  id: ActiveModuleTab;
+  label: string;
+  Icon: typeof Newspaper;
+}> = [
+  { id: "news", label: "Daily Brief", Icon: Newspaper },
+  { id: "emails", label: "Emails", Icon: Mail },
+  { id: "jobs", label: "Jobs", Icon: Briefcase },
+];
+
+const RESERVED_PHASES = [
   { label: "Assistant", phase: "Phase 4", Icon: MessageSquare },
 ] as const;
 
@@ -40,7 +50,11 @@ function readInitialTab(): ActiveModuleTab {
     return "news";
   }
   const params = new URLSearchParams(window.location.search);
-  return params.get("tab") === "emails" ? "emails" : "news";
+  const tab = params.get("tab");
+  if (tab === "emails" || tab === "jobs") {
+    return tab;
+  }
+  return "news";
 }
 
 function formatRelativeTimestamp(isoTimestamp: string | null, nowMs: number): string | null {
@@ -155,9 +169,9 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
         >
           <div>
             <div className="flex items-center gap-3">
-              <h1 className="text-[20px] font-semibold tracking-tight m-0">Daily Brief</h1>
+              <h1 className="font-editorial text-[26px] font-medium tracking-tight m-0">Daily Brief</h1>
               <span
-                className="font-mono-tech text-[13px] px-2.5 py-0.5 rounded-md border"
+                className="font-mono-tech text-[12px] px-2.5 py-0.5 rounded-md border"
                 style={{
                   backgroundColor: "var(--bg-surface)",
                   borderColor: "var(--border-hairline)",
@@ -299,19 +313,19 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
               </div>
             ) : (
               <div
-                className="max-w-md w-full p-6 rounded-lg border"
+                className="max-w-md w-full p-6 rounded-xl border"
                 style={{
                   backgroundColor: "var(--bg-surface)",
                   borderColor: "var(--border-hairline)",
                 }}
               >
                 <p
-                  className="font-mono-tech text-[13px] font-medium mb-2"
+                  className="font-mono-tech text-[12px] font-medium mb-2"
                   style={{ color: "var(--accent)" }}
                 >
                   Ready for ingestion
                 </p>
-                <h2 className="text-[17px] font-semibold m-0">No curated articles yet</h2>
+                <h2 className="font-editorial text-[21px] font-medium m-0">No curated articles yet</h2>
                 <p
                   className="text-[14px] leading-relaxed mt-2 mb-0"
                   style={{ color: "var(--ink-muted)" }}
@@ -388,8 +402,8 @@ export function WorkspaceShell({
     setActiveTab(tab);
     if (typeof window !== "undefined") {
       const url = new URL(window.location.href);
-      if (tab === "emails") {
-        url.searchParams.set("tab", "emails");
+      if (tab === "emails" || tab === "jobs") {
+        url.searchParams.set("tab", tab);
       } else {
         url.searchParams.delete("tab");
       }
@@ -397,9 +411,15 @@ export function WorkspaceShell({
     }
   }, []);
 
+  const gridColumnsClass =
+    activeTab === "jobs"
+      ? "lg:grid-cols-[232px_minmax(0,1fr)]"
+      : "lg:grid-cols-[232px_minmax(0,1fr)_minmax(360px,42%)]";
+
   return (
     <div
-      className="min-h-screen flex flex-col lg:grid lg:grid-cols-[248px_minmax(0,1fr)_minmax(340px,42%)]"
+      data-testid="workspace-shell-grid"
+      className={`min-h-screen flex flex-col lg:grid ${gridColumnsClass}`}
       style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-primary)" }}
     >
       <a className="skip-link" href="#main-content">
@@ -423,97 +443,74 @@ export function WorkspaceShell({
                 className="inline-block w-2.5 h-2.5 rounded-xs"
                 style={{ backgroundColor: "var(--accent)" }}
               />
-              <span className="text-[15px] font-semibold tracking-tight">OmniBrief</span>
+              <span className="font-editorial text-[18px] font-medium tracking-tight">
+                OmniBrief
+              </span>
             </div>
             <span
-              className="font-mono-tech text-[13px] px-2 py-0.5 rounded border"
+              className="font-mono-tech text-[12px] px-2 py-0.5 rounded border"
               style={{
                 borderColor: "var(--border-hairline)",
                 color: "var(--ink-muted)",
               }}
             >
-              Phase 2
+              Phase 3
             </span>
           </div>
 
           <nav aria-label="Primary modules" className="space-y-5">
             <div className="space-y-1">
               <p
-                className="text-[13px] font-medium px-2.5 mb-2"
+                className="text-[12px] font-medium uppercase tracking-wider px-2.5 mb-2"
                 style={{ color: "var(--ink-muted)" }}
               >
                 Intelligence
               </p>
-              <button
-                type="button"
-                aria-current={activeTab === "news" ? "page" : undefined}
-                onClick={() => selectTab("news")}
-                className="w-full flex items-center justify-between px-2.5 py-2.5 rounded-md border text-[14px] font-medium text-left cursor-pointer"
-                style={
-                  activeTab === "news"
-                    ? {
-                        backgroundColor: "var(--accent-soft)",
-                        borderColor: "var(--border-hairline)",
-                        color: "var(--ink-primary)",
-                      }
-                    : {
-                        backgroundColor: "transparent",
-                        borderColor: "transparent",
-                        color: "var(--ink-secondary)",
-                      }
-                }
-              >
-                <span className="flex items-center gap-2.5">
-                  <Newspaper
-                    size={16}
-                    aria-hidden="true"
-                    style={{ color: activeTab === "news" ? "var(--accent)" : "var(--ink-muted)" }}
-                  />
-                  <span>Daily Brief</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                aria-current={activeTab === "emails" ? "page" : undefined}
-                onClick={() => selectTab("emails")}
-                className="w-full flex items-center justify-between px-2.5 py-2.5 rounded-md border text-[14px] font-medium text-left cursor-pointer"
-                style={
-                  activeTab === "emails"
-                    ? {
-                        backgroundColor: "var(--accent-soft)",
-                        borderColor: "var(--border-hairline)",
-                        color: "var(--ink-primary)",
-                      }
-                    : {
-                        backgroundColor: "transparent",
-                        borderColor: "transparent",
-                        color: "var(--ink-secondary)",
-                      }
-                }
-              >
-                <span className="flex items-center gap-2.5">
-                  <Mail
-                    size={16}
-                    aria-hidden="true"
-                    style={{
-                      color: activeTab === "emails" ? "var(--accent)" : "var(--ink-muted)",
-                    }}
-                  />
-                  <span>Emails</span>
-                </span>
-              </button>
+              {PRIMARY_MODULES.map(({ id, label, Icon }) => {
+                const isActive = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => selectTab(id)}
+                    className="w-full flex items-center justify-between px-2.5 py-2 rounded-md border text-[14px] font-medium text-left cursor-pointer transition-colors"
+                    style={
+                      isActive
+                        ? {
+                            backgroundColor: "var(--accent-soft)",
+                            borderColor: "var(--border-hairline)",
+                            color: "var(--ink-primary)",
+                          }
+                        : {
+                            backgroundColor: "transparent",
+                            borderColor: "transparent",
+                            color: "var(--ink-secondary)",
+                          }
+                    }
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon
+                        size={16}
+                        aria-hidden="true"
+                        style={{ color: isActive ? "var(--accent)" : "var(--ink-muted)" }}
+                      />
+                      <span>{label}</span>
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             <div>
               <p
-                className="text-[13px] font-medium px-2.5 mb-2"
+                className="text-[12px] font-medium uppercase tracking-wider px-2.5 mb-2"
                 style={{ color: "var(--ink-muted)" }}
               >
-                Upcoming
+                Reserved
               </p>
               <ul className="space-y-1 list-none p-0 m-0">
-                {UPCOMING_PHASES.map(({ label, phase, Icon }) => (
+                {RESERVED_PHASES.map(({ label, phase, Icon }) => (
                   <li key={label}>
                     <button
                       type="button"
@@ -526,7 +523,7 @@ export function WorkspaceShell({
                         <Icon size={15} aria-hidden="true" />
                         <span>{label}</span>
                       </span>
-                      <span className="font-mono-tech text-[13px]">{phase}</span>
+                      <span className="font-mono-tech text-[12px]">{phase}</span>
                     </button>
                   </li>
                 ))}
@@ -543,7 +540,7 @@ export function WorkspaceShell({
             <p className="text-[13px] font-medium truncate" title={actor.email}>
               {actor.email}
             </p>
-            <p className="font-mono-tech text-[13px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
+            <p className="font-mono-tech text-[12px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
               Session: {actor.auth_mode}
             </p>
           </div>
@@ -565,7 +562,9 @@ export function WorkspaceShell({
         </div>
       </aside>
 
-      {activeTab === "emails" ? (
+      {activeTab === "jobs" ? (
+        <JobsWorkspace errorMessage={errorMessage} />
+      ) : activeTab === "emails" ? (
         <EmailWorkspace errorMessage={errorMessage} />
       ) : (
         <DailyBriefWorkspace errorMessage={errorMessage} />

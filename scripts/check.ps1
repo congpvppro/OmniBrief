@@ -1,16 +1,70 @@
 param(
-    [switch]$SkipE2E
+    [switch]$Fast,
+    [switch]$SkipE2E,
+    [switch]$RequirePostgres
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 
+function Get-NormalizedDbUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return "" }
+    $trimmed = $Url.Trim().Trim('"').Trim("'")
+    if ($trimmed.StartsWith("postgresql+asyncpg://")) {
+        $trimmed = "postgresql://" + $trimmed.Substring("postgresql+asyncpg://".Length)
+    }
+    return $trimmed
+}
+
+function Get-AppDatabaseUrl {
+    if ($env:APP_DATABASE_URL) {
+        return $env:APP_DATABASE_URL
+    }
+    $EnvPath = Join-Path $RepoRoot ".env"
+    if (Test-Path $EnvPath) {
+        foreach ($line in (Get-Content -Path $EnvPath -ErrorAction SilentlyContinue)) {
+            if ($line -match '^\s*APP_DATABASE_URL\s*=\s*(.+)\s*$') {
+                return $Matches[1]
+            }
+        }
+    }
+    return ""
+}
+
 try {
     $Python = Join-Path $RepoRoot ".venv\Scripts\python.exe"
     if (-not (Test-Path $Python)) {
         Write-Error "Virtual environment not found at $Python"
         exit 1
+    }
+
+    if ($Fast) {
+        Write-Host "==> [1/5] Secret scan on .env.example"
+        & $Python scripts\check_secrets_example.py
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        Write-Host "==> [2/5] Ruff lint"
+        & $Python -m ruff check .
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        Write-Host "==> [3/5] Ruff format check"
+        & $Python -m ruff format --check .
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        Write-Host "==> [4/5] Mypy strict typecheck"
+        & $Python -m mypy backend
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        Write-Host "==> [5/5] Frontend guardrails + TypeScript check"
+        npm --prefix frontend run lint
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        npm --prefix frontend run typecheck
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        Write-Host "FAST CHECKS PASSED."
+        exit 0
     }
 
     Write-Host "==> [1/7] Secret scan on .env.example"
@@ -30,10 +84,26 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "==> [5/7] Pytest backend suite"
+    $RawTestDb = $env:TEST_DATABASE_URL
+    if ([string]::IsNullOrWhiteSpace($RawTestDb)) {
+        if ($RequirePostgres) {
+            Write-Error "TEST_DATABASE_URL is not set and -RequirePostgres was passed. Set an isolated local test database URL (not APP_DATABASE_URL)."
+            exit 1
+        }
+        Write-Host "[WARN] TEST_DATABASE_URL is not set; PostgreSQL integration tests will be skipped locally (CI runs them against pgvector/pg16)." -ForegroundColor Yellow
+    } else {
+        $NormTestDb = Get-NormalizedDbUrl -Url $RawTestDb
+        $NormAppDb = Get-NormalizedDbUrl -Url (Get-AppDatabaseUrl)
+        if ($NormAppDb -and ($NormTestDb -eq $NormAppDb)) {
+            Write-Error "CONF-05 violation: TEST_DATABASE_URL matches APP_DATABASE_URL. Point TEST_DATABASE_URL at an isolated test database."
+            exit 1
+        }
+    }
+
     & $Python -m pytest -q
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [6/7] Frontend check (typecheck, vitest, build)"
+    Write-Host "==> [6/7] Frontend check (lint, typecheck, vitest, build)"
     npm --prefix frontend run check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

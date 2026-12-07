@@ -106,6 +106,16 @@ class Settings(BaseSettings):
     email_drain_interval_seconds: int = Field(default=310, ge=5, le=86400)
     email_drain_concurrency: int = Field(default=1, ge=1, le=16)
 
+    jobs_scheduler_enabled: bool = True
+    jobs_sync_interval_minutes: int = Field(default=360, ge=1, le=10080)
+    jobs_max_age_days: int = Field(default=21, ge=1, le=365)
+    jobs_dedup_window_days: int = Field(default=30, ge=1, le=365)
+    jobs_fetch_timeout_seconds: float = Field(default=25.0, gt=0, le=120.0)
+    jobs_sync_timeout_seconds: float = Field(default=600.0, gt=0, le=1800.0)
+    jobs_results_per_board: int = Field(default=25, ge=1, le=100)
+    jobs_proxies: str = ""
+    jobs_playwright_vn_fallback: bool = True
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _normalize_database_url(cls, value: object) -> object:
@@ -168,6 +178,10 @@ class Settings(BaseSettings):
     @property
     def parsed_cors_origins(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def parsed_jobs_proxies(self) -> list[str]:
+        return [proxy.strip() for proxy in self.jobs_proxies.split(",") if proxy.strip()]
 
 
 class LlmSettings(BaseSettings):

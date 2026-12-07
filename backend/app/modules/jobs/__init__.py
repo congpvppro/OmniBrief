@@ -1,0 +1,1 @@
+"""Job Scout domain module."""

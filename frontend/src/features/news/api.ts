@@ -254,10 +254,13 @@ function parseBriefDatesResponse(payload: unknown): BriefDatesResponse {
   }
   const dates: BriefDateBucket[] = payload.dates
     .filter((item): item is Record<string, unknown> => isRecord(item))
-    .filter((item) => typeof item.date === "string" && typeof item.count === "number")
+    .filter(
+      (item): item is { date: string; count: number } =>
+        typeof item.date === "string" && typeof item.count === "number",
+    )
     .map((item) => ({
-      date: item.date as string,
-      count: item.count as number,
+      date: item.date,
+      count: item.count,
     }));
 
   return {

@@ -44,7 +44,7 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
         return (
           <li
             key={email.id}
-            className="rounded-lg border transition-colors"
+            className="ob-card-interactive rounded-xl border"
             style={{
               backgroundColor: isSelected ? "var(--bg-elevated)" : "var(--bg-surface)",
               borderColor: isSelected ? "var(--accent)" : "var(--border-hairline)",
@@ -57,7 +57,7 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
                 data-email-id={email.id}
                 aria-pressed={isSelected}
                 onClick={() => onSelectEmail(email.id)}
-                className="w-full text-left p-4 rounded-lg cursor-pointer"
+                className="w-full text-left p-4 rounded-xl cursor-pointer"
               >
                 <div className="flex items-center justify-between gap-3 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
@@ -95,7 +95,7 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
                 </div>
 
                 <h2
-                  className={`text-[15px] leading-snug m-0 ${isUnread ? "font-semibold" : "font-medium"}`}
+                  className={`font-editorial text-[17px] leading-snug m-0 ${isUnread ? "font-medium" : "font-normal"}`}
                   style={{ color: "var(--ink-primary)" }}
                 >
                   {email.subject || "(No subject)"}

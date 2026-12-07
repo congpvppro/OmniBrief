@@ -37,6 +37,9 @@ from app.modules.email.ports import (
 )
 from app.modules.email.router import router as email_router
 from app.modules.health.router import router as health_router
+from app.modules.jobs.ports import JobEnricher, JobSourceAdapter, JobsRepository
+from app.modules.jobs.router import router as jobs_router
+from app.modules.jobs.service import UrlValidator
 from app.modules.news.ports import (
     ArticleCurator,
     ArticleEmbedder,
@@ -46,6 +49,7 @@ from app.modules.news.ports import (
 )
 from app.modules.news.router import router as news_router
 from app.workers.email_scheduler import EmailSyncScheduler
+from app.workers.jobs_scheduler import JobsSyncScheduler
 from app.workers.news_scheduler import NewsSyncScheduler
 
 logger = logging.getLogger("omnibrief.main")
@@ -73,6 +77,11 @@ def create_app(
     gmail_client: GmailClient | None = None,
     email_classifier: EmailClassifier | None = None,
     email_scheduler: EmailSyncScheduler | None = None,
+    job_repository: JobsRepository | None = None,
+    job_adapters: Mapping[str, JobSourceAdapter] | None = None,
+    job_enricher: JobEnricher | None = None,
+    job_url_validator: UrlValidator | None = None,
+    jobs_scheduler: JobsSyncScheduler | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -101,6 +110,11 @@ def create_app(
             gmail_client=gmail_client,
             email_classifier=email_classifier,
             email_scheduler=email_scheduler,
+            job_repository=job_repository,
+            job_adapters=job_adapters,
+            job_enricher=job_enricher,
+            job_url_validator=job_url_validator,
+            jobs_scheduler=jobs_scheduler,
         )
         app.state.container = container
         if container.db_manager is not None and news_repository is None:
@@ -124,6 +138,8 @@ def create_app(
             container.news_scheduler.start()
         if container.email_scheduler is not None:
             container.email_scheduler.start()
+        if container.jobs_scheduler is not None:
+            container.jobs_scheduler.start()
         try:
             yield
         finally:
@@ -131,7 +147,10 @@ def create_app(
                 await container.news_scheduler.stop()
             if container.email_scheduler is not None:
                 await container.email_scheduler.stop()
+            if container.jobs_scheduler is not None:
+                await container.jobs_scheduler.stop()
             await container.email_service.shutdown()
+            await container.jobs_service.shutdown()
             await container.news_service.shutdown()
             if container.browser_runner is not None:
                 await container.browser_runner.aclose()
@@ -161,5 +180,6 @@ def create_app(
     api_v1.include_router(auth_router)
     api_v1.include_router(news_router)
     api_v1.include_router(email_router)
+    api_v1.include_router(jobs_router)
     app.include_router(api_v1)
     return app
