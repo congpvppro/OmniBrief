@@ -47,9 +47,12 @@ def test_email_models_define_expected_tables_utc_timestamps_and_owner_scoping() 
     assert len(partial_indexes) == 1
 
 
-def test_alembic_revision_graph_has_single_head_at_0006() -> None:
+def test_alembic_revision_graph_has_single_head_including_0006() -> None:
     backend_dir = Path(__file__).resolve().parents[2]
     alembic_cfg = Config(str(backend_dir / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(backend_dir / "migrations"))
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["20261207_0006"]
+    heads = script.get_heads()
+    assert len(heads) == 1
+    revisions = {rev.revision for rev in script.walk_revisions()}
+    assert "20261207_0006" in revisions
