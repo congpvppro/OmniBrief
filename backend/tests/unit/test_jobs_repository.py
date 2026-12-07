@@ -505,3 +505,322 @@ async def test_sql_job_repository_prune_and_delete_posting_compile_with_owner_sc
     assert "delete from job_postings" in manual_delete_sql
     assert "job_postings.owner_id" in manual_delete_sql
     assert "job_postings.id" in manual_delete_sql
+
+
+@pytest.mark.asyncio
+async def test_stage2_ats_upgrade_updates_canonical_url_hash_for_subsequent_stage1_match() -> None:
+    from dataclasses import replace
+
+    repo = InMemoryJobRepository()
+    owner_id = uuid4()
+    now = datetime.now(UTC)
+    initial_seen = now - timedelta(days=20)
+    fp = compute_dedup_fingerprint(
+        company="Anthropic",
+        title="Research Engineer",
+        city="Remote",
+        work_mode="remote",
+    )
+    li_url = canonicalize_job_url("https://www.linkedin.com/jobs/view/anth-1")
+    ats_url = canonicalize_job_url("https://boards.greenhouse.io/anthropic/jobs/101")
+    ats_hash = compute_canonical_url_hash(ats_url)
+
+    def _make_item(
+        *,
+        board: str,
+        external_id: str,
+        url: str,
+        fetched_at: datetime,
+    ) -> UpsertJobPostingData:
+        return UpsertJobPostingData(
+            primary_board=board,
+            external_id=external_id,
+            apply_url=url,
+            canonical_url_hash=compute_canonical_url_hash(url),
+            dedup_fingerprint=fp,
+            title="Research Engineer",
+            company="Anthropic",
+            company_normalized=normalize_company_name("Anthropic"),
+            location_raw="Remote",
+            country=None,
+            city=None,
+            role_category="ai_ml",
+            work_mode="remote",
+            seniority="senior",
+            employment_type="full_time",
+            salary_min=None,
+            salary_max=None,
+            salary_currency=None,
+            salary_interval=None,
+            salary_raw=None,
+            source_tags=("Python",),
+            labels=("ai-ml", "remote"),
+            skills=("Python",),
+            description_clean="Build safe frontier AI.",
+            seen_sources=({"board": board, "apply_url": url, "seen_at": fetched_at.isoformat()},),
+            raw_metadata_json={"board": board},
+            expires_at=None,
+            posted_at=fetched_at,
+            fetched_at=fetched_at,
+        )
+
+    res1 = await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[
+            _make_item(board="linkedin", external_id="li-1", url=li_url, fetched_at=initial_seen)
+        ],
+    )
+    assert res1.inserted_count == 1
+
+    res2 = await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[
+            _make_item(
+                board="ats",
+                external_id="gh-101",
+                url=ats_url,
+                fetched_at=initial_seen + timedelta(hours=1),
+            )
+        ],
+    )
+    assert res2.inserted_count == 0
+    assert res2.deduped_count == 1
+
+    items, total = await repo.list_job_postings(owner_id=owner_id, filters=JobPostingFilters())
+    assert total == 1
+    assert items[0].primary_board == "ats"
+    assert items[0].apply_url == ats_url
+    assert items[0].canonical_url_hash == ats_hash
+
+    # Age last_seen_at past dedup_window_days=30: subsequent ATS scan MUST hit Stage-1 hash!
+    repo.postings[items[0].id] = replace(items[0], last_seen_at=now - timedelta(days=40))
+
+    res3 = await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[_make_item(board="ats", external_id="gh-101", url=ats_url, fetched_at=now)],
+    )
+    assert res3.inserted_count == 0
+    assert res3.updated_count == 1
+    assert res3.deduped_count == 0
+    _, total_after = await repo.list_job_postings(owner_id=owner_id, filters=JobPostingFilters())
+    assert total_after == 1
+
+
+@pytest.mark.asyncio
+async def test_sql_job_repository_stage2_ats_upgrade_updates_canonical_url_hash() -> None:
+    from app.modules.jobs.models import JobPostingModel
+
+    owner_id = uuid4()
+    now = datetime.now(UTC)
+    fp = compute_dedup_fingerprint(
+        company="Anthropic",
+        title="Research Engineer",
+        city="Remote",
+        work_mode="remote",
+    )
+    li_url = canonicalize_job_url("https://www.linkedin.com/jobs/view/anth-2")
+    li_hash = compute_canonical_url_hash(li_url)
+    ats_url = canonicalize_job_url("https://boards.greenhouse.io/anthropic/jobs/202")
+    ats_hash = compute_canonical_url_hash(ats_url)
+
+    existing_row = JobPostingModel(
+        id=uuid4(),
+        owner_id=owner_id,
+        primary_board="linkedin",
+        external_id="li-2",
+        apply_url=li_url,
+        canonical_url_hash=li_hash,
+        dedup_fingerprint=fp,
+        title="Research Engineer",
+        company="Anthropic",
+        company_normalized=normalize_company_name("Anthropic"),
+        location_raw="Remote",
+        country=None,
+        city=None,
+        role_category="ai_ml",
+        work_mode="remote",
+        seniority="senior",
+        employment_type="full_time",
+        source_tags=[],
+        labels=[],
+        skills=[],
+        description_clean="Short",
+        seen_sources=[{"board": "linkedin", "apply_url": li_url, "seen_at": now.isoformat()}],
+        raw_metadata_json={},
+        status="new",
+        is_expired=False,
+        expires_at=None,
+        posted_at=now,
+        first_seen_at=now,
+        last_seen_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+
+    class _FakeStage2Session(_FakeAsyncSession):
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.flushed = False
+            super().__init__(self._handle)
+
+        def begin(self) -> _FakeStage2Session:
+            return self
+
+        async def flush(self) -> None:
+            self.flushed = True
+
+        def _handle(self, stmt: Any) -> _FakeResult:
+            sql_text = _compile_pg(stmt)
+            self.calls.append(sql_text)
+            idx = len(self.calls)
+            if idx == 1:
+                return _FakeResult(scalar_value=None)  # Stage 1 miss
+            if idx == 2:
+                return _FakeResult(scalar_value=existing_row)  # Stage 2 hit
+            return _FakeResult(scalar_value=None)  # No collision on canonical_url_hash
+
+    fake_session = _FakeStage2Session()
+    repo = SqlJobRepository(lambda: fake_session)  # type: ignore[arg-type]
+
+    res = await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[
+            UpsertJobPostingData(
+                primary_board="ats",
+                external_id="gh-202",
+                apply_url=ats_url,
+                canonical_url_hash=ats_hash,
+                dedup_fingerprint=fp,
+                title="Research Engineer",
+                company="Anthropic",
+                company_normalized=normalize_company_name("Anthropic"),
+                location_raw="Remote",
+                country=None,
+                city=None,
+                role_category="ai_ml",
+                work_mode="remote",
+                seniority="senior",
+                employment_type="full_time",
+                salary_min=None,
+                salary_max=None,
+                salary_currency=None,
+                salary_interval=None,
+                salary_raw=None,
+                source_tags=("greenhouse",),
+                labels=("ai-ml",),
+                skills=("Python",),
+                description_clean="Full ATS description",
+                seen_sources=({"board": "ats", "apply_url": ats_url, "seen_at": now.isoformat()},),
+                raw_metadata_json={"ats_type": "greenhouse"},
+                expires_at=None,
+                posted_at=now,
+                fetched_at=now,
+            )
+        ],
+    )
+    assert res.deduped_count == 1
+    assert fake_session.flushed is True
+    assert existing_row.primary_board == "ats"
+    assert existing_row.apply_url == ats_url
+    assert existing_row.canonical_url_hash == ats_hash
+    assert len(fake_session.calls) == 3
+    assert "job_postings.canonical_url_hash" in fake_session.calls[2].lower()
+
+
+@pytest.mark.asyncio
+async def test_board_filter_includes_cross_posted_seen_sources_after_ats_upgrade() -> None:
+    repo = InMemoryJobRepository()
+    owner_id = uuid4()
+    now = datetime.now(UTC)
+    fp = compute_dedup_fingerprint(
+        company="VNG Cloud",
+        title="Staff AI Engineer",
+        city="Ho Chi Minh City",
+        work_mode="hybrid",
+    )
+
+    for board, url in (
+        ("linkedin", "https://vn.linkedin.com/jobs/view/cross-1"),
+        ("topdev", "https://topdev.vn/detail-jobs/cross-1"),
+        ("ats", "https://boards.greenhouse.io/vng/jobs/cross-1"),
+    ):
+        canonical = canonicalize_job_url(url)
+        await repo.upsert_job_postings(
+            owner_id=owner_id,
+            dedup_window_days=30,
+            postings=[
+                UpsertJobPostingData(
+                    primary_board=board,
+                    external_id=board,
+                    apply_url=canonical,
+                    canonical_url_hash=compute_canonical_url_hash(canonical),
+                    dedup_fingerprint=fp,
+                    title="Staff AI Engineer",
+                    company="VNG Cloud",
+                    company_normalized=normalize_company_name("VNG Cloud"),
+                    location_raw="Ho Chi Minh City",
+                    country="Vietnam",
+                    city="Ho Chi Minh City",
+                    role_category="ai_ml",
+                    work_mode="hybrid",
+                    seniority="staff_lead",
+                    employment_type="full_time",
+                    salary_min=None,
+                    salary_max=None,
+                    salary_currency=None,
+                    salary_interval=None,
+                    salary_raw=None,
+                    source_tags=(),
+                    labels=(),
+                    skills=(),
+                    description_clean="Role description",
+                    seen_sources=(
+                        {"board": board, "apply_url": canonical, "seen_at": now.isoformat()},
+                    ),
+                    raw_metadata_json={},
+                    expires_at=None,
+                    posted_at=now,
+                    fetched_at=now,
+                )
+            ],
+        )
+
+    for board_filter in ("linkedin", "topdev", "ats"):
+        items, total = await repo.list_job_postings(
+            owner_id=owner_id,
+            filters=JobPostingFilters(board=board_filter),
+        )
+        assert total == 1, f"Expected cross-posted ATS role for board={board_filter}"
+        assert items[0].primary_board == "ats"
+
+    none_items, none_total = await repo.list_job_postings(
+        owner_id=owner_id,
+        filters=JobPostingFilters(board="indeed"),
+    )
+    assert none_total == 0
+    assert none_items == []
+
+
+@pytest.mark.asyncio
+async def test_sql_job_repository_board_filter_checks_primary_board_and_seen_sources() -> None:
+    owner_id = uuid4()
+    compiled_sql: list[str] = []
+
+    def _on_execute(stmt: Any) -> _FakeResult:
+        compiled_sql.append(_compile_pg(stmt))
+        return _FakeResult(scalar_value=0, all_rows=[])
+
+    repo = SqlJobRepository(lambda: _FakeAsyncSession(_on_execute))  # type: ignore[arg-type]
+    await repo.list_job_postings(
+        owner_id=owner_id,
+        filters=JobPostingFilters(board="linkedin"),
+    )
+    assert len(compiled_sql) == 2
+    list_sql = compiled_sql[1].lower()
+    where_clause = list_sql.split("where ", 1)[1]
+    assert "job_postings.primary_board" in where_clause
+    assert "job_postings.seen_sources @>" in where_clause

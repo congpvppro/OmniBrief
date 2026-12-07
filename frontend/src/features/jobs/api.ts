@@ -1,6 +1,8 @@
 import { apiRequest } from "../../shared/api/client";
 import type {
+  BoardDefinition,
   CreateJobWatchPayload,
+  EmploymentType,
   JobFacetCount,
   JobPosting,
   JobPostingFacets,
@@ -12,11 +14,59 @@ import type {
   JobsOnboardingResponse,
   JobSyncRun,
   JobSyncRunEnvelope,
+  JobSyncStatus,
+  JobSyncTriggerType,
   JobWatch,
   JobWatchListResponse,
   LatestJobSyncRunEnvelope,
+  OnboardingRolePreset,
+  RoleCategory,
+  SalaryInterval,
+  SeniorityLevel,
+  StarterAtsPreset,
   UpdateJobWatchPayload,
+  WorkMode,
 } from "./types";
+
+const ROLE_CATEGORIES: readonly RoleCategory[] = [
+  "ai_ml",
+  "backend",
+  "fullstack",
+  "frontend",
+  "data",
+  "devops_cloud",
+  "mobile",
+  "security",
+  "product_design",
+  "other",
+];
+const WORK_MODES: readonly WorkMode[] = ["remote", "hybrid", "onsite", "unknown"];
+const SENIORITY_LEVELS: readonly SeniorityLevel[] = [
+  "intern",
+  "junior",
+  "mid",
+  "senior",
+  "staff_lead",
+  "unknown",
+];
+const EMPLOYMENT_TYPES: readonly EmploymentType[] = [
+  "full_time",
+  "part_time",
+  "contract",
+  "internship",
+  "unknown",
+];
+const SALARY_INTERVALS: readonly SalaryInterval[] = ["yearly", "monthly", "weekly", "hourly"];
+const POSTING_STATUSES: readonly JobPostingStatus[] = ["new", "saved", "applied", "ignored"];
+const SYNC_TRIGGER_TYPES: readonly JobSyncTriggerType[] = ["manual", "onboarding", "scheduled"];
+const SYNC_STATUSES: readonly JobSyncStatus[] = ["running", "completed", "partial", "failed"];
+const BOARD_TRACKS: readonly BoardDefinition["track"][] = ["jobspy", "ats", "vietnam_native"];
+const ATS_PROVIDERS: readonly StarterAtsPreset["provider"][] = [
+  "greenhouse",
+  "lever",
+  "ashby",
+  "workday",
+];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -24,6 +74,44 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseStringArray(raw: unknown): string[] {
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+}
+
+function parseEnum<T extends string>(
+  raw: unknown,
+  allowed: readonly T[],
+  errorMessage: string,
+): T {
+  if (typeof raw !== "string") {
+    throw new Error(errorMessage);
+  }
+  const match = allowed.find((candidate) => candidate === raw);
+  if (match === undefined) {
+    throw new Error(errorMessage);
+  }
+  return match;
+}
+
+function parseOptionalEnum<T extends string>(
+  raw: unknown,
+  allowed: readonly T[],
+  fallback: T,
+  errorMessage: string,
+): T {
+  if (raw === undefined || raw === null) {
+    return fallback;
+  }
+  return parseEnum(raw, allowed, errorMessage);
+}
+
+function parseNullableEnum<T extends string>(
+  raw: unknown,
+  allowed: readonly T[],
+  errorMessage: string,
+): T | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  return parseEnum(raw, allowed, errorMessage);
 }
 
 function parseJobWatch(raw: unknown): JobWatch {
@@ -49,19 +137,23 @@ function parseJobWatch(raw: unknown): JobWatch {
 }
 
 function parseJobSyncRun(raw: unknown): JobSyncRun {
-  if (
-    !isRecord(raw) ||
-    typeof raw.id !== "string" ||
-    typeof raw.status !== "string" ||
-    typeof raw.trigger_type !== "string" ||
-    typeof raw.started_at !== "string"
-  ) {
+  if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.started_at !== "string") {
     throw new Error("Invalid JobSyncRun contract returned by API.");
   }
+  const triggerType = parseEnum(
+    raw.trigger_type,
+    SYNC_TRIGGER_TYPES,
+    "Invalid JobSyncRun contract returned by API.",
+  );
+  const status = parseEnum(
+    raw.status,
+    SYNC_STATUSES,
+    "Invalid JobSyncRun contract returned by API.",
+  );
   return {
     id: raw.id,
-    trigger_type: raw.trigger_type as JobSyncRun["trigger_type"],
-    status: raw.status as JobSyncRun["status"],
+    trigger_type: triggerType,
+    status,
     boards_total: typeof raw.boards_total === "number" ? raw.boards_total : 0,
     boards_completed: typeof raw.boards_completed === "number" ? raw.boards_completed : 0,
     fetched_count: typeof raw.fetched_count === "number" ? raw.fetched_count : 0,
@@ -86,13 +178,14 @@ function parseJobPosting(raw: unknown): JobPosting {
   ) {
     throw new Error("Invalid JobPosting contract returned by API.");
   }
+  const applyUrl = raw.apply_url;
   const seenSources = Array.isArray(raw.seen_sources)
     ? raw.seen_sources
         .filter((entry): entry is Record<string, unknown> => isRecord(entry))
         .map((entry) => ({
           board: typeof entry.board === "string" ? entry.board : "unknown",
           external_id: typeof entry.external_id === "string" ? entry.external_id : null,
-          apply_url: typeof entry.apply_url === "string" ? entry.apply_url : raw.apply_url as string,
+          apply_url: typeof entry.apply_url === "string" ? entry.apply_url : applyUrl,
           seen_at: typeof entry.seen_at === "string" ? entry.seen_at : "",
           ats_board_url: typeof entry.ats_board_url === "string" ? entry.ats_board_url : null,
         }))
@@ -102,42 +195,125 @@ function parseJobPosting(raw: unknown): JobPosting {
     id: raw.id,
     primary_board: typeof raw.primary_board === "string" ? raw.primary_board : "linkedin",
     external_id: typeof raw.external_id === "string" ? raw.external_id : null,
-    apply_url: raw.apply_url,
+    apply_url: applyUrl,
     title: raw.title,
     company: raw.company,
     location_raw: typeof raw.location_raw === "string" ? raw.location_raw : null,
     country: typeof raw.country === "string" ? raw.country : null,
     city: typeof raw.city === "string" ? raw.city : null,
-    role_category: (typeof raw.role_category === "string"
-      ? raw.role_category
-      : "other") as JobPosting["role_category"],
-    work_mode: (typeof raw.work_mode === "string"
-      ? raw.work_mode
-      : "unknown") as JobPosting["work_mode"],
-    seniority: (typeof raw.seniority === "string"
-      ? raw.seniority
-      : "unknown") as JobPosting["seniority"],
-    employment_type: (typeof raw.employment_type === "string"
-      ? raw.employment_type
-      : "unknown") as JobPosting["employment_type"],
+    role_category: parseOptionalEnum(
+      raw.role_category,
+      ROLE_CATEGORIES,
+      "other",
+      "Invalid JobPosting contract returned by API.",
+    ),
+    work_mode: parseOptionalEnum(
+      raw.work_mode,
+      WORK_MODES,
+      "unknown",
+      "Invalid JobPosting contract returned by API.",
+    ),
+    seniority: parseOptionalEnum(
+      raw.seniority,
+      SENIORITY_LEVELS,
+      "unknown",
+      "Invalid JobPosting contract returned by API.",
+    ),
+    employment_type: parseOptionalEnum(
+      raw.employment_type,
+      EMPLOYMENT_TYPES,
+      "unknown",
+      "Invalid JobPosting contract returned by API.",
+    ),
     salary_min: typeof raw.salary_min === "number" ? raw.salary_min : null,
     salary_max: typeof raw.salary_max === "number" ? raw.salary_max : null,
     salary_currency: typeof raw.salary_currency === "string" ? raw.salary_currency : null,
-    salary_interval: (typeof raw.salary_interval === "string"
-      ? raw.salary_interval
-      : null) as JobPosting["salary_interval"],
+    salary_interval: parseNullableEnum(
+      raw.salary_interval,
+      SALARY_INTERVALS,
+      "Invalid JobPosting contract returned by API.",
+    ),
     salary_raw: typeof raw.salary_raw === "string" ? raw.salary_raw : null,
     source_tags: parseStringArray(raw.source_tags),
     labels: parseStringArray(raw.labels),
     skills: parseStringArray(raw.skills),
     description_clean: typeof raw.description_clean === "string" ? raw.description_clean : "",
     seen_sources: seenSources,
-    status: (typeof raw.status === "string" ? raw.status : "new") as JobPostingStatus,
+    status: parseOptionalEnum(
+      raw.status,
+      POSTING_STATUSES,
+      "new",
+      "Invalid JobPosting contract returned by API.",
+    ),
     is_expired: Boolean(raw.is_expired),
     expires_at: typeof raw.expires_at === "string" ? raw.expires_at : null,
     posted_at: typeof raw.posted_at === "string" ? raw.posted_at : null,
     first_seen_at: typeof raw.first_seen_at === "string" ? raw.first_seen_at : "",
     last_seen_at: typeof raw.last_seen_at === "string" ? raw.last_seen_at : "",
+  };
+}
+
+function parseBoardDefinition(raw: unknown): BoardDefinition {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    typeof raw.name !== "string" ||
+    typeof raw.region !== "string" ||
+    typeof raw.is_available !== "boolean" ||
+    typeof raw.enabled_by_default !== "boolean" ||
+    typeof raw.description !== "string"
+  ) {
+    throw new Error("Invalid BoardDefinition contract returned by API.");
+  }
+  return {
+    id: raw.id,
+    name: raw.name,
+    track: parseEnum(raw.track, BOARD_TRACKS, "Invalid BoardDefinition contract returned by API."),
+    region: raw.region,
+    is_available: raw.is_available,
+    enabled_by_default: raw.enabled_by_default,
+    description: raw.description,
+  };
+}
+
+function parseOnboardingRolePreset(raw: unknown): OnboardingRolePreset {
+  if (
+    !isRecord(raw) ||
+    typeof raw.label !== "string" ||
+    !Array.isArray(raw.keywords) ||
+    raw.keywords.some((kw) => typeof kw !== "string")
+  ) {
+    throw new Error("Invalid OnboardingRolePreset contract returned by API.");
+  }
+  return {
+    id: parseEnum(
+      raw.id,
+      ROLE_CATEGORIES,
+      "Invalid OnboardingRolePreset contract returned by API.",
+    ),
+    label: raw.label,
+    keywords: parseStringArray(raw.keywords),
+  };
+}
+
+function parseStarterAtsPreset(raw: unknown): StarterAtsPreset {
+  if (
+    !isRecord(raw) ||
+    typeof raw.id !== "string" ||
+    typeof raw.company !== "string" ||
+    typeof raw.ats_url !== "string"
+  ) {
+    throw new Error("Invalid StarterAtsPreset contract returned by API.");
+  }
+  return {
+    id: raw.id,
+    company: raw.company,
+    provider: parseEnum(
+      raw.provider,
+      ATS_PROVIDERS,
+      "Invalid StarterAtsPreset contract returned by API.",
+    ),
+    ats_url: raw.ats_url,
   };
 }
 
@@ -151,9 +327,9 @@ function parseBoardsMetadata(raw: unknown): JobsBoardsMetadata {
     throw new Error("Invalid JobsBoardsMetadata contract returned by API.");
   }
   return {
-    boards: raw.boards as JobsBoardsMetadata["boards"],
-    role_presets: raw.role_presets as JobsBoardsMetadata["role_presets"],
-    ats_presets: raw.ats_presets as JobsBoardsMetadata["ats_presets"],
+    boards: raw.boards.map(parseBoardDefinition),
+    role_presets: raw.role_presets.map(parseOnboardingRolePreset),
+    ats_presets: raw.ats_presets.map(parseStarterAtsPreset),
   };
 }
 

@@ -10,9 +10,13 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
+import httpx
+
 from app.core.actor import ActorContext
+from app.core.errors import AppError
 from app.core.logging import log_event
 from app.infrastructure.http_safety import UnsafeOutboundUrlError, validate_outbound_url
+from app.modules.jobs.adapters.common import JobBoardHttpError
 from app.modules.jobs.domain import (
     ONBOARDING_ROLE_PRESETS,
     STARTER_ATS_PRESETS,
@@ -56,6 +60,7 @@ from app.modules.jobs.ports import (
 
 logger = logging.getLogger("omnibrief.jobs.service")
 UrlValidator = Callable[[str], Awaitable[str]]
+_SUPPORTED_BOARD_IDS = frozenset(board.id for board in SUPPORTED_BOARDS)
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,115 @@ class JobsBoardsMetadata:
 
 async def _default_url_validator(url: str) -> str:
     return await validate_outbound_url(url)
+
+
+def _safe_canonicalize_url(raw_url: str) -> str:
+    """Canonicalize an ATS/job URL, falling back to a stripped form if malformed."""
+    trimmed = raw_url.strip()
+    try:
+        return canonicalize_job_url(trimmed)
+    except ValueError:
+        return trimmed.rstrip("/")
+
+
+def _sanitize_sync_exception(exc: Exception) -> str:
+    """Map caught exceptions to safe user-facing summaries without leaking internals (`API-08`)."""
+    if isinstance(exc, AppError):
+        return exc.detail
+    if isinstance(exc, (UnsafeOutboundUrlError, JobBoardHttpError)):
+        return str(exc)
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "Timed out waiting for board response"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"Upstream board returned HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.HTTPError):
+        return f"Connection error during board scan ({type(exc).__name__})"
+    return f"{type(exc).__name__} during board scan"
+
+
+def _merge_board_result(
+    existing: object,
+    *,
+    status: Literal["completed", "partial", "failed"],
+    fetched: int,
+    inserted: int,
+    updated: int,
+    deduped: int,
+    error: str | None,
+    completed_ats_urls: Sequence[str] = (),
+) -> dict[str, object]:
+    """Aggregate per-board scan metrics across multiple watches without overwriting."""
+    prev = existing if isinstance(existing, Mapping) else None
+    if prev is None:
+        errors = [error] if error else []
+        entry: dict[str, object] = {
+            "status": status,
+            "fetched": fetched,
+            "inserted": inserted,
+            "updated": updated,
+            "deduped": deduped,
+            "watches_count": 1,
+            "error": error,
+        }
+        if errors:
+            entry["errors"] = errors
+        if completed_ats_urls:
+            entry["completed_ats_urls"] = list(dict.fromkeys(completed_ats_urls))
+        return entry
+
+    prev_status = str(prev.get("status") or "completed")
+    next_status = status if prev_status == status else "partial"
+    prev_errors_raw = prev.get("errors")
+    merged_errors: list[str] = (
+        [str(e) for e in prev_errors_raw if isinstance(e, str) and e]
+        if isinstance(prev_errors_raw, Sequence) and not isinstance(prev_errors_raw, str)
+        else []
+    )
+    prev_error_str = prev.get("error")
+    if isinstance(prev_error_str, str) and prev_error_str and prev_error_str not in merged_errors:
+        merged_errors.insert(0, prev_error_str)
+    if error and error not in merged_errors:
+        merged_errors.append(error)
+
+    prev_ats_raw = prev.get("completed_ats_urls")
+    prev_ats = (
+        [str(u) for u in prev_ats_raw if isinstance(u, str) and u]
+        if isinstance(prev_ats_raw, Sequence) and not isinstance(prev_ats_raw, str)
+        else []
+    )
+    merged_ats = list(dict.fromkeys((*prev_ats, *completed_ats_urls)))
+
+    prev_fetched = int(prev.get("fetched") or 0) if isinstance(prev.get("fetched"), int) else 0
+    prev_inserted = int(prev.get("inserted") or 0) if isinstance(prev.get("inserted"), int) else 0
+    prev_updated = int(prev.get("updated") or 0) if isinstance(prev.get("updated"), int) else 0
+    prev_deduped = int(prev.get("deduped") or 0) if isinstance(prev.get("deduped"), int) else 0
+    prev_watches = (
+        int(prev.get("watches_count") or 1) if isinstance(prev.get("watches_count"), int) else 1
+    )
+
+    merged: dict[str, object] = {
+        "status": next_status,
+        "fetched": prev_fetched + fetched,
+        "inserted": prev_inserted + inserted,
+        "updated": prev_updated + updated,
+        "deduped": prev_deduped + deduped,
+        "watches_count": prev_watches + 1,
+        "error": "; ".join(merged_errors) if merged_errors else None,
+    }
+    if merged_errors:
+        merged["errors"] = merged_errors
+    if merged_ats:
+        merged["completed_ats_urls"] = merged_ats
+    return merged
+
+
+def _validate_enabled_boards(enabled_boards: Sequence[str]) -> tuple[str, ...]:
+    """Normalize and validate requested board IDs against `SUPPORTED_BOARDS`."""
+    cleaned = tuple(dict.fromkeys(b.strip().lower() for b in enabled_boards if b and b.strip()))
+    unknown = [board_id for board_id in cleaned if board_id not in _SUPPORTED_BOARD_IDS]
+    if unknown:
+        raise InvalidJobWatchConfigError(f"Unsupported Job Board ID(s): {', '.join(unknown)}")
+    return cleaned
 
 
 class JobsService:
@@ -183,9 +297,9 @@ class JobsService:
                     default_boards.append("ats")
                 cleaned_boards = tuple(default_boards)
         else:
-            cleaned_boards = tuple(
-                dict.fromkeys(b.strip().lower() for b in enabled_boards if b and b.strip())
-            ) or tuple(b.id for b in SUPPORTED_BOARDS if b.enabled_by_default)
+            cleaned_boards = _validate_enabled_boards(enabled_boards) or tuple(
+                b.id for b in SUPPORTED_BOARDS if b.enabled_by_default
+            )
 
         data = NewJobWatchData(
             name=cleaned_name,
@@ -254,9 +368,7 @@ class JobsService:
 
         cleaned_boards: tuple[str, ...] | None = None
         if enabled_boards is not None:
-            cleaned_boards = tuple(
-                dict.fromkeys(b.strip().lower() for b in enabled_boards if b and b.strip())
-            )
+            cleaned_boards = _validate_enabled_boards(enabled_boards)
             if not cleaned_boards:
                 raise InvalidJobWatchConfigError("Select at least one Job Board.")
 
@@ -329,41 +441,73 @@ class JobsService:
             role_labels.append(preset.label)
             keywords.append(preset.keywords[0])
 
-        cleaned_cities = [c.strip() for c in cities if c and c.strip()]
-        wants_remote = ("remote" in work_modes) or not cleaned_cities
-        primary_location = (
-            cleaned_cities[0] if cleaned_cities else ("Remote" if wants_remote else None)
-        )
-        country = "Vietnam"
-        if cleaned_cities and all(c.lower() == "global remote" for c in cleaned_cities):
-            primary_location = "Remote"
-            wants_remote = True
+        cleaned_cities: list[str] = []
+        seen_city_keys: set[str] = set()
+        for raw_city in cities:
+            trimmed = raw_city.strip()
+            if not trimmed:
+                continue
+            key = trimmed.casefold()
+            if key not in seen_city_keys:
+                seen_city_keys.add(key)
+                cleaned_cities.append(trimmed)
 
-        boards = [board.id for board in SUPPORTED_BOARDS if board.enabled_by_default]
-        ats_urls: list[str] = []
-        if include_starter_ats:
-            ats_urls = [preset.ats_url for preset in STARTER_ATS_PRESETS]
-            if "ats" in self._adapters and "ats" not in boards:
+        explicit_remote = ("remote" in work_modes) if work_modes else (not cleaned_cities)
+        default_boards = [board.id for board in SUPPORTED_BOARDS if board.enabled_by_default]
+        starter_ats_urls = (
+            [preset.ats_url for preset in STARTER_ATS_PRESETS] if include_starter_ats else []
+        )
+        base_name = " · ".join(role_labels[:3])
+
+        watches: list[JobWatchRecord] = []
+        if not cleaned_cities:
+            boards = list(default_boards)
+            if starter_ats_urls and "ats" in self._adapters and "ats" not in boards:
                 boards.append("ats")
+            watches.append(
+                await self.create_watch(
+                    actor=actor,
+                    name=base_name,
+                    keywords=keywords,
+                    location="Remote" if explicit_remote else None,
+                    country="Vietnam",
+                    include_remote=explicit_remote,
+                    enabled_boards=boards,
+                    ats_urls=starter_ats_urls,
+                )
+            )
+        else:
+            for idx, city in enumerate(cleaned_cities):
+                is_global_remote = city.lower() == "global remote"
+                watch_location = "Remote" if is_global_remote else city
+                watch_remote = True if is_global_remote else explicit_remote
+                watch_name = (
+                    base_name if len(cleaned_cities) == 1 else f"{base_name} · {city}"[:120]
+                )
+                watch_ats_urls = starter_ats_urls if idx == 0 else []
+                boards = list(default_boards)
+                if watch_ats_urls and "ats" in self._adapters and "ats" not in boards:
+                    boards.append("ats")
+                watches.append(
+                    await self.create_watch(
+                        actor=actor,
+                        name=watch_name,
+                        keywords=keywords,
+                        location=watch_location,
+                        country="Vietnam",
+                        include_remote=watch_remote,
+                        enabled_boards=boards,
+                        ats_urls=watch_ats_urls,
+                    )
+                )
 
-        watch_name = " · ".join(role_labels[:3])
-        watch = await self.create_watch(
-            actor=actor,
-            name=watch_name,
-            keywords=keywords,
-            location=primary_location,
-            country=country,
-            include_remote=wants_remote,
-            enabled_boards=boards,
-            ats_urls=ats_urls,
-        )
         sync_result = await self.trigger_sync(
             actor=actor,
-            watch_id=watch.id,
+            watch_ids=[w.id for w in watches],
             trigger_type="onboarding",
             background=background,
         )
-        return [watch], sync_result
+        return watches, sync_result
 
     async def get_latest_sync_run(self, *, actor: ActorContext) -> JobSyncRunRecord | None:
         """Return the Owner's most recent Job Scout scan run."""
@@ -377,19 +521,45 @@ class JobsService:
         *,
         actor: ActorContext,
         watch_id: UUID | None = None,
+        watch_ids: Sequence[UUID] | None = None,
         trigger_type: JobSyncTriggerType = "manual",
         background: bool = False,
     ) -> JobSyncExecutionResult:
         """Trigger or attach to an active per-Owner Job Scout scan."""
         target_watches: list[JobWatchRecord]
-        if watch_id is not None:
+        all_watches = await self._repository.list_watches(owner_id=actor.user_id)
+        is_scoped_sync = watch_id is not None or watch_ids is not None
+        if watch_ids is not None:
+            target_watches = []
+            for wid in dict.fromkeys(watch_ids):
+                watch = await self._repository.get_watch(owner_id=actor.user_id, watch_id=wid)
+                if watch is None:
+                    raise JobWatchNotFoundError("Requested Job Watch was not found.")
+                target_watches.append(watch)
+        elif watch_id is not None:
             watch = await self._repository.get_watch(owner_id=actor.user_id, watch_id=watch_id)
             if watch is None:
                 raise JobWatchNotFoundError("Requested Job Watch was not found.")
             target_watches = [watch]
         else:
-            all_watches = await self._repository.list_watches(owner_id=actor.user_id)
             target_watches = [w for w in all_watches if w.is_enabled]
+
+        enabled_max_age_days = max(
+            (w.max_age_days for w in all_watches if w.is_enabled),
+            default=self._sync_config.max_age_days,
+        )
+        if is_scoped_sync:
+            effective_max_age_days = max(
+                self._sync_config.max_age_days,
+                enabled_max_age_days,
+                *(w.max_age_days for w in target_watches),
+            )
+        else:
+            effective_max_age_days = (
+                max(w.max_age_days for w in target_watches)
+                if target_watches
+                else self._sync_config.max_age_days
+            )
 
         boards_total = sum(len(self._resolve_watch_boards(w)) for w in target_watches)
 
@@ -399,6 +569,7 @@ class JobsService:
                 watches=target_watches,
                 boards_total=boards_total,
                 trigger_type=trigger_type,
+                effective_max_age_days=effective_max_age_days,
             )
 
         async with self._repository.sync_execution_lock(
@@ -423,6 +594,7 @@ class JobsService:
                 watches=target_watches,
                 run=acquisition.run,
                 boards_total=boards_total,
+                effective_max_age_days=effective_max_age_days,
             )
             return JobSyncExecutionResult(run=completed_run, already_running=False)
 
@@ -433,6 +605,7 @@ class JobsService:
         watches: Sequence[JobWatchRecord],
         boards_total: int,
         trigger_type: JobSyncTriggerType,
+        effective_max_age_days: int | None = None,
     ) -> JobSyncExecutionResult:
         loop = asyncio.get_running_loop()
         ready_future: asyncio.Future[JobSyncExecutionResult] = loop.create_future()
@@ -458,6 +631,7 @@ class JobsService:
                         watches=watches,
                         run=acquisition.run,
                         boards_total=boards_total,
+                        effective_max_age_days=effective_max_age_days,
                     )
             except BaseException as exc:
                 if not ready_future.done():
@@ -515,10 +689,7 @@ class JobsService:
         }
         raw_meta = dict(candidate.raw_metadata)
         if candidate.ats_board_url:
-            try:
-                norm_ats_board = canonicalize_job_url(candidate.ats_board_url)
-            except ValueError:
-                norm_ats_board = candidate.ats_board_url.strip().rstrip("/")
+            norm_ats_board = _safe_canonicalize_url(candidate.ats_board_url)
             seen_entry["ats_board_url"] = norm_ats_board
             raw_meta.setdefault("ats_board_url", norm_ats_board)
 
@@ -562,6 +733,7 @@ class JobsService:
         watches: Sequence[JobWatchRecord],
         run: JobSyncRunRecord,
         boards_total: int,
+        effective_max_age_days: int | None = None,
     ) -> JobSyncRunRecord:
         boards_completed = 0
         fetched_count = 0
@@ -573,10 +745,12 @@ class JobsService:
         board_errors: list[str] = []
         completed_ats_urls: set[str] = set()
         seen_ats_url_hashes: dict[str, set[str]] = {}
-        effective_max_age_days = (
-            min(self._sync_config.max_age_days, *(w.max_age_days for w in watches))
-            if watches
-            else self._sync_config.max_age_days
+        resolved_max_age_days = (
+            effective_max_age_days
+            if effective_max_age_days is not None
+            else (
+                max(w.max_age_days for w in watches) if watches else self._sync_config.max_age_days
+            )
         )
 
         try:
@@ -589,34 +763,39 @@ class JobsService:
                     try:
                         fetch_res = await adapter.fetch(watch=watch, results_limit=results_limit)
                     except Exception as exc:  # noqa: BLE001 - isolate board failure
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "jobs_board_scan_error",
+                            owner_id=str(actor.user_id),
+                            run_id=str(run.id),
+                            board=board_name,
+                            error_type=type(exc).__name__,
+                        )
                         fetch_res = BoardFetchResult(
                             board=board_name,
                             candidates=(),
-                            error=f"{board_name} adapter error ({type(exc).__name__}): {exc}",
+                            error=_sanitize_sync_exception(exc),
                         )
 
-                    if fetch_res.error is not None:
+                    if fetch_res.error is not None and fetch_res.error not in board_errors:
                         board_errors.append(fetch_res.error)
 
                     if fetch_res.error is not None and not fetch_res.candidates:
-                        board_results[board_name] = {
-                            "status": "failed",
-                            "fetched": 0,
-                            "inserted": 0,
-                            "updated": 0,
-                            "deduped": 0,
-                            "error": fetch_res.error,
-                        }
+                        board_results[board_name] = _merge_board_result(
+                            board_results.get(board_name),
+                            status="failed",
+                            fetched=0,
+                            inserted=0,
+                            updated=0,
+                            deduped=0,
+                            error=fetch_res.error,
+                        )
                     else:
                         for raw_ats_url in fetch_res.completed_ats_urls:
-                            trimmed_ats = raw_ats_url.strip()
-                            if not trimmed_ats:
+                            if not raw_ats_url.strip():
                                 continue
-                            try:
-                                norm_completed_ats = canonicalize_job_url(trimmed_ats)
-                            except ValueError:
-                                norm_completed_ats = trimmed_ats.rstrip("/")
-                            completed_ats_urls.add(norm_completed_ats)
+                            completed_ats_urls.add(_safe_canonicalize_url(raw_ats_url))
 
                         single_completed_ats: str | None = None
                         if (
@@ -626,10 +805,7 @@ class JobsService:
                         ):
                             raw_single = fetch_res.completed_ats_urls[0].strip()
                             if raw_single:
-                                try:
-                                    single_completed_ats = canonicalize_job_url(raw_single)
-                                except ValueError:
-                                    single_completed_ats = raw_single.rstrip("/")
+                                single_completed_ats = _safe_canonicalize_url(raw_single)
 
                         to_upsert: list[UpsertJobPostingData] = []
                         for cand in fetch_res.candidates:
@@ -638,10 +814,7 @@ class JobsService:
                                 to_upsert.append(built)
                                 raw_board_url = cand.ats_board_url or single_completed_ats
                                 if raw_board_url:
-                                    try:
-                                        norm_board_url = canonicalize_job_url(raw_board_url)
-                                    except ValueError:
-                                        norm_board_url = raw_board_url.strip().rstrip("/")
+                                    norm_board_url = _safe_canonicalize_url(raw_board_url)
                                     seen_ats_url_hashes.setdefault(norm_board_url, set()).add(
                                         built.canonical_url_hash
                                     )
@@ -650,24 +823,23 @@ class JobsService:
                             owner_id=actor.user_id,
                             postings=to_upsert,
                             dedup_window_days=self._sync_config.dedup_window_days,
-                            max_age_days=effective_max_age_days,
+                            max_age_days=resolved_max_age_days,
                         )
                         boards_completed += 1
                         fetched_count += len(fetch_res.candidates)
                         inserted_count += persist_res.inserted_count
                         updated_count += persist_res.updated_count
                         deduped_count += persist_res.deduped_count
-                        board_entry: dict[str, object] = {
-                            "status": "partial" if fetch_res.error is not None else "completed",
-                            "fetched": len(fetch_res.candidates),
-                            "inserted": persist_res.inserted_count,
-                            "updated": persist_res.updated_count,
-                            "deduped": persist_res.deduped_count,
-                            "error": fetch_res.error,
-                        }
-                        if fetch_res.completed_ats_urls:
-                            board_entry["completed_ats_urls"] = list(fetch_res.completed_ats_urls)
-                        board_results[board_name] = board_entry
+                        board_results[board_name] = _merge_board_result(
+                            board_results.get(board_name),
+                            status="partial" if fetch_res.error is not None else "completed",
+                            fetched=len(fetch_res.candidates),
+                            inserted=persist_res.inserted_count,
+                            updated=persist_res.updated_count,
+                            deduped=persist_res.deduped_count,
+                            error=fetch_res.error,
+                            completed_ats_urls=fetch_res.completed_ats_urls,
+                        )
 
                     await self._repository.update_sync_run_progress(
                         run_id=run.id,
@@ -706,7 +878,7 @@ class JobsService:
             prune_res = await self._repository.prune_expired_postings(
                 owner_id=actor.user_id,
                 now=datetime.now(UTC),
-                max_age_days=effective_max_age_days,
+                max_age_days=resolved_max_age_days,
                 completed_ats_urls=sorted(completed_ats_urls),
                 seen_ats_url_hashes=seen_ats_url_hashes,
             )
@@ -741,7 +913,7 @@ class JobsService:
             return await self._repository.fail_sync_run(
                 run_id=run.id,
                 owner_id=actor.user_id,
-                error_summary=str(exc) or type(exc).__name__,
+                error_summary=_sanitize_sync_exception(exc),
                 boards_total=boards_total,
                 boards_completed=boards_completed,
                 fetched_count=fetched_count,

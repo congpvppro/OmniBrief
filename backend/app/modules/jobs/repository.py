@@ -753,6 +753,19 @@ class SqlJobRepository:
                         )
                         matched.primary_board = next_board
                         matched.apply_url = next_url
+                        if (
+                            use_incoming_ats
+                            and matched.canonical_url_hash != item.canonical_url_hash
+                        ):
+                            collision_id = await session.scalar(
+                                select(JobPostingModel.id).where(
+                                    JobPostingModel.owner_id == owner_id,
+                                    JobPostingModel.canonical_url_hash == item.canonical_url_hash,
+                                    JobPostingModel.id != matched.id,
+                                )
+                            )
+                            if collision_id is None:
+                                matched.canonical_url_hash = item.canonical_url_hash
                         if use_incoming_ats and item.external_id is not None:
                             matched.external_id = item.external_id
                         if len(item.description_clean) > len(matched.description_clean):
@@ -899,7 +912,12 @@ class SqlJobRepository:
         if filters.seniority is not None:
             conditions.append(JobPostingModel.seniority == filters.seniority)
         if filters.board is not None:
-            conditions.append(JobPostingModel.primary_board == filters.board)
+            conditions.append(
+                or_(
+                    JobPostingModel.primary_board == filters.board,
+                    JobPostingModel.seen_sources.contains([{"board": filters.board}]),
+                )
+            )
         if filters.label is not None:
             conditions.append(JobPostingModel.labels.contains([filters.label]))
         if filters.skill is not None:
