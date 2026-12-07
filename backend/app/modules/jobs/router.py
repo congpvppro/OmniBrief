@@ -263,3 +263,14 @@ async def update_job_posting_status(
         status=payload.status,
     )
     return JobPostingItemResponse.from_record(updated)
+
+
+@router.delete("/postings/{posting_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_job_posting(
+    posting_id: UUID,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[JobsService, Depends(get_jobs_service)],
+) -> Response:
+    """Permanently delete a Job Posting owned by the verified Actor."""
+    await service.delete_posting(actor=actor, posting_id=posting_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

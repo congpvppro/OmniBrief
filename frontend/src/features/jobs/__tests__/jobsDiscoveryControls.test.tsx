@@ -576,4 +576,170 @@ describe("Phase 3 Jobs Discovery Controls, Detail Drawer & Watch Manager", () =>
     });
     expect(document.activeElement).toBe(watchesBtn);
   });
+
+  it("toggles Show expired on Saved/Applied tabs, renders Expired badges, and supports manual delete from card and drawer", async () => {
+    let postings: JobPosting[] = [
+      makePosting({
+        id: "job-active",
+        title: "Active Backend Engineer",
+        company: "Acme Corp",
+        status: "saved",
+        is_expired: false,
+      }),
+      makePosting({
+        id: "job-expired-saved",
+        title: "Expired Saved ML Engineer",
+        company: "Anthropic",
+        status: "saved",
+        is_expired: true,
+        expires_at: "2026-12-01T00:00:00Z",
+      }),
+      makePosting({
+        id: "job-expired-applied",
+        title: "Expired Applied Systems Engineer",
+        company: "Vercel",
+        status: "applied",
+        is_expired: true,
+        expires_at: "2026-12-02T00:00:00Z",
+      }),
+    ];
+
+    const deletedIds: string[] = [];
+    const capturedFacetUrls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/auth/me")) {
+        return jsonResponse({
+          user_id: "00000000-0000-0000-0000-000000000001",
+          email: "owner@omnibrief.local",
+          auth_mode: "cookie",
+        });
+      }
+      if (url.endsWith("/api/v1/jobs/boards")) {
+        return jsonResponse(BOARDS_PAYLOAD);
+      }
+      if (url.endsWith("/api/v1/jobs/watches")) {
+        return jsonResponse({ watches: [makeWatch()] });
+      }
+      if (url.endsWith("/api/v1/jobs/sync/latest")) {
+        return jsonResponse({ run: null });
+      }
+      if (url.includes("/api/v1/jobs/postings/facets")) {
+        capturedFacetUrls.push(url);
+        return jsonResponse({
+          role_categories: [{ value: "ai_ml", count: postings.length }],
+          work_modes: [{ value: "hybrid", count: postings.length }],
+          seniorities: [{ value: "senior", count: postings.length }],
+          boards: [{ value: "linkedin", count: postings.length }],
+          top_labels: [],
+          top_skills: [],
+        });
+      }
+      if (url.includes("/api/v1/jobs/postings/") && init?.method === "DELETE") {
+        const postingId = url.split("/").pop() ?? "";
+        deletedIds.push(postingId);
+        postings = postings.filter((item) => item.id !== postingId);
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes("/api/v1/jobs/postings/") && (!init?.method || init.method === "GET")) {
+        const postingId = url.split("/").pop() ?? "";
+        const found = postings.find((item) => item.id === postingId);
+        if (!found) {
+          return jsonResponse(
+            {
+              type: "about:blank",
+              title: "Job posting not found",
+              status: 404,
+              detail: "Requested Job Posting was not found.",
+              code: "JOB_POSTING_NOT_FOUND",
+            },
+            404,
+            "application/problem+json",
+          );
+        }
+        return jsonResponse(found);
+      }
+      if (url.includes("/api/v1/jobs/postings")) {
+        const parsed = new URL(url, "http://localhost");
+        const statusParam = parsed.searchParams.get("status");
+        const includeExpired = parsed.searchParams.get("include_expired") === "true";
+        const filtered = postings.filter((item) => {
+          if (!includeExpired && item.is_expired) return false;
+          if (statusParam && item.status !== statusParam) return false;
+          return true;
+        });
+        return jsonResponse({
+          postings: filtered,
+          total: filtered.length,
+          limit: 24,
+          offset: 0,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const user = userEvent.setup();
+
+    // Default feed hides expired items.
+    expect(await screen.findByRole("button", { name: /^active backend engineer$/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^expired saved ml engineer$/i }),
+    ).not.toBeInTheDocument();
+
+    // Switch to Saved tab and enable "Show expired".
+    await user.click(screen.getByRole("tab", { name: /^saved$/i }));
+    const showExpiredBtn = screen.getByRole("button", { name: /show expired/i });
+    expect(showExpiredBtn).toHaveAttribute("aria-pressed", "false");
+    await user.click(showExpiredBtn);
+
+    expect(
+      await screen.findByRole("button", { name: /^expired saved ml engineer$/i }),
+    ).toBeInTheDocument();
+    expect(showExpiredBtn).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => {
+      const lastFacets = capturedFacetUrls[capturedFacetUrls.length - 1] ?? "";
+      expect(lastFacets).toContain("include_expired=true");
+    });
+
+    // Expired badge appears on the card and inside JobDetailDrawer.
+    const expiredTitleBtn = screen.getByRole("button", { name: /^expired saved ml engineer$/i });
+    const expiredCard = expiredTitleBtn.closest("article");
+    expect(expiredCard).not.toBeNull();
+    expect(within(expiredCard as HTMLElement).getByText(/^expired$/i)).toBeInTheDocument();
+
+    await user.click(expiredTitleBtn);
+    const dialog = await screen.findByRole("dialog", { name: /expired saved ml engineer/i });
+    const drawer = within(dialog);
+    expect(drawer.getByText(/^expired$/i)).toBeInTheDocument();
+
+    // Manual delete inside JobDetailDrawer calls DELETE, closes drawer, and removes card.
+    await user.click(drawer.getByRole("button", { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(deletedIds).toEqual(["job-expired-saved"]);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole("button", { name: /^expired saved ml engineer$/i }),
+    ).not.toBeInTheDocument();
+
+    // Switch to Applied tab and verify card-level manual delete stops propagation (no drawer).
+    await user.click(screen.getByRole("tab", { name: /^applied$/i }));
+    expect(
+      await screen.findByRole("button", { name: /^expired applied systems engineer$/i }),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: /delete expired applied systems engineer/i }),
+    );
+    await waitFor(() => {
+      expect(deletedIds).toEqual(["job-expired-saved", "job-expired-applied"]);
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^expired applied systems engineer$/i }),
+    ).not.toBeInTheDocument();
+  });
 });

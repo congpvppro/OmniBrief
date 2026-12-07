@@ -420,3 +420,88 @@ async def test_dedup_window_boundary_and_ats_url_preference() -> None:
     assert len(merged_sources) == 1
     assert merged_sources[0]["seen_at"] == now.isoformat()
     assert merged_sources[0]["ats_board_url"] == "https://boards.greenhouse.io/scaleai"
+
+
+@pytest.mark.asyncio
+async def test_sql_job_repository_prune_and_delete_posting_compile_with_owner_scope() -> None:
+    owner_id = uuid4()
+    posting_id = uuid4()
+    missing_ats_id = uuid4()
+    seen_ats_id = uuid4()
+    now = datetime.now(UTC)
+    compiled_sql: list[str] = []
+
+    class _FakePruneResult(_FakeResult):
+        pass
+
+    class _FakeSessionWithBegin(_FakeAsyncSession):
+        def begin(self) -> _FakeSessionWithBegin:
+            return self
+
+    seen_url = canonicalize_job_url("https://boards.greenhouse.io/acme/jobs/1")
+    seen_hash = compute_canonical_url_hash(seen_url)
+    missing_url = canonicalize_job_url("https://boards.greenhouse.io/acme/jobs/2")
+    missing_hash = compute_canonical_url_hash(missing_url)
+
+    def _on_execute(stmt: Any) -> _FakeResult:
+        sql_text = _compile_pg(stmt)
+        compiled_sql.append(sql_text)
+        lowered = sql_text.lower()
+        if lowered.startswith("select"):
+            return _FakePruneResult(
+                all_rows=[
+                    (
+                        seen_ats_id,
+                        seen_hash,
+                        seen_url,
+                        {"ats_board_url": "https://boards.greenhouse.io/acme"},
+                        [],
+                    ),
+                    (
+                        missing_ats_id,
+                        missing_hash,
+                        missing_url,
+                        {"ats_board_url": "https://boards.greenhouse.io/acme"},
+                        [],
+                    ),
+                ]
+            )
+        if lowered.startswith("delete from job_postings") and len(compiled_sql) == 2:
+            return _FakeResult(all_rows=[missing_ats_id])
+        if lowered.startswith("update job_postings"):
+            return _FakeResult(all_rows=[uuid4()])
+        return _FakeResult(scalar_value=posting_id)
+
+    repo = SqlJobRepository(lambda: _FakeSessionWithBegin(_on_execute))  # type: ignore[arg-type]
+    prune_res = await repo.prune_expired_postings(
+        owner_id=owner_id,
+        now=now,
+        max_age_days=21,
+        completed_ats_urls=["https://boards.greenhouse.io/acme"],
+        seen_ats_url_hashes={"https://boards.greenhouse.io/acme": {seen_hash}},
+    )
+    assert prune_res.deleted_count == 1
+    assert prune_res.marked_expired_count == 1
+    assert prune_res.total_count == 2
+
+    deleted = await repo.delete_job_posting(owner_id=owner_id, posting_id=posting_id)
+    assert deleted is True
+
+    assert len(compiled_sql) == 4
+    select_sql = compiled_sql[0].lower()
+    delete_prune_sql = compiled_sql[1].lower()
+    update_prune_sql = compiled_sql[2].lower()
+    manual_delete_sql = compiled_sql[3].lower()
+
+    assert "job_postings.owner_id" in select_sql
+    assert "delete from job_postings" in delete_prune_sql
+    assert "job_postings.owner_id" in delete_prune_sql
+    assert "job_postings.expires_at" in delete_prune_sql
+    assert "coalesce" in delete_prune_sql
+    assert "job_postings.id in" in delete_prune_sql
+    assert "update job_postings" in update_prune_sql
+    assert "is_expired" in update_prune_sql
+    assert "job_postings.owner_id" in update_prune_sql
+    assert "delete from job_postings" in manual_delete_sql
+    assert "job_postings.owner_id" in manual_delete_sql
+    assert "job_postings.id" in manual_delete_sql

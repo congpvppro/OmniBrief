@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -74,11 +74,17 @@ from app.modules.jobs.ports import (
     JobWatchRecord,
     NewJobWatchData,
     PersistJobPostingsResult,
+    PruneExpiredPostingsResult,
     RawJobCandidate,
     UpdateJobWatchData,
     UpsertJobPostingData,
 )
-from app.modules.jobs.repository import merge_seen_sources, merge_unique_strings
+from app.modules.jobs.repository import (
+    is_missing_from_completed_ats,
+    merge_seen_sources,
+    merge_unique_strings,
+    normalize_ats_board_url,
+)
 from app.modules.news.domain import (
     DefaultSourceSeed,
     canonicalize_url,
@@ -2000,6 +2006,7 @@ class InMemoryJobRepository:
         owner_id: UUID,
         postings: Sequence[UpsertJobPostingData],
         dedup_window_days: int,
+        max_age_days: int | None = None,
     ) -> PersistJobPostingsResult:
         now = datetime.now(UTC)
         dedup_cutoff = now - timedelta(days=max(1, dedup_window_days))
@@ -2032,6 +2039,26 @@ class InMemoryJobRepository:
                     if len(item.description_clean) > len(matched.description_clean)
                     else matched.description_clean
                 )
+                next_posted_at = (
+                    item.posted_at
+                    if item.posted_at is not None
+                    and (matched.posted_at is None or item.posted_at > matched.posted_at)
+                    else matched.posted_at
+                )
+                next_expires_at = (
+                    item.expires_at
+                    if item.expires_at is not None
+                    and (matched.expires_at is None or item.expires_at > matched.expires_at)
+                    else matched.expires_at
+                )
+                age_anchor = next_posted_at or matched.first_seen_at
+                expired_by_deadline = next_expires_at is not None and next_expires_at < now
+                expired_by_age = (
+                    next_expires_at is None
+                    and max_age_days is not None
+                    and age_anchor < now - timedelta(days=max(1, max_age_days))
+                )
+                next_is_expired = matched.is_expired and (expired_by_deadline or expired_by_age)
                 self.postings[matched.id] = replace(
                     matched,
                     external_id=(
@@ -2070,12 +2097,9 @@ class InMemoryJobRepository:
                     salary_raw=(
                         matched.salary_raw if matched.salary_raw is not None else item.salary_raw
                     ),
-                    posted_at=(
-                        matched.posted_at if matched.posted_at is not None else item.posted_at
-                    ),
-                    expires_at=(
-                        matched.expires_at if matched.expires_at is not None else item.expires_at
-                    ),
+                    posted_at=next_posted_at,
+                    expires_at=next_expires_at,
+                    is_expired=next_is_expired,
                     city=matched.city if matched.city is not None else item.city,
                     country=matched.country if matched.country is not None else item.country,
                     work_mode=(
@@ -2276,3 +2300,63 @@ class InMemoryJobRepository:
         updated = replace(existing, status=status, updated_at=datetime.now(UTC))
         self.postings[posting_id] = updated
         return updated
+
+    async def prune_expired_postings(
+        self,
+        *,
+        owner_id: UUID,
+        now: datetime,
+        max_age_days: int,
+        completed_ats_urls: Sequence[str],
+        seen_ats_url_hashes: Mapping[str, frozenset[str] | set[str]],
+    ) -> PruneExpiredPostingsResult:
+        age_cutoff = now - timedelta(days=max(1, max_age_days))
+        normalized_completed = [
+            normalize_ats_board_url(url) for url in completed_ats_urls if url and url.strip()
+        ]
+        normalized_seen: dict[str, set[str]] = {
+            normalize_ats_board_url(board_url): set(hashes)
+            for board_url, hashes in seen_ats_url_hashes.items()
+            if board_url and board_url.strip()
+        }
+
+        to_delete: list[UUID] = []
+        marked_expired_count = 0
+
+        for posting_id, item in list(self.postings.items()):
+            if item.owner_id != owner_id:
+                continue
+            age_anchor = item.posted_at or item.first_seen_at
+            is_expired_by_deadline = item.expires_at is not None and item.expires_at < now
+            is_expired_by_age = item.expires_at is None and age_anchor < age_cutoff
+            is_missing_ats = is_missing_from_completed_ats(
+                canonical_url_hash=item.canonical_url_hash,
+                apply_url=item.apply_url,
+                raw_metadata_json=item.raw_metadata_json,
+                seen_sources=item.seen_sources,
+                completed_ats_urls=normalized_completed,
+                seen_ats_url_hashes=normalized_seen,
+            )
+            if not (is_expired_by_deadline or is_expired_by_age or is_missing_ats):
+                continue
+
+            if item.status in {"new", "ignored"}:
+                to_delete.append(posting_id)
+            elif item.status in {"saved", "applied"} and not item.is_expired:
+                self.postings[posting_id] = replace(item, is_expired=True, updated_at=now)
+                marked_expired_count += 1
+
+        for posting_id in to_delete:
+            del self.postings[posting_id]
+
+        return PruneExpiredPostingsResult(
+            deleted_count=len(to_delete),
+            marked_expired_count=marked_expired_count,
+        )
+
+    async def delete_job_posting(self, *, owner_id: UUID, posting_id: UUID) -> bool:
+        existing = self.postings.get(posting_id)
+        if existing is None or existing.owner_id != owner_id:
+            return False
+        del self.postings[posting_id]
+        return True

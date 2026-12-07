@@ -116,7 +116,7 @@ class CreateJobWatchRequest(BaseModel):
     enabled_boards: list[str] | None = None
     ats_urls: list[str] = Field(default_factory=list, max_length=50)
     results_per_board: int = Field(default=25, ge=1, le=100)
-    max_age_days: int = Field(default=21, ge=1, le=365)
+    max_age_days: int | None = Field(default=None, ge=1, le=365)
     is_enabled: bool = True
 
 

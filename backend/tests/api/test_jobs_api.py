@@ -68,6 +68,7 @@ async def test_jobs_endpoints_require_verified_actor_401() -> None:
                 ("GET", "/api/v1/jobs/postings/facets"),
                 ("GET", "/api/v1/jobs/postings/00000000-0000-0000-0000-000000000001"),
                 ("PATCH", "/api/v1/jobs/postings/00000000-0000-0000-0000-000000000001/status"),
+                ("DELETE", "/api/v1/jobs/postings/00000000-0000-0000-0000-000000000001"),
             ):
                 resp = await cli.request(method, path)
                 assert resp.status_code == 401
@@ -433,3 +434,149 @@ async def test_jobs_watch_patch_delete_and_ssrf_api() -> None:
             missing_del = await cli.delete(f"/api/v1/jobs/watches/{watch_id}")
             assert missing_del.status_code == 404
             assert missing_del.json()["code"] == "JOB_WATCH_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_jobs_delete_posting_and_expired_filter_api() -> None:
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from app.modules.jobs.ports import JobPostingRecord
+
+    now = datetime.now(UTC)
+    job_repo = InMemoryJobRepository()
+    other_owner_id = uuid4()
+    other_posting_id = uuid4()
+    job_repo.postings[other_posting_id] = JobPostingRecord(
+        id=other_posting_id,
+        owner_id=other_owner_id,
+        primary_board="linkedin",
+        external_id="other-1",
+        apply_url="https://vn.linkedin.com/jobs/view/other-1",
+        canonical_url_hash="other-hash",
+        dedup_fingerprint="other-fp",
+        title="Other Owner Role",
+        company="Other Corp",
+        company_normalized="other",
+        location_raw="Remote",
+        country="Vietnam",
+        city=None,
+        role_category="backend",
+        work_mode="remote",
+        seniority="senior",
+        employment_type="full_time",
+        salary_min=None,
+        salary_max=None,
+        salary_currency=None,
+        salary_interval=None,
+        salary_raw=None,
+        source_tags=(),
+        labels=(),
+        skills=(),
+        description_clean="Other owner posting",
+        seen_sources=(),
+        raw_metadata_json={},
+        status="saved",
+        is_expired=True,
+        expires_at=now - timedelta(days=1),
+        posted_at=now - timedelta(days=3),
+        first_seen_at=now - timedelta(days=3),
+        last_seen_at=now - timedelta(days=3),
+        created_at=now - timedelta(days=3),
+        updated_at=now - timedelta(days=1),
+    )
+
+    linkedin_adapter = FakeJobSourceAdapter(
+        board_name="linkedin",
+        candidates=[
+            RawJobCandidate(
+                board="linkedin",
+                external_id="li-del-1",
+                apply_url="https://vn.linkedin.com/jobs/view/del-1",
+                title="Saved Expired Engineer",
+                company="VNG",
+                location_raw="TP.HCM",
+                country="Vietnam",
+                description_raw="<p>Keep saved history even when expired.</p>",
+                posted_at=now - timedelta(days=2),
+                expires_at=now + timedelta(days=2),
+            ),
+        ],
+    )
+
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=InMemoryEmailRepository(),
+        job_repository=job_repo,
+        job_adapters={"linkedin": linkedin_adapter},
+        job_url_validator=_fake_url_validator,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            await cli.post(
+                "/api/v1/jobs/watches",
+                json={
+                    "name": "Watch",
+                    "keywords": ["Engineer"],
+                    "enabled_boards": ["linkedin"],
+                },
+            )
+            await cli.post("/api/v1/jobs/sync", json={"background": False})
+            listed = (await cli.get("/api/v1/jobs/postings")).json()
+            posting_id = listed["postings"][0]["id"]
+
+            # Save posting, expire its deadline, and sync again -> protected with is_expired=true.
+            await cli.patch(
+                f"/api/v1/jobs/postings/{posting_id}/status",
+                json={"status": "saved"},
+            )
+            from dataclasses import replace
+            from uuid import UUID
+
+            pid = UUID(posting_id)
+            job_repo.postings[pid] = replace(
+                job_repo.postings[pid],
+                expires_at=now - timedelta(hours=2),
+            )
+            linkedin_adapter.candidates = []
+            sync2 = await cli.post("/api/v1/jobs/sync", json={"background": False})
+            assert sync2.status_code == 200
+            assert sync2.json()["run"]["pruned_count"] == 1
+
+            # Hidden by default when include_expired=false, visible when include_expired=true.
+            active_resp = await cli.get("/api/v1/jobs/postings")
+            assert active_resp.json()["total"] == 0
+            expired_resp = await cli.get(
+                "/api/v1/jobs/postings",
+                params={"status": "saved", "include_expired": "true"},
+            )
+            assert expired_resp.status_code == 200
+            assert expired_resp.json()["total"] == 1
+            assert expired_resp.json()["postings"][0]["is_expired"] is True
+
+            # Cannot delete another owner's posting -> 404.
+            cross_del = await cli.delete(f"/api/v1/jobs/postings/{other_posting_id}")
+            assert cross_del.status_code == 404
+            assert cross_del.json()["code"] == "JOB_POSTING_NOT_FOUND"
+            assert other_posting_id in job_repo.postings
+
+            # Delete owner's posting -> 204, then 404 on subsequent GET/DELETE.
+            del_resp = await cli.delete(f"/api/v1/jobs/postings/{posting_id}")
+            assert del_resp.status_code == 204
+
+            get_after = await cli.get(f"/api/v1/jobs/postings/{posting_id}")
+            assert get_after.status_code == 404
+            assert get_after.json()["code"] == "JOB_POSTING_NOT_FOUND"
+
+            del_again = await cli.delete(f"/api/v1/jobs/postings/{posting_id}")
+            assert del_again.status_code == 404
+            assert del_again.json()["code"] == "JOB_POSTING_NOT_FOUND"

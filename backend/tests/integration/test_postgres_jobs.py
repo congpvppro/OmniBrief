@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -175,9 +175,70 @@ async def test_jobs_migrations_partial_index_onboarding_and_postings_postgres() 
             del_watch = await cli.delete(f"/api/v1/jobs/watches/{watch_id}")
             assert del_watch.status_code == 204
 
-            # Verify partial unique index enforces at most one running job_sync_run per owner.
+            # Verify Ticket 05 PostgreSQL deadline pruning, saved/applied protection,
+            # include_expired filtering, and manual DELETE /postings/{posting_id}.
+            posting_id = postings_data["postings"][0]["id"]
+            save_resp = await cli.patch(
+                f"/api/v1/jobs/postings/{posting_id}/status",
+                json={"status": "saved"},
+            )
+            assert save_resp.status_code == 200
+
             db_manager = app.state.container.db_manager
             assert db_manager is not None
+            async with db_manager.session_factory() as session:
+                async with session.begin():
+                    await session.execute(
+                        text("UPDATE job_postings SET expires_at = :past_ts WHERE id = :pid"),
+                        {
+                            "past_ts": datetime.now(UTC) - timedelta(hours=1),
+                            "pid": UUID(posting_id),
+                        },
+                    )
+
+            linkedin_adapter._candidates = (
+                RawJobCandidate(
+                    board="linkedin",
+                    external_id="pg-li-expired-new",
+                    apply_url="https://vn.linkedin.com/jobs/view/pg-expired-new",
+                    title="Expired New Posting",
+                    company="Old Co",
+                    posted_at=now - timedelta(days=2),
+                    expires_at=now - timedelta(hours=2),
+                ),
+            )
+            indeed_adapter._candidates = ()
+
+            await cli.post(
+                "/api/v1/jobs/watches",
+                json={
+                    "name": "Prune Check Watch",
+                    "keywords": ["AI"],
+                    "enabled_boards": ["linkedin"],
+                },
+            )
+            prune_sync = await cli.post("/api/v1/jobs/sync", json={"background": False})
+            assert prune_sync.status_code == 200
+            assert prune_sync.json()["run"]["pruned_count"] == 2
+
+            active_after_prune = (await cli.get("/api/v1/jobs/postings")).json()
+            assert active_after_prune["total"] == 0
+
+            saved_expired = (
+                await cli.get(
+                    "/api/v1/jobs/postings",
+                    params={"status": "saved", "include_expired": "true"},
+                )
+            ).json()
+            assert saved_expired["total"] == 1
+            assert saved_expired["postings"][0]["is_expired"] is True
+
+            del_posting = await cli.delete(f"/api/v1/jobs/postings/{posting_id}")
+            assert del_posting.status_code == 204
+            del_posting_missing = await cli.delete(f"/api/v1/jobs/postings/{posting_id}")
+            assert del_posting_missing.status_code == 404
+
+            # Verify partial unique index enforces at most one running job_sync_run per owner.
             async with db_manager.session_factory() as session:
                 async with session.begin():
                     session.add(
