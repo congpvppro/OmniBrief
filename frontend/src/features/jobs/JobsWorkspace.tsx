@@ -3,6 +3,7 @@ import { JobCardGrid } from "./JobCardGrid";
 import { JobsOnboarding } from "./JobsOnboarding";
 import type { JobPostingStatus, JobSyncRun } from "./types";
 import { useJobScout } from "./useJobScout";
+import { formatBoardName } from "./utils";
 
 interface JobsWorkspaceProps {
   errorMessage?: string | null;
@@ -16,6 +17,28 @@ const STATUS_TABS: ReadonlyArray<{ id: JobPostingStatus | null; label: string }>
   { id: "ignored", label: "Ignored" },
 ];
 
+interface BoardResultSummary {
+  board: string;
+  status: string;
+  fetched: number;
+  inserted: number;
+  error: string | null;
+}
+
+function parseBoardResultEntries(boardResults: Record<string, unknown>): BoardResultSummary[] {
+  return Object.entries(boardResults).map(([board, raw]) => {
+    const entry =
+      typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+    return {
+      board,
+      status: typeof entry.status === "string" ? entry.status : "completed",
+      fetched: typeof entry.fetched === "number" ? entry.fetched : 0,
+      inserted: typeof entry.inserted === "number" ? entry.inserted : 0,
+      error: typeof entry.error === "string" && entry.error.trim() ? entry.error.trim() : null,
+    };
+  });
+}
+
 function formatScanStatus(latestRun: JobSyncRun | null, isSyncing: boolean): string {
   if (isSyncing) {
     if (latestRun && latestRun.boards_total > 0) {
@@ -24,12 +47,13 @@ function formatScanStatus(latestRun: JobSyncRun | null, isSyncing: boolean): str
     return "Scanning Job Boards...";
   }
   if (!latestRun) {
-    return "JobSpy LinkedIn & Indeed ready";
+    return "LinkedIn, Indeed, ATS & Vietnam boards ready";
   }
   if (latestRun.status === "failed") {
     return `Last scan failed (${latestRun.error_summary ?? "error"})`;
   }
-  return `Scanned ${latestRun.boards_completed}/${latestRun.boards_total} boards · ${latestRun.inserted_count} new · ${latestRun.deduped_count} deduped`;
+  const suffix = latestRun.status === "partial" ? " · partial" : "";
+  return `Scanned ${latestRun.boards_completed}/${latestRun.boards_total} boards · ${latestRun.inserted_count} new · ${latestRun.deduped_count} deduped${suffix}`;
 }
 
 export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
@@ -57,6 +81,7 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
 
   const combinedError = hookErrorMessage ?? errorMessage;
   const needsOnboarding = !isLoading && watches.length === 0;
+  const boardSummaries = latestRun ? parseBoardResultEntries(latestRun.board_results) : [];
 
   return (
     <main id="main-content" className="flex flex-col min-w-0">
@@ -81,6 +106,50 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
           <p className="font-mono-tech text-[13px] mt-1 mb-0" style={{ color: "var(--ink-muted)" }}>
             {formatScanStatus(latestRun, isSyncing)}
           </p>
+          {boardSummaries.length > 0 && (
+            <div
+              className="flex flex-wrap items-center gap-1.5 mt-2"
+              aria-label="Per-board scan status"
+            >
+              {boardSummaries.map((item) => {
+                const isFailed = item.status === "failed";
+                const isPartial = item.status === "partial" || (item.error !== null && !isFailed);
+                return (
+                  <span
+                    key={item.board}
+                    className="inline-flex items-center gap-1 font-mono-tech text-[11px] px-2 py-0.5 rounded border"
+                    style={
+                      isFailed
+                        ? {
+                            backgroundColor: "var(--danger-soft)",
+                            borderColor: "var(--danger)",
+                            color: "var(--danger)",
+                          }
+                        : isPartial
+                          ? {
+                              backgroundColor: "var(--accent-soft)",
+                              borderColor: "var(--accent)",
+                              color: "var(--accent)",
+                            }
+                          : {
+                              backgroundColor: "var(--bg-surface)",
+                              borderColor: "var(--border-hairline)",
+                              color: "var(--ink-secondary)",
+                            }
+                    }
+                    title={
+                      item.error ??
+                      `${formatBoardName(item.board)}: ${item.fetched} fetched, ${item.inserted} new`
+                    }
+                  >
+                    <span>{formatBoardName(item.board)}</span>
+                    <span>·</span>
+                    <span>{isFailed ? "error" : `${item.fetched}`}</span>
+                  </span>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {watches.length > 0 && (
@@ -174,6 +243,22 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
             }}
           >
             <span>{syncNotice}</span>
+          </div>
+        </div>
+      )}
+
+      {!isSyncing && latestRun?.status === "partial" && latestRun.error_summary && (
+        <div className="px-6 pt-4">
+          <div
+            role="status"
+            className="flex items-center justify-between gap-3 p-3 rounded-md border text-[13px]"
+            style={{
+              backgroundColor: "var(--danger-soft)",
+              borderColor: "var(--danger)",
+              color: "var(--danger)",
+            }}
+          >
+            <span>Some boards reported errors: {latestRun.error_summary}</span>
           </div>
         </div>
       )}

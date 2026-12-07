@@ -224,8 +224,14 @@ def test_source_first_hybrid_labeling_and_bilingual_fallback() -> None:
 
 
 def test_presets_and_supported_boards_are_well_formed() -> None:
-    assert any(b.id == "linkedin" and b.is_available for b in SUPPORTED_BOARDS)
-    assert any(b.id == "indeed" and b.is_available for b in SUPPORTED_BOARDS)
+    by_id = {b.id: b for b in SUPPORTED_BOARDS}
+    assert {"linkedin", "indeed", "ats", "topdev", "vietnamworks", "itviec"} <= set(by_id)
+    assert by_id["linkedin"].is_available and by_id["linkedin"].track == "jobspy"
+    assert by_id["indeed"].is_available and by_id["indeed"].track == "jobspy"
+    assert by_id["ats"].is_available and by_id["ats"].track == "ats"
+    assert by_id["topdev"].is_available and by_id["topdev"].track == "vietnam_native"
+    assert by_id["vietnamworks"].is_available and by_id["vietnamworks"].track == "vietnam_native"
+    assert by_id["itviec"].is_available and by_id["itviec"].track == "vietnam_native"
     assert len(ONBOARDING_ROLE_PRESETS) >= 5
     assert len(STARTER_ATS_PRESETS) >= 3
     for preset in STARTER_ATS_PRESETS:
