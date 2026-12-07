@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from ats_scrapers import get_scraper_for_url
 from ats_scrapers.exceptions import CompanyNotFoundError, ScraperError
 from ats_scrapers.models import (
     ATSType,
@@ -17,6 +18,7 @@ from ats_scrapers.models import (
 )
 
 from app.modules.jobs.adapters.ats_adapter import AtsJobSourceAdapter, AtsScraperProtocol
+from app.modules.jobs.domain import STARTER_ATS_PRESETS
 from app.modules.jobs.ports import JobWatchRecord
 
 
@@ -279,3 +281,20 @@ async def test_ats_adapter_returns_empty_cleanly_when_no_ats_urls_configured() -
     assert result.completed_ats_urls == ()
     assert result.board_scan_complete is False
     assert result.error is None
+
+
+def test_starter_ats_presets_resolve_to_matching_scrapers() -> None:
+    provider_scraper_names = {
+        "greenhouse": "GreenhouseScraper",
+        "lever": "LeverScraper",
+        "ashby": "AshbyScraper",
+        "workday": "WorkdayScraper",
+        "workable": "WorkableScraper",
+    }
+    by_id = {preset.id: preset for preset in STARTER_ATS_PRESETS}
+    assert by_id["huggingface"].provider == "workable"
+    assert by_id["huggingface"].ats_url == "https://apply.workable.com/huggingface"
+
+    for preset in STARTER_ATS_PRESETS:
+        scraper = get_scraper_for_url(preset.ats_url)
+        assert type(scraper).__name__ == provider_scraper_names[preset.provider]

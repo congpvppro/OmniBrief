@@ -90,7 +90,7 @@ class StarterAtsPreset:
 
     id: str
     company: str
-    provider: Literal["greenhouse", "lever", "ashby", "workday"]
+    provider: Literal["greenhouse", "lever", "ashby", "workday", "workable"]
     ats_url: str
 
 
@@ -215,8 +215,8 @@ STARTER_ATS_PRESETS: tuple[StarterAtsPreset, ...] = (
     StarterAtsPreset(
         id="huggingface",
         company="Hugging Face",
-        provider="ashby",
-        ats_url="https://jobs.ashbyhq.com/huggingface",
+        provider="workable",
+        ats_url="https://apply.workable.com/huggingface",
     ),
     StarterAtsPreset(
         id="cohere",

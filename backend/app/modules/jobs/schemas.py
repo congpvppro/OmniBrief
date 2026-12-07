@@ -76,7 +76,7 @@ class StarterAtsPresetResponse(BaseModel):
 
     id: str
     company: str
-    provider: Literal["greenhouse", "lever", "ashby", "workday"]
+    provider: Literal["greenhouse", "lever", "ashby", "workday", "workable"]
     ats_url: str
 
     @classmethod

@@ -37,7 +37,7 @@ export interface OnboardingRolePreset {
 export interface StarterAtsPreset {
   id: string;
   company: string;
-  provider: "greenhouse" | "lever" | "ashby" | "workday";
+  provider: "greenhouse" | "lever" | "ashby" | "workday" | "workable";
   ats_url: string;
 }
 

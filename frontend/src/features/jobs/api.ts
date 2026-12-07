@@ -66,6 +66,7 @@ const ATS_PROVIDERS: readonly StarterAtsPreset["provider"][] = [
   "lever",
   "ashby",
   "workday",
+  "workable",
 ];
 
 function isRecord(value: unknown): value is Record<string, unknown> {

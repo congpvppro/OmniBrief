@@ -136,4 +136,33 @@ describe("Jobs API runtime boundary validation", () => {
       await expect(fetchJobPostings({})).rejects.toThrow(/Invalid JobPosting/i);
     }
   });
+
+  it("accepts workable as a valid StarterAtsPreset provider", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        jsonResponse({
+          boards: [],
+          role_presets: [],
+          ats_presets: [
+            {
+              id: "huggingface",
+              company: "Hugging Face",
+              provider: "workable",
+              ats_url: "https://apply.workable.com/huggingface",
+            },
+          ],
+        }),
+      ),
+    );
+    const meta = await fetchJobsBoards();
+    expect(meta.ats_presets).toEqual([
+      {
+        id: "huggingface",
+        company: "Hugging Face",
+        provider: "workable",
+        ats_url: "https://apply.workable.com/huggingface",
+      },
+    ]);
+  });
 });
