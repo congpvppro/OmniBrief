@@ -113,7 +113,7 @@ class CreateJobWatchRequest(BaseModel):
     location: str | None = Field(default=None, max_length=120)
     country: str = Field(default="Vietnam", max_length=64)
     include_remote: bool = True
-    enabled_boards: list[str] = Field(default_factory=lambda: ["linkedin", "indeed"])
+    enabled_boards: list[str] | None = None
     ats_urls: list[str] = Field(default_factory=list, max_length=50)
     results_per_board: int = Field(default=25, ge=1, le=100)
     max_age_days: int = Field(default=21, ge=1, le=365)

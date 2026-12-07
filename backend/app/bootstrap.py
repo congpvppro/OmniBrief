@@ -39,7 +39,11 @@ from app.modules.email.ports import (
 from app.modules.email.public import EmailFacade, EmailPublicFacade
 from app.modules.email.repository import SqlEmailRepository
 from app.modules.email.service import EmailService, EmailSyncConfig
+from app.modules.jobs.adapters.ats_adapter import AtsJobSourceAdapter
+from app.modules.jobs.adapters.itviec import ItViecAdapter
 from app.modules.jobs.adapters.jobspy_adapter import JobSpyAdapter
+from app.modules.jobs.adapters.topdev import TopDevAdapter
+from app.modules.jobs.adapters.vietnamworks import VietnamWorksAdapter
 from app.modules.jobs.ports import JobEnricher, JobSourceAdapter, JobsRepository
 from app.modules.jobs.public import JobsFacade, JobsPublicFacade
 from app.modules.jobs.repository import SqlJobRepository
@@ -179,6 +183,7 @@ def build_container(
         or gmail_oauth_client is None
         or gmail_client is None
         or email_classifier is None
+        or job_adapters is None
     ):
         http_client = httpx.AsyncClient(follow_redirects=False)
 
@@ -191,10 +196,9 @@ def build_container(
 
     owned_browser_runner: BrowserPageFetcher | None = None
     resolved_browser_fetcher: BrowserPageFetcher | None = browser_fetcher
-    if (
-        resolved_browser_fetcher is None
-        and news_fetchers is None
-        and settings.news_playwright_enabled
+    if resolved_browser_fetcher is None and (
+        (news_fetchers is None and settings.news_playwright_enabled)
+        or (job_adapters is None and settings.jobs_playwright_vn_fallback)
     ):
         owned_browser_runner = PlaywrightBrowserRunner(
             timeout_seconds=settings.news_playwright_timeout_seconds,
@@ -393,6 +397,7 @@ def build_container(
     if job_adapters is not None:
         resolved_job_adapters = job_adapters
     else:
+        assert http_client is not None
         proxies = settings.parsed_jobs_proxies
         resolved_job_adapters = {
             "linkedin": JobSpyAdapter(
@@ -404,6 +409,25 @@ def build_container(
                 site_name="indeed",
                 timeout_seconds=settings.jobs_fetch_timeout_seconds,
                 proxies=proxies,
+            ),
+            "ats": AtsJobSourceAdapter(
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+                proxies=proxies,
+            ),
+            "topdev": TopDevAdapter(
+                http_client=http_client,
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+            ),
+            "vietnamworks": VietnamWorksAdapter(
+                http_client=http_client,
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+            ),
+            "itviec": ItViecAdapter(
+                http_client=http_client,
+                timeout_seconds=settings.jobs_fetch_timeout_seconds,
+                browser_fetcher=(
+                    resolved_browser_fetcher if settings.jobs_playwright_vn_fallback else None
+                ),
             ),
         }
 

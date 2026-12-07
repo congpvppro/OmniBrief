@@ -2034,6 +2034,11 @@ class InMemoryJobRepository:
                 )
                 self.postings[matched.id] = replace(
                     matched,
+                    external_id=(
+                        item.external_id
+                        if use_incoming_ats and item.external_id is not None
+                        else matched.external_id
+                    ),
                     primary_board=item.primary_board if use_incoming_ats else matched.primary_board,
                     apply_url=item.apply_url if use_incoming_ats else matched.apply_url,
                     description_clean=merged_desc,
@@ -2041,6 +2046,11 @@ class InMemoryJobRepository:
                     labels=merge_unique_strings(matched.labels, item.labels),
                     skills=merge_unique_strings(matched.skills, item.skills),
                     seen_sources=merge_seen_sources(matched.seen_sources, item.seen_sources),
+                    raw_metadata_json=(
+                        {**matched.raw_metadata_json, **item.raw_metadata_json}
+                        if use_incoming_ats
+                        else {**item.raw_metadata_json, **matched.raw_metadata_json}
+                    ),
                     salary_min=(
                         matched.salary_min if matched.salary_min is not None else item.salary_min
                     ),
@@ -2078,6 +2088,11 @@ class InMemoryJobRepository:
                     ),
                     seniority=(
                         item.seniority if matched.seniority == "unknown" else matched.seniority
+                    ),
+                    employment_type=(
+                        item.employment_type
+                        if matched.employment_type == "unknown"
+                        else matched.employment_type
                     ),
                     last_seen_at=max(matched.last_seen_at, item.fetched_at),
                     updated_at=now,

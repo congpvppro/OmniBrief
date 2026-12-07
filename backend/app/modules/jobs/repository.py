@@ -85,17 +85,23 @@ def merge_seen_sources(
     existing: Sequence[dict[str, object]],
     incoming: Sequence[dict[str, object]],
 ) -> tuple[dict[str, object], ...]:
-    """Merge provenance entries deduplicating by `(board, apply_url)`."""
+    """Merge provenance entries by `(board, apply_url)`, keeping latest metadata."""
     merged: list[dict[str, object]] = []
-    seen_keys: set[tuple[str, str]] = set()
+    index_by_key: dict[tuple[str, str], int] = {}
     for entry in (*existing, *incoming):
         board = str(entry.get("board") or "")
         url = str(entry.get("apply_url") or "")
         key = (board, url)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        merged.append(dict(entry))
+        existing_idx = index_by_key.get(key)
+        if existing_idx is None:
+            index_by_key[key] = len(merged)
+            merged.append(dict(entry))
+        else:
+            merged_entry = dict(merged[existing_idx])
+            for field_key, field_val in entry.items():
+                if field_val is not None:
+                    merged_entry[field_key] = field_val
+            merged[existing_idx] = merged_entry
     return tuple(merged)
 
 
@@ -666,6 +672,9 @@ class SqlJobRepository:
                         is_stage2 = matched is not None
 
                     if matched is not None:
+                        use_incoming_ats = (
+                            item.primary_board == "ats" and matched.primary_board != "ats"
+                        )
                         next_board, next_url = _prefer_apply_url(
                             matched.primary_board,
                             matched.apply_url,
@@ -674,6 +683,8 @@ class SqlJobRepository:
                         )
                         matched.primary_board = next_board
                         matched.apply_url = next_url
+                        if use_incoming_ats and item.external_id is not None:
+                            matched.external_id = item.external_id
                         if len(item.description_clean) > len(matched.description_clean):
                             matched.description_clean = item.description_clean
                         matched.source_tags = list(
@@ -684,6 +695,14 @@ class SqlJobRepository:
                         matched.seen_sources = list(
                             merge_seen_sources(matched.seen_sources, item.seen_sources)
                         )
+                        if item.raw_metadata_json:
+                            merged_meta = dict(matched.raw_metadata_json or {})
+                            if use_incoming_ats:
+                                merged_meta.update(item.raw_metadata_json)
+                            else:
+                                for mk, mv in item.raw_metadata_json.items():
+                                    merged_meta.setdefault(mk, mv)
+                            matched.raw_metadata_json = merged_meta
                         if matched.salary_min is None and item.salary_min is not None:
                             matched.salary_min = item.salary_min
                         if matched.salary_max is None and item.salary_max is not None:
@@ -708,6 +727,11 @@ class SqlJobRepository:
                             matched.role_category = item.role_category
                         if matched.seniority == "unknown" and item.seniority != "unknown":
                             matched.seniority = item.seniority
+                        if (
+                            matched.employment_type == "unknown"
+                            and item.employment_type != "unknown"
+                        ):
+                            matched.employment_type = item.employment_type
                         matched.last_seen_at = max(matched.last_seen_at, item.fetched_at)
                         matched.updated_at = now
                         await session.flush()

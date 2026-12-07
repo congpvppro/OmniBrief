@@ -39,6 +39,11 @@ export function JobCardGrid({
         const displayTags = Array.from(
           new Set([...posting.skills, ...posting.source_tags]),
         ).slice(0, 4);
+        const uniqueSources = posting.seen_sources.filter(
+          (src, idx, list) => list.findIndex((item) => item.board === src.board) === idx,
+        );
+        const otherSources = uniqueSources.filter((src) => src.board !== posting.primary_board);
+        const seenBoardsSummary = uniqueSources.map((src) => formatBoardName(src.board)).join(", ");
 
         return (
           <article
@@ -80,7 +85,7 @@ export function JobCardGrid({
                         borderColor: "var(--accent)",
                         color: "var(--accent)",
                       }}
-                      title={`Seen across ${posting.seen_sources.length} boards`}
+                      title={`Seen across ${posting.seen_sources.length} boards (${seenBoardsSummary})`}
                     >
                       <Layers size={11} aria-hidden="true" />
                       <span>{posting.seen_sources.length} boards</span>
@@ -201,6 +206,42 @@ export function JobCardGrid({
                       {tag}
                     </span>
                   ))}
+                </div>
+              )}
+
+              {/* Multi-board attribution links */}
+              {otherSources.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  aria-label="Also seen on job boards"
+                >
+                  <span className="font-mono-tech text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    Also on:
+                  </span>
+                  {otherSources.map((src) => {
+                    const safeSourceUrl = safeExternalUrl(src.apply_url);
+                    if (!safeSourceUrl) {
+                      return null;
+                    }
+                    return (
+                      <a
+                        key={`${src.board}-${src.apply_url}`}
+                        href={safeSourceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => event.stopPropagation()}
+                        className="font-mono-tech text-[11px] px-1.5 py-0.5 rounded border no-underline hover:opacity-80"
+                        style={{
+                          backgroundColor: "var(--bg-canvas)",
+                          borderColor: "var(--border-hairline)",
+                          color: "var(--ink-secondary)",
+                        }}
+                        title={`View on ${formatBoardName(src.board)}`}
+                      >
+                        {formatBoardName(src.board)}
+                      </a>
+                    );
+                  })}
                 </div>
               )}
             </div>

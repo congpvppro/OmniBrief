@@ -22,7 +22,7 @@ from app.modules.jobs.ports import (
     UpdateJobWatchData,
     UpsertJobPostingData,
 )
-from app.modules.jobs.repository import SqlJobRepository
+from app.modules.jobs.repository import SqlJobRepository, merge_seen_sources
 from tests.conftest import InMemoryJobRepository
 
 
@@ -308,3 +308,115 @@ async def test_sql_job_repository_watch_update_and_delete_enforce_owner_scope() 
     assert "delete from job_watches" in compiled_sql[1].lower()
     assert "job_watches.owner_id" in compiled_sql[1].lower()
     assert "job_watches.id" in compiled_sql[1].lower()
+
+
+@pytest.mark.asyncio
+async def test_dedup_window_boundary_and_ats_url_preference() -> None:
+    repo = InMemoryJobRepository()
+    owner_id = uuid4()
+    now = datetime.now(UTC)
+    old_seen = now - timedelta(days=35)
+    fp = compute_dedup_fingerprint(
+        company="Scale AI",
+        title="ML Infrastructure Engineer",
+        city="Remote",
+        work_mode="remote",
+    )
+    li_url = canonicalize_job_url("https://www.linkedin.com/jobs/view/scale-1")
+    ats_url = canonicalize_job_url("https://boards.greenhouse.io/scaleai/jobs/777")
+
+    # Existing posting older than 30-day dedup_window_days should NOT merge on Stage 2.
+    await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[
+            UpsertJobPostingData(
+                primary_board="linkedin",
+                external_id="li-old",
+                apply_url=li_url,
+                canonical_url_hash=compute_canonical_url_hash(li_url),
+                dedup_fingerprint=fp,
+                title="ML Infrastructure Engineer",
+                company="Scale AI",
+                company_normalized=normalize_company_name("Scale AI"),
+                location_raw="Remote",
+                country=None,
+                city=None,
+                role_category="ai_ml",
+                work_mode="remote",
+                seniority="unknown",
+                employment_type="unknown",
+                salary_min=None,
+                salary_max=None,
+                salary_currency=None,
+                salary_interval=None,
+                salary_raw=None,
+                source_tags=("Python",),
+                labels=("ai-ml",),
+                skills=("Python",),
+                description_clean="Old LinkedIn copy",
+                seen_sources=(
+                    {"board": "linkedin", "apply_url": li_url, "seen_at": old_seen.isoformat()},
+                ),
+                raw_metadata_json={},
+                expires_at=None,
+                posted_at=old_seen,
+                fetched_at=old_seen,
+            )
+        ],
+    )
+
+    res_new = await repo.upsert_job_postings(
+        owner_id=owner_id,
+        dedup_window_days=30,
+        postings=[
+            UpsertJobPostingData(
+                primary_board="ats",
+                external_id="gh-777",
+                apply_url=ats_url,
+                canonical_url_hash=compute_canonical_url_hash(ats_url),
+                dedup_fingerprint=fp,
+                title="ML Infrastructure Engineer",
+                company="Scale AI",
+                company_normalized=normalize_company_name("Scale AI"),
+                location_raw="Remote",
+                country=None,
+                city=None,
+                role_category="ai_ml",
+                work_mode="remote",
+                seniority="senior",
+                employment_type="full_time",
+                salary_min=None,
+                salary_max=None,
+                salary_currency=None,
+                salary_interval=None,
+                salary_raw=None,
+                source_tags=("greenhouse",),
+                labels=("ai-ml", "remote"),
+                skills=("Kubernetes",),
+                description_clean="Direct ATS copy",
+                seen_sources=({"board": "ats", "apply_url": ats_url, "seen_at": now.isoformat()},),
+                raw_metadata_json={"ats_type": "greenhouse"},
+                expires_at=None,
+                posted_at=now,
+                fetched_at=now,
+            )
+        ],
+    )
+    assert res_new.inserted_count == 1
+    assert res_new.deduped_count == 0
+
+    merged_sources = merge_seen_sources(
+        [{"board": "ats", "apply_url": ats_url, "seen_at": old_seen.isoformat()}],
+        [
+            {
+                "board": "ats",
+                "apply_url": ats_url,
+                "seen_at": now.isoformat(),
+                "ats_board_url": "https://boards.greenhouse.io/scaleai",
+            }
+        ],
+    )
+    assert len(merged_sources) == 1
+    assert merged_sources[0]["seen_at"] == now.isoformat()
+    assert merged_sources[0]["ats_board_url"] == "https://boards.greenhouse.io/scaleai"
