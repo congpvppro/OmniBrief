@@ -59,10 +59,15 @@ async def test_jobs_endpoints_require_verified_actor_401() -> None:
                 ("GET", "/api/v1/jobs/boards"),
                 ("GET", "/api/v1/jobs/watches"),
                 ("POST", "/api/v1/jobs/watches"),
+                ("PATCH", "/api/v1/jobs/watches/00000000-0000-0000-0000-000000000001"),
+                ("DELETE", "/api/v1/jobs/watches/00000000-0000-0000-0000-000000000001"),
                 ("POST", "/api/v1/jobs/watches/onboarding"),
                 ("POST", "/api/v1/jobs/sync"),
                 ("GET", "/api/v1/jobs/sync/latest"),
                 ("GET", "/api/v1/jobs/postings"),
+                ("GET", "/api/v1/jobs/postings/facets"),
+                ("GET", "/api/v1/jobs/postings/00000000-0000-0000-0000-000000000001"),
+                ("PATCH", "/api/v1/jobs/postings/00000000-0000-0000-0000-000000000001/status"),
             ):
                 resp = await cli.request(method, path)
                 assert resp.status_code == 401
@@ -203,3 +208,228 @@ async def test_jobs_boards_onboarding_sync_and_postings_api_flow() -> None:
             )
             assert patch_resp.status_code == 200
             assert patch_resp.json()["status"] == "saved"
+
+
+@pytest.mark.asyncio
+async def test_jobs_postings_facets_and_multi_criteria_filtering_api() -> None:
+    now = datetime.now(UTC)
+    job_repo = InMemoryJobRepository()
+    linkedin_adapter = FakeJobSourceAdapter(
+        board_name="linkedin",
+        candidates=[
+            RawJobCandidate(
+                board="linkedin",
+                external_id="li-f1",
+                apply_url="https://vn.linkedin.com/jobs/view/facets-1",
+                title="Senior AI Engineer",
+                company="VNG Cloud",
+                location_raw="TP.HCM",
+                country="Vietnam",
+                description_raw="<p>Build LLM RAG pipelines with Python and PyTorch.</p>",
+                posted_at=now,
+                salary_raw="40 - 60 triệu",
+                source_tags=("PyTorch", "RAG"),
+            ),
+            RawJobCandidate(
+                board="linkedin",
+                external_id="li-f2",
+                apply_url="https://vn.linkedin.com/jobs/view/facets-2",
+                title="Junior Frontend Engineer",
+                company="Shopee",
+                location_raw="TP.HCM",
+                country="Vietnam",
+                description_raw="<p>Onsite React and TypeScript UI team.</p>",
+                posted_at=now,
+                native_work_mode="onsite",
+                source_tags=("React", "TypeScript"),
+            ),
+        ],
+    )
+    indeed_adapter = FakeJobSourceAdapter(
+        board_name="indeed",
+        candidates=[
+            RawJobCandidate(
+                board="indeed",
+                external_id="in-f1",
+                apply_url="https://vn.indeed.com/viewjob?jk=facets-3",
+                title="Remote Staff Backend Engineer",
+                company="Global Tech",
+                location_raw="Remote",
+                country="USA",
+                description_raw="<p>Distributed Go and PostgreSQL services.</p>",
+                posted_at=now,
+                salary_min_amount=160000,
+                salary_max_amount=190000,
+                salary_currency="USD",
+                salary_interval="yearly",
+                is_remote=True,
+                source_tags=("Go", "PostgreSQL"),
+            ),
+        ],
+    )
+
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=InMemoryEmailRepository(),
+        job_repository=job_repo,
+        job_adapters={"linkedin": linkedin_adapter, "indeed": indeed_adapter},
+        job_url_validator=_fake_url_validator,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+            create_resp = await cli.post(
+                "/api/v1/jobs/watches",
+                json={
+                    "name": "All Roles",
+                    "keywords": ["Engineer"],
+                    "enabled_boards": ["linkedin", "indeed"],
+                },
+            )
+            assert create_resp.status_code == 200
+            sync_resp = await cli.post("/api/v1/jobs/sync", json={"background": False})
+            assert sync_resp.status_code == 200
+
+            # Route ordering: /postings/facets must not be treated as {posting_id} UUID.
+            facets_resp = await cli.get("/api/v1/jobs/postings/facets")
+            assert facets_resp.status_code == 200
+            facets = facets_resp.json()
+            assert {item["value"]: item["count"] for item in facets["boards"]} == {
+                "linkedin": 2,
+                "indeed": 1,
+            }
+            assert {item["value"]: item["count"] for item in facets["role_categories"]}[
+                "ai_ml"
+            ] == 1
+            assert {item["value"]: item["count"] for item in facets["work_modes"]}["remote"] == 1
+            assert any(item["value"] == "PyTorch" for item in facets["top_skills"])
+
+            # Filter by board + role_category + salary_disclosed + skill + query + pagination.
+            filtered = await cli.get(
+                "/api/v1/jobs/postings",
+                params={
+                    "board": "linkedin",
+                    "role_category": "ai_ml",
+                    "salary_disclosed": "true",
+                    "skill": "PyTorch",
+                    "query": "RAG",
+                },
+            )
+            assert filtered.status_code == 200
+            filtered_body = filtered.json()
+            assert filtered_body["total"] == 1
+            ai_posting_id = filtered_body["postings"][0]["id"]
+
+            # Detail retrieval + status transition -> facets respect status filter.
+            detail_resp = await cli.get(f"/api/v1/jobs/postings/{ai_posting_id}")
+            assert detail_resp.status_code == 200
+            assert detail_resp.json()["title"] == "Senior AI Engineer"
+
+            status_resp = await cli.patch(
+                f"/api/v1/jobs/postings/{ai_posting_id}/status",
+                json={"status": "saved"},
+            )
+            assert status_resp.status_code == 200
+
+            saved_facets = await cli.get("/api/v1/jobs/postings/facets?status=saved")
+            assert saved_facets.status_code == 200
+            assert saved_facets.json()["role_categories"] == [{"value": "ai_ml", "count": 1}]
+
+            # Sort salary_desc and paginate offset/limit.
+            paged = await cli.get(
+                "/api/v1/jobs/postings",
+                params={"sort": "salary_desc", "limit": 1, "offset": 1},
+            )
+            assert paged.status_code == 200
+            assert paged.json()["total"] == 3
+            assert len(paged.json()["postings"]) == 1
+            assert paged.json()["offset"] == 1
+            assert paged.json()["limit"] == 1
+
+
+@pytest.mark.asyncio
+async def test_jobs_watch_patch_delete_and_ssrf_api() -> None:
+    job_repo = InMemoryJobRepository()
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=InMemoryEmailRepository(),
+        job_repository=job_repo,
+        job_adapters={},
+        job_url_validator=_fake_url_validator,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+
+            create_resp = await cli.post(
+                "/api/v1/jobs/watches",
+                json={
+                    "name": "AI & Backend",
+                    "keywords": ["AI Engineer"],
+                    "location": "Ho Chi Minh City",
+                    "country": "Vietnam",
+                    "include_remote": True,
+                    "enabled_boards": ["linkedin", "indeed"],
+                    "ats_urls": ["https://boards.greenhouse.io/anthropic"],
+                },
+            )
+            assert create_resp.status_code == 200
+            watch_id = create_resp.json()["id"]
+
+            # Reject SSRF URL on PATCH.
+            ssrf_patch = await cli.patch(
+                f"/api/v1/jobs/watches/{watch_id}",
+                json={"ats_urls": ["http://127.0.0.1:8000/internal"]},
+            )
+            assert ssrf_patch.status_code == 400
+            assert ssrf_patch.json()["code"] == "JOB_WATCH_URL_UNSAFE"
+
+            # Valid PATCH updates fields and toggles is_enabled.
+            ok_patch = await cli.patch(
+                f"/api/v1/jobs/watches/{watch_id}",
+                json={
+                    "name": "Updated AI Watch",
+                    "keywords": ["AI Engineer", "LLM Engineer"],
+                    "location": None,
+                    "include_remote": False,
+                    "is_enabled": False,
+                },
+            )
+            assert ok_patch.status_code == 200
+            patched_body = ok_patch.json()
+            assert patched_body["name"] == "Updated AI Watch"
+            assert patched_body["keywords"] == ["AI Engineer", "LLM Engineer"]
+            assert patched_body["location"] is None
+            assert patched_body["include_remote"] is False
+            assert patched_body["is_enabled"] is False
+
+            # Delete watch -> 204, then 404 on subsequent delete/patch.
+            del_resp = await cli.delete(f"/api/v1/jobs/watches/{watch_id}")
+            assert del_resp.status_code == 204
+
+            missing_patch = await cli.patch(
+                f"/api/v1/jobs/watches/{watch_id}",
+                json={"is_enabled": True},
+            )
+            assert missing_patch.status_code == 404
+            assert missing_patch.json()["code"] == "JOB_WATCH_NOT_FOUND"
+
+            missing_del = await cli.delete(f"/api/v1/jobs/watches/{watch_id}")
+            assert missing_del.status_code == 404
+            assert missing_del.json()["code"] == "JOB_WATCH_NOT_FOUND"

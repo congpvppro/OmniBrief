@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App";
@@ -204,6 +204,16 @@ describe("Phase 3 Jobs Onboarding, Scan Now, and Card Feed", () => {
             : null,
         });
       }
+      if (url.includes("/api/v1/jobs/postings/facets")) {
+        return jsonResponse({
+          role_categories: hasWatch ? [{ value: "ai_ml", count: 1 }] : [],
+          work_modes: hasWatch ? [{ value: "hybrid", count: 1 }] : [],
+          seniorities: hasWatch ? [{ value: "senior", count: 1 }] : [],
+          boards: hasWatch ? [{ value: "linkedin", count: 1 }] : [],
+          top_labels: [],
+          top_skills: [],
+        });
+      }
       if (url.includes("/api/v1/jobs/postings")) {
         return jsonResponse({
           postings: hasWatch ? [posting] : [],
@@ -240,12 +250,15 @@ describe("Phase 3 Jobs Onboarding, Scan Now, and Card Feed", () => {
     });
 
     // Scannable card feed renders with normalized salary, Work Mode, Role Category, tags, and Apply link.
-    expect(await screen.findByRole("heading", { name: /senior ai engineer/i })).toBeInTheDocument();
-    expect(screen.getByText(/vng cloud/i)).toBeInTheDocument();
-    expect(screen.getByText(/35M–55M VND\/mo/i)).toBeInTheDocument();
-    expect(screen.getByText(/^Hybrid$/)).toBeInTheDocument();
-    expect(screen.getByText(/^2 boards$/i)).toBeInTheDocument();
-    const applyLink = screen.getByRole("link", { name: /apply/i });
+    const titleHeading = await screen.findByRole("heading", { name: /senior ai engineer/i });
+    const card = titleHeading.closest("article");
+    expect(card).not.toBeNull();
+    const cardQueries = within(card as HTMLElement);
+    expect(cardQueries.getByText(/vng cloud/i)).toBeInTheDocument();
+    expect(cardQueries.getByText(/35M–55M VND\/mo/i)).toBeInTheDocument();
+    expect(cardQueries.getByText(/^Hybrid$/)).toBeInTheDocument();
+    expect(cardQueries.getByText(/^2 boards$/i)).toBeInTheDocument();
+    const applyLink = cardQueries.getByRole("link", { name: /apply/i });
     expect(applyLink).toHaveAttribute("href", "https://vn.linkedin.com/jobs/view/ai-eng-1");
     expect(applyLink).toHaveAttribute("target", "_blank");
   });
@@ -374,6 +387,16 @@ describe("Phase 3 Jobs Onboarding, Scan Now, and Card Feed", () => {
         expect(init?.method).toBe("PATCH");
         status = "saved";
         return jsonResponse(makePosting());
+      }
+      if (url.includes("/api/v1/jobs/postings/facets")) {
+        return jsonResponse({
+          role_categories: [{ value: "backend", count: 1 }],
+          work_modes: [{ value: "remote", count: 1 }],
+          seniorities: [{ value: "mid", count: 1 }],
+          boards: [{ value: "indeed", count: 1 }],
+          top_labels: [],
+          top_skills: [],
+        });
       }
       if (url.includes("/api/v1/jobs/postings")) {
         return jsonResponse({
@@ -511,6 +534,16 @@ describe("Phase 3 Jobs Onboarding, Scan Now, and Card Feed", () => {
             finished_at: "2026-12-07T06:02:00Z",
             error_summary: "ITViec returned HTTP 403",
           },
+        });
+      }
+      if (url.includes("/api/v1/jobs/postings/facets")) {
+        return jsonResponse({
+          role_categories: [{ value: "ai_ml", count: 1 }],
+          work_modes: [{ value: "hybrid", count: 1 }],
+          seniorities: [{ value: "staff_lead", count: 1 }],
+          boards: [{ value: "ats", count: 1 }],
+          top_labels: [],
+          top_skills: [],
         });
       }
       if (url.includes("/api/v1/jobs/postings")) {

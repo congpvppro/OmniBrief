@@ -13,6 +13,9 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     ColumnElement,
+    Row,
+    Select,
+    delete,
     desc,
     func,
     or_,
@@ -22,6 +25,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import InstrumentedAttribute
 
 from app.core.errors import DatabaseUnavailableError, database_error_detail
 from app.core.logging import log_event
@@ -37,6 +41,8 @@ from app.modules.jobs.domain import (
 )
 from app.modules.jobs.models import JobPostingModel, JobSyncRunModel, JobWatchModel
 from app.modules.jobs.ports import (
+    JobFacetCount,
+    JobPostingFacets,
     JobPostingFilters,
     JobPostingRecord,
     JobSyncAcquisition,
@@ -44,6 +50,7 @@ from app.modules.jobs.ports import (
     JobWatchRecord,
     NewJobWatchData,
     PersistJobPostingsResult,
+    UpdateJobWatchData,
     UpsertJobPostingData,
 )
 
@@ -242,6 +249,66 @@ class SqlJobRepository:
                 session.add(model)
                 await session.flush()
                 return _to_watch_record(model)
+
+    async def update_watch(
+        self,
+        *,
+        owner_id: UUID,
+        watch_id: UUID,
+        data: UpdateJobWatchData,
+    ) -> JobWatchRecord | None:
+        now = datetime.now(UTC)
+        values: dict[str, object] = {"updated_at": now}
+        if data.name is not None:
+            values["name"] = data.name
+        if data.keywords is not None:
+            values["keywords"] = list(data.keywords)
+        if data.clear_location:
+            values["location"] = None
+        elif data.location is not None:
+            values["location"] = data.location
+        if data.country is not None:
+            values["country"] = data.country
+        if data.include_remote is not None:
+            values["include_remote"] = data.include_remote
+        if data.enabled_boards is not None:
+            values["enabled_boards"] = list(data.enabled_boards)
+        if data.ats_urls is not None:
+            values["ats_urls"] = list(data.ats_urls)
+        if data.results_per_board is not None:
+            values["results_per_board"] = data.results_per_board
+        if data.max_age_days is not None:
+            values["max_age_days"] = data.max_age_days
+        if data.is_enabled is not None:
+            values["is_enabled"] = data.is_enabled
+
+        async with self._session_factory() as session:
+            async with session.begin():
+                stmt = (
+                    update(JobWatchModel)
+                    .where(
+                        JobWatchModel.owner_id == owner_id,
+                        JobWatchModel.id == watch_id,
+                    )
+                    .values(**values)
+                    .returning(JobWatchModel)
+                )
+                row = (await session.execute(stmt)).scalar_one_or_none()
+                return _to_watch_record(row) if row is not None else None
+
+    async def delete_watch(self, *, owner_id: UUID, watch_id: UUID) -> bool:
+        async with self._session_factory() as session:
+            async with session.begin():
+                stmt = (
+                    delete(JobWatchModel)
+                    .where(
+                        JobWatchModel.owner_id == owner_id,
+                        JobWatchModel.id == watch_id,
+                    )
+                    .returning(JobWatchModel.id)
+                )
+                deleted_id = (await session.execute(stmt)).scalar_one_or_none()
+                return deleted_id is not None
 
     async def mark_watch_scanned(
         self, *, owner_id: UUID, watch_id: UUID, scanned_at: datetime
@@ -797,6 +864,65 @@ class SqlJobRepository:
 
             rows = (await session.scalars(stmt.limit(bounded_limit).offset(bounded_offset))).all()
             return [_to_posting_record(row) for row in rows], total
+
+    async def get_job_posting_facets(
+        self,
+        *,
+        owner_id: UUID,
+        status: JobPostingStatus | None = None,
+        include_expired: bool = False,
+    ) -> JobPostingFacets:
+        conditions: list[ColumnElement[bool]] = [JobPostingModel.owner_id == owner_id]
+        if not include_expired:
+            conditions.append(JobPostingModel.is_expired.is_(False))
+        if status is not None:
+            conditions.append(JobPostingModel.status == status)
+
+        def _group_scalar_stmt(column: InstrumentedAttribute[str]) -> Select[str, int]:
+            cnt = func.count()
+            return (
+                select(column, cnt).where(*conditions).group_by(column).order_by(desc(cnt), column)
+            )
+
+        def _group_array_stmt(column: InstrumentedAttribute[list[str]]) -> Select[str, int]:
+            sub = select(func.unnest(column).label("val")).where(*conditions).subquery()
+            cnt = func.count()
+            return (
+                select(sub.c.val, cnt).group_by(sub.c.val).order_by(desc(cnt), sub.c.val).limit(25)
+            )
+
+        def _to_facet_counts(rows: Sequence[Row[str, int]]) -> tuple[JobFacetCount, ...]:
+            items: list[JobFacetCount] = []
+            for row in rows:
+                val, count = row._tuple()
+                if val and val.strip():
+                    items.append(JobFacetCount(value=val, count=int(count)))
+            return tuple(items)
+
+        async with self._session_factory() as session:
+            role_rows = (
+                await session.execute(_group_scalar_stmt(JobPostingModel.role_category))
+            ).all()
+            work_mode_rows = (
+                await session.execute(_group_scalar_stmt(JobPostingModel.work_mode))
+            ).all()
+            seniority_rows = (
+                await session.execute(_group_scalar_stmt(JobPostingModel.seniority))
+            ).all()
+            board_rows = (
+                await session.execute(_group_scalar_stmt(JobPostingModel.primary_board))
+            ).all()
+            label_rows = (await session.execute(_group_array_stmt(JobPostingModel.labels))).all()
+            skill_rows = (await session.execute(_group_array_stmt(JobPostingModel.skills))).all()
+
+        return JobPostingFacets(
+            role_categories=_to_facet_counts(role_rows),
+            work_modes=_to_facet_counts(work_mode_rows),
+            seniorities=_to_facet_counts(seniority_rows),
+            boards=_to_facet_counts(board_rows),
+            top_labels=_to_facet_counts(label_rows),
+            top_skills=_to_facet_counts(skill_rows),
+        )
 
     async def get_job_posting(self, *, owner_id: UUID, posting_id: UUID) -> JobPostingRecord | None:
         async with self._session_factory() as session:

@@ -61,6 +61,23 @@ class NewJobWatchData:
 
 
 @dataclass(frozen=True)
+class UpdateJobWatchData:
+    """Validated partial update input for an existing Job Watch."""
+
+    name: str | None = None
+    keywords: tuple[str, ...] | None = None
+    location: str | None = None
+    clear_location: bool = False
+    country: str | None = None
+    include_remote: bool | None = None
+    enabled_boards: tuple[str, ...] | None = None
+    ats_urls: tuple[str, ...] | None = None
+    results_per_board: int | None = None
+    max_age_days: int | None = None
+    is_enabled: bool | None = None
+
+
+@dataclass(frozen=True)
 class RawJobCandidate:
     """Normalized raw candidate emitted by any `JobSourceAdapter` before labeling."""
 
@@ -255,6 +272,26 @@ class JobPostingFilters:
     sort: JobPostingSort = "newest"
 
 
+@dataclass(frozen=True)
+class JobFacetCount:
+    """Single facet option and matching posting count."""
+
+    value: str
+    count: int
+
+
+@dataclass(frozen=True)
+class JobPostingFacets:
+    """Owner-scoped facet counts for Job Postings filtering."""
+
+    role_categories: tuple[JobFacetCount, ...]
+    work_modes: tuple[JobFacetCount, ...]
+    seniorities: tuple[JobFacetCount, ...]
+    boards: tuple[JobFacetCount, ...]
+    top_labels: tuple[JobFacetCount, ...]
+    top_skills: tuple[JobFacetCount, ...]
+
+
 class JobEnricher(Protocol):
     """Additive enrichment port (no-op in Phase 3; Phase 4 attaches LLM/CV matching)."""
 
@@ -276,6 +313,16 @@ class JobsRepository(Protocol):
     async def get_watch(self, *, owner_id: UUID, watch_id: UUID) -> JobWatchRecord | None: ...
 
     async def create_watch(self, *, owner_id: UUID, data: NewJobWatchData) -> JobWatchRecord: ...
+
+    async def update_watch(
+        self,
+        *,
+        owner_id: UUID,
+        watch_id: UUID,
+        data: UpdateJobWatchData,
+    ) -> JobWatchRecord | None: ...
+
+    async def delete_watch(self, *, owner_id: UUID, watch_id: UUID) -> bool: ...
 
     async def mark_watch_scanned(
         self, *, owner_id: UUID, watch_id: UUID, scanned_at: datetime
@@ -356,6 +403,14 @@ class JobsRepository(Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[JobPostingRecord], int]: ...
+
+    async def get_job_posting_facets(
+        self,
+        *,
+        owner_id: UUID,
+        status: JobPostingStatus | None = None,
+        include_expired: bool = False,
+    ) -> JobPostingFacets: ...
 
     async def get_job_posting(
         self, *, owner_id: UUID, posting_id: UUID

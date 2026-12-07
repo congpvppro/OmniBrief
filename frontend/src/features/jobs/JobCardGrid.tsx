@@ -5,6 +5,7 @@ import {
   formatPostedAge,
   formatSalary,
   ROLE_CATEGORY_LABELS,
+  safeExternalUrl,
   SENIORITY_LABELS,
   WORK_MODE_LABELS,
 } from "./utils";
@@ -12,12 +13,14 @@ import {
 interface JobCardGridProps {
   postings: JobPosting[];
   mutatingPostingId: string | null;
+  onOpenDetail: (postingId: string) => void;
   onUpdateStatus: (postingId: string, status: JobPostingStatus) => Promise<void>;
 }
 
 export function JobCardGrid({
   postings,
   mutatingPostingId,
+  onOpenDetail,
   onUpdateStatus,
 }: JobCardGridProps) {
   return (
@@ -26,10 +29,13 @@ export function JobCardGrid({
         const isMutating = mutatingPostingId === posting.id;
         const isSaved = posting.status === "saved";
         const isApplied = posting.status === "applied";
+        const isIgnored = posting.status === "ignored";
         const salaryLabel = formatSalary(posting);
         const hasSalary = posting.salary_min !== null || posting.salary_max !== null;
-        const locationLabel = posting.city ?? posting.location_raw ?? posting.country ?? "Location flexible";
+        const locationLabel =
+          posting.city ?? posting.location_raw ?? posting.country ?? "Location flexible";
         const seniorityLabel = SENIORITY_LABELS[posting.seniority];
+        const safeApplyUrl = safeExternalUrl(posting.apply_url);
         const displayTags = Array.from(
           new Set([...posting.skills, ...posting.source_tags]),
         ).slice(0, 4);
@@ -42,7 +48,8 @@ export function JobCardGrid({
         return (
           <article
             key={posting.id}
-            className="ob-card-interactive flex flex-col justify-between p-5 rounded-xl border gap-4"
+            onClick={() => onOpenDetail(posting.id)}
+            className="ob-card-interactive flex flex-col justify-between p-5 rounded-xl border gap-4 cursor-pointer"
             style={{
               backgroundColor: "var(--bg-surface)",
               borderColor: isSaved || isApplied ? "var(--accent)" : "var(--border-hairline)",
@@ -58,6 +65,18 @@ export function JobCardGrid({
                   {posting.company}
                 </span>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {posting.is_expired && (
+                    <span
+                      className="font-mono-tech text-[11px] px-1.5 py-0.5 rounded border"
+                      style={{
+                        backgroundColor: "var(--danger-soft)",
+                        borderColor: "var(--danger)",
+                        color: "var(--danger)",
+                      }}
+                    >
+                      Expired
+                    </span>
+                  )}
                   {posting.seen_sources.length > 1 && (
                     <span
                       className="inline-flex items-center gap-1 font-mono-tech text-[11px] px-1.5 py-0.5 rounded border"
@@ -83,7 +102,16 @@ export function JobCardGrid({
                 className="font-editorial text-[19px] font-medium leading-snug m-0"
                 style={{ color: "var(--ink-primary)" }}
               >
-                {posting.title}
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenDetail(posting.id);
+                  }}
+                  className="text-left bg-transparent border-0 p-0 font-inherit text-inherit cursor-pointer hover:underline"
+                >
+                  {posting.title}
+                </button>
               </h2>
 
               {/* Salary & Location */}
@@ -190,23 +218,30 @@ export function JobCardGrid({
                   <span className="font-mono-tech text-[11px]" style={{ color: "var(--ink-muted)" }}>
                     Also on:
                   </span>
-                  {otherSources.map((src) => (
-                    <a
-                      key={`${src.board}-${src.apply_url}`}
-                      href={src.apply_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-mono-tech text-[11px] px-1.5 py-0.5 rounded border no-underline hover:opacity-80"
-                      style={{
-                        backgroundColor: "var(--bg-canvas)",
-                        borderColor: "var(--border-hairline)",
-                        color: "var(--ink-secondary)",
-                      }}
-                      title={`View on ${formatBoardName(src.board)}`}
-                    >
-                      {formatBoardName(src.board)}
-                    </a>
-                  ))}
+                  {otherSources.map((src) => {
+                    const safeSourceUrl = safeExternalUrl(src.apply_url);
+                    if (!safeSourceUrl) {
+                      return null;
+                    }
+                    return (
+                      <a
+                        key={`${src.board}-${src.apply_url}`}
+                        href={safeSourceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => event.stopPropagation()}
+                        className="font-mono-tech text-[11px] px-1.5 py-0.5 rounded border no-underline hover:opacity-80"
+                        style={{
+                          backgroundColor: "var(--bg-canvas)",
+                          borderColor: "var(--border-hairline)",
+                          color: "var(--ink-secondary)",
+                        }}
+                        title={`View on ${formatBoardName(src.board)}`}
+                      >
+                        {formatBoardName(src.board)}
+                      </a>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -220,7 +255,10 @@ export function JobCardGrid({
                 <button
                   type="button"
                   disabled={isMutating}
-                  onClick={() => void onUpdateStatus(posting.id, isSaved ? "new" : "saved")}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void onUpdateStatus(posting.id, isSaved ? "new" : "saved");
+                  }}
                   className="ob-btn ob-btn-secondary min-h-[32px] px-2.5 text-[12px]"
                   style={
                     isSaved
@@ -239,8 +277,20 @@ export function JobCardGrid({
                 <button
                   type="button"
                   disabled={isMutating}
-                  onClick={() => void onUpdateStatus(posting.id, isApplied ? "new" : "applied")}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void onUpdateStatus(posting.id, isApplied ? "new" : "applied");
+                  }}
                   className="ob-btn ob-btn-secondary min-h-[32px] px-2.5 text-[12px]"
+                  style={
+                    isApplied
+                      ? {
+                          backgroundColor: "var(--accent-soft)",
+                          borderColor: "var(--accent)",
+                          color: "var(--accent)",
+                        }
+                      : undefined
+                  }
                 >
                   <Check size={13} aria-hidden="true" />
                   <span>{isApplied ? "Applied" : "Mark applied"}</span>
@@ -250,23 +300,29 @@ export function JobCardGrid({
                   type="button"
                   disabled={isMutating}
                   aria-label={`Ignore ${posting.title}`}
-                  onClick={() => void onUpdateStatus(posting.id, "ignored")}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void onUpdateStatus(posting.id, isIgnored ? "new" : "ignored");
+                  }}
                   className="ob-btn ob-btn-secondary min-h-[32px] px-2 text-[12px]"
-                  title="Ignore"
+                  title={isIgnored ? "Restore to New" : "Ignore"}
                 >
                   <EyeOff size={13} aria-hidden="true" />
                 </button>
               </div>
 
-              <a
-                href={posting.apply_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="ob-btn ob-btn-primary min-h-[32px] px-3 text-[12px] no-underline"
-              >
-                <span>Apply</span>
-                <ExternalLink size={12} aria-hidden="true" />
-              </a>
+              {safeApplyUrl && (
+                <a
+                  href={safeApplyUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(event) => event.stopPropagation()}
+                  className="ob-btn ob-btn-primary min-h-[32px] px-3 text-[12px] no-underline"
+                >
+                  <span>Apply</span>
+                  <ExternalLink size={12} aria-hidden="true" />
+                </a>
+              )}
             </div>
           </article>
         );

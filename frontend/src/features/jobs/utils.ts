@@ -115,3 +115,26 @@ export function formatPostedAge(isoTimestamp: string | null): string {
 export function formatBoardName(board: string): string {
   return BOARD_LABELS[board] ?? board;
 }
+
+export function safeExternalUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatDateLabel(isoTimestamp: string | null): string | null {
+  if (!isoTimestamp) {
+    return null;
+  }
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  return parsed.toISOString().slice(0, 10);
+}

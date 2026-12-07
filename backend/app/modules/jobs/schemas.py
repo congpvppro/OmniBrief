@@ -21,7 +21,13 @@ from app.modules.jobs.domain import (
     StarterAtsPreset,
     WorkMode,
 )
-from app.modules.jobs.ports import JobPostingRecord, JobSyncRunRecord, JobWatchRecord
+from app.modules.jobs.ports import (
+    JobFacetCount,
+    JobPostingFacets,
+    JobPostingRecord,
+    JobSyncRunRecord,
+    JobWatchRecord,
+)
 from app.modules.jobs.service import JobsBoardsMetadata
 
 
@@ -112,6 +118,21 @@ class CreateJobWatchRequest(BaseModel):
     results_per_board: int = Field(default=25, ge=1, le=100)
     max_age_days: int = Field(default=21, ge=1, le=365)
     is_enabled: bool = True
+
+
+class UpdateJobWatchRequest(BaseModel):
+    """Partial update payload for `PATCH /api/v1/jobs/watches/{watch_id}`."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    keywords: list[str] | None = Field(default=None, max_length=15)
+    location: str | None = Field(default=None, max_length=120)
+    country: str | None = Field(default=None, min_length=1, max_length=64)
+    include_remote: bool | None = None
+    enabled_boards: list[str] | None = None
+    ats_urls: list[str] | None = Field(default=None, max_length=50)
+    results_per_board: int | None = Field(default=None, ge=1, le=100)
+    max_age_days: int | None = Field(default=None, ge=1, le=365)
+    is_enabled: bool | None = None
 
 
 def _default_work_modes() -> list[WorkMode]:
@@ -312,6 +333,41 @@ class JobPostingListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class JobFacetCountResponse(BaseModel):
+    """Single facet value and matching posting count."""
+
+    value: str
+    count: int
+
+    @classmethod
+    def from_record(cls, record: JobFacetCount) -> JobFacetCountResponse:
+        return cls(value=record.value, count=record.count)
+
+
+class JobPostingFacetsResponse(BaseModel):
+    """Owner-scoped facet counts response for `GET /api/v1/jobs/postings/facets`."""
+
+    role_categories: list[JobFacetCountResponse]
+    work_modes: list[JobFacetCountResponse]
+    seniorities: list[JobFacetCountResponse]
+    boards: list[JobFacetCountResponse]
+    top_labels: list[JobFacetCountResponse]
+    top_skills: list[JobFacetCountResponse]
+
+    @classmethod
+    def from_record(cls, record: JobPostingFacets) -> JobPostingFacetsResponse:
+        return cls(
+            role_categories=[
+                JobFacetCountResponse.from_record(item) for item in record.role_categories
+            ],
+            work_modes=[JobFacetCountResponse.from_record(item) for item in record.work_modes],
+            seniorities=[JobFacetCountResponse.from_record(item) for item in record.seniorities],
+            boards=[JobFacetCountResponse.from_record(item) for item in record.boards],
+            top_labels=[JobFacetCountResponse.from_record(item) for item in record.top_labels],
+            top_skills=[JobFacetCountResponse.from_record(item) for item in record.top_skills],
+        )
 
 
 class UpdateJobPostingStatusRequest(BaseModel):

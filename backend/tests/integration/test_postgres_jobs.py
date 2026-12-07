@@ -159,6 +159,22 @@ async def test_jobs_migrations_partial_index_onboarding_and_postings_postgres() 
             assert postings_data["total"] == 1
             assert len(postings_data["postings"][0]["seen_sources"]) == 2
 
+            facets_resp = await cli.get("/api/v1/jobs/postings/facets")
+            assert facets_resp.status_code == 200
+            facets_data = facets_resp.json()
+            assert facets_data["role_categories"] == [{"value": "ai_ml", "count": 1}]
+            assert any(item["value"] == "PyTorch" for item in facets_data["top_skills"])
+
+            watch_id = body["watches"][0]["id"]
+            patch_watch = await cli.patch(
+                f"/api/v1/jobs/watches/{watch_id}",
+                json={"is_enabled": False},
+            )
+            assert patch_watch.status_code == 200
+            assert patch_watch.json()["is_enabled"] is False
+            del_watch = await cli.delete(f"/api/v1/jobs/watches/{watch_id}")
+            assert del_watch.status_code == 204
+
             # Verify partial unique index enforces at most one running job_sync_run per owner.
             db_manager = app.state.container.db_manager
             assert db_manager is not None
