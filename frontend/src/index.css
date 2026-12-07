@@ -3,22 +3,22 @@
 :root,
 html[data-theme="dark"] {
   color-scheme: dark;
-  --bg-canvas: #09090b;
-  --bg-rail: #0d0d10;
-  --bg-surface: #111114;
-  --bg-elevated: #18181b;
-  --bg-hover: rgba(255, 255, 255, 0.04);
-  --border-hairline: #27272a;
-  --border-strong: #3f3f46;
-  --ink-primary: #f4f4f5;
-  --ink-secondary: #d4d4d8;
-  --ink-muted: #a1a1aa;
-  --accent: #20b8cd;
-  --accent-hover: #33c6da;
-  --accent-soft: rgba(32, 184, 205, 0.12);
-  --accent-ink: #09090b;
-  --danger: #f87171;
-  --danger-soft: rgba(248, 113, 113, 0.12);
+  --bg-canvas: #121210;
+  --bg-rail: #171714;
+  --bg-surface: #1c1b18;
+  --bg-elevated: #24231f;
+  --bg-hover: rgba(243, 241, 234, 0.045);
+  --border-hairline: rgba(243, 241, 234, 0.1);
+  --border-strong: rgba(243, 241, 234, 0.18);
+  --ink-primary: #f3f1ea;
+  --ink-secondary: #cbc7bc;
+  --ink-muted: #938f84;
+  --accent: #2cb5be;
+  --accent-hover: #3dc7d0;
+  --accent-soft: rgba(44, 181, 190, 0.13);
+  --accent-ink: #0d1414;
+  --danger: #e56b5d;
+  --danger-soft: rgba(229, 107, 93, 0.13);
 
   --r-sm: 6px;
   --r-md: 8px;
@@ -31,22 +31,22 @@ html[data-theme="dark"] {
 
 html[data-theme="light"] {
   color-scheme: light;
-  --bg-canvas: #fafafa;
-  --bg-rail: #f4f4f5;
+  --bg-canvas: #fcfcf4;
+  --bg-rail: #f3f0ec;
   --bg-surface: #ffffff;
-  --bg-elevated: #f4f4f5;
-  --bg-hover: rgba(9, 9, 11, 0.04);
-  --border-hairline: #e4e4e7;
-  --border-strong: #d4d4d8;
-  --ink-primary: #09090b;
-  --ink-secondary: #27272a;
-  --ink-muted: #52525b;
-  --accent: #0e8fa1;
-  --accent-hover: #0b7a8a;
-  --accent-soft: rgba(14, 143, 161, 0.1);
+  --bg-elevated: #f6f4ef;
+  --bg-hover: rgba(39, 26, 0, 0.04);
+  --border-hairline: rgba(39, 26, 0, 0.11);
+  --border-strong: rgba(39, 26, 0, 0.2);
+  --ink-primary: #27251e;
+  --ink-secondary: #48443a;
+  --ink-muted: #706b5f;
+  --accent: #016a71;
+  --accent-hover: #01565c;
+  --accent-soft: rgba(1, 106, 113, 0.09);
   --accent-ink: #ffffff;
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.08);
+  --danger: #c23b2b;
+  --danger-soft: rgba(194, 59, 43, 0.09);
 }
 
 * {
@@ -67,6 +67,11 @@ body,
     "Segoe UI",
     sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+.font-editorial {
+  font-family: "Newsreader", Georgia, serif;
+  font-optical-sizing: auto;
 }
 
 .font-mono-tech {
@@ -160,12 +165,31 @@ body,
   border-color: var(--border-strong);
 }
 
+.ob-card-interactive {
+  transition:
+    background-color var(--m-out) var(--ease),
+    border-color var(--m-out) var(--ease),
+    box-shadow var(--m-out) var(--ease),
+    transform var(--m-in) var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ob-card-interactive:hover {
+    transform: translateY(-1px);
+    border-color: var(--border-strong);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+    transition-duration: var(--m-in);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .ob-btn {
-    transition-property: background-color, border-color, color;
+  .ob-btn,
+  .ob-card-interactive {
+    transition-property: background-color, border-color, color, box-shadow;
   }
   .ob-btn:not(:disabled):hover,
-  .ob-btn:not(:disabled):active {
+  .ob-btn:not(:disabled):active,
+  .ob-card-interactive:hover {
     transform: none;
   }
 }

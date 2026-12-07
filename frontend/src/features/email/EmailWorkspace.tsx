@@ -276,9 +276,9 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
         >
           <div>
             <div className="flex items-center gap-3">
-              <h1 className="text-[20px] font-semibold tracking-tight m-0">Emails</h1>
+              <h1 className="font-editorial text-[26px] font-medium tracking-tight m-0">Emails</h1>
               <span
-                className="font-mono-tech text-[13px] px-2.5 py-0.5 rounded-md border"
+                className="font-mono-tech text-[12px] px-2.5 py-0.5 rounded-md border"
                 style={{
                   backgroundColor: badge.bg,
                   borderColor: badge.border,
@@ -694,13 +694,13 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             </>
           ) : (isConnected || isNeedsReauth) && emails.length === 0 && (hasAnyEmails || hasActiveFilters) ? (
             <div
-              className="max-w-md w-full p-6 rounded-lg border space-y-3"
+              className="max-w-md w-full p-6 rounded-xl border space-y-3"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-hairline)",
               }}
             >
-              <h2 className="text-[17px] font-semibold m-0">
+              <h2 className="font-editorial text-[20px] font-medium m-0">
                 {searchQuery.trim().length > 0 || activeTopic !== null
                   ? "No matching emails"
                   : activeTab === "done"
@@ -728,7 +728,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             </div>
           ) : isConnected ? (
             <div
-              className="max-w-lg w-full p-6 rounded-lg border space-y-4"
+              className="max-w-lg w-full p-6 rounded-xl border space-y-4"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-hairline)",
@@ -736,7 +736,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             >
               <div className="flex items-center gap-2.5">
                 <CheckCircle2 size={18} aria-hidden="true" style={{ color: "var(--accent)" }} />
-                <h2 className="text-[17px] font-semibold m-0">Read-only Gmail access active</h2>
+                <h2 className="font-editorial text-[21px] font-medium m-0">Read-only Gmail access active</h2>
               </div>
               <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-secondary)" }}>
                 Connected to{" "}
@@ -763,7 +763,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             </div>
           ) : isNeedsReauth ? (
             <div
-              className="max-w-lg w-full p-6 rounded-lg border space-y-3"
+              className="max-w-lg w-full p-6 rounded-xl border space-y-3"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-hairline)",
@@ -771,7 +771,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             >
               <div className="flex items-center gap-2.5">
                 <Mail size={18} aria-hidden="true" style={{ color: "var(--accent)" }} />
-                <h2 className="text-[17px] font-semibold m-0">Local email history preserved</h2>
+                <h2 className="font-editorial text-[21px] font-medium m-0">Local email history preserved</h2>
               </div>
               <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-secondary)" }}>
                 Background Gmail sync is paused until you re-authorize read-only access for{" "}
@@ -784,7 +784,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             </div>
           ) : (
             <div
-              className="max-w-lg w-full p-6 rounded-lg border space-y-4"
+              className="max-w-lg w-full p-6 rounded-xl border space-y-4"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-hairline)",
@@ -792,7 +792,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             >
               <div className="flex items-center gap-2.5">
                 <Mail size={18} aria-hidden="true" style={{ color: "var(--accent)" }} />
-                <h2 className="text-[17px] font-semibold m-0">Connect your Gmail inbox</h2>
+                <h2 className="font-editorial text-[21px] font-medium m-0">Connect your Gmail inbox</h2>
               </div>
               <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-secondary)" }}>
                 Authorize OmniBrief with strictly read-only{" "}

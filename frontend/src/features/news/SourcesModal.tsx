@@ -286,7 +286,7 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: "rgba(9, 9, 11, 0.72)" }}
+      style={{ backgroundColor: "rgba(18, 18, 16, 0.72)" }}
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -297,7 +297,7 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="sources-dialog-title"
-        className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-lg border overflow-hidden"
+        className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-xl border overflow-hidden"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-hairline)",
@@ -309,7 +309,7 @@ export function SourcesModal({ isOpen, onClose }: SourcesModalProps) {
           style={{ borderColor: "var(--border-hairline)" }}
         >
           <div>
-            <h2 id="sources-dialog-title" className="text-[18px] font-semibold m-0">
+            <h2 id="sources-dialog-title" className="font-editorial text-[22px] font-medium m-0">
               Sources
             </h2>
             <p className="font-mono-tech text-[13px] mt-1 mb-0" style={{ color: "var(--ink-muted)" }}>

@@ -90,7 +90,7 @@ export function EmailReaderPane({
       {active === null ? (
         <div className="flex-1 flex items-center justify-center">
           <div className="max-w-[42ch] space-y-2">
-            <h2 className="text-[16px] font-medium m-0">Nothing selected</h2>
+            <h2 className="font-editorial text-[19px] font-medium m-0">Nothing selected</h2>
             <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
               Select an email or press j / ↓ to inspect its sanitized plain-text email body.
             </p>
@@ -112,7 +112,7 @@ export function EmailReaderPane({
               <span>{formatUtcTimestamp(active.received_at)}</span>
             </div>
 
-            <h2 className="text-[19px] font-semibold leading-snug m-0">
+            <h2 className="font-editorial text-[23px] font-medium leading-snug m-0">
               {active.subject || "(No subject)"}
             </h2>
 

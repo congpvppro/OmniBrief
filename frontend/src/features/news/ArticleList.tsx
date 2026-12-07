@@ -55,7 +55,7 @@ export function ArticleList({
               aria-pressed={isSelected}
               onClick={() => onSelectArticle(article.id)}
               onKeyDown={(event) => handleKeyNavigation(event, index)}
-              className="w-full text-left p-4 rounded-lg border transition-colors cursor-pointer"
+              className="ob-card-interactive w-full text-left p-4 rounded-xl border cursor-pointer"
               style={{
                 backgroundColor: isSelected ? "var(--bg-elevated)" : "var(--bg-surface)",
                 borderColor: isSelected ? "var(--accent)" : "var(--border-hairline)",
@@ -101,7 +101,7 @@ export function ArticleList({
               </div>
 
               <h2
-                className="text-[16px] font-semibold leading-snug m-0"
+                className="font-editorial text-[19px] font-medium leading-snug m-0"
                 style={{ color: "var(--ink-primary)" }}
               >
                 {article.title}

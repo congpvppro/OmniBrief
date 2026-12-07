@@ -38,7 +38,7 @@ export function LoginView({
             className="inline-block w-2.5 h-2.5 rounded-xs"
             style={{ backgroundColor: "var(--accent)" }}
           />
-          <span className="text-[15px] font-semibold tracking-tight">OmniBrief</span>
+          <span className="font-editorial text-[18px] font-medium tracking-tight">OmniBrief</span>
         </div>
 
         <ThemeToggleButton theme={theme} onToggle={onToggleTheme} />
@@ -47,20 +47,21 @@ export function LoginView({
       <main className="w-full max-w-sm mx-auto my-12">
         <section
           aria-labelledby="owner-login-heading"
-          className="p-6 rounded-lg border"
+          className="p-7 rounded-xl border"
           style={{
             backgroundColor: "var(--bg-surface)",
             borderColor: "var(--border-hairline)",
           }}
         >
-          <p className="font-mono-tech text-[13px] font-medium mb-2" style={{ color: "var(--accent)" }}>
+          <p className="font-mono-tech text-[12px] font-medium mb-2" style={{ color: "var(--accent)" }}>
             Self-hosted workspace
           </p>
-          <h1 id="owner-login-heading" className="text-[22px] font-semibold tracking-tight m-0">
+          <h1 id="owner-login-heading" className="font-editorial text-[28px] font-medium tracking-tight m-0">
             Owner Sign In
           </h1>
-          <p className="text-[14px] leading-relaxed mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
-            Authenticate with your configured owner credentials to open your AI News workspace.
+          <p className="text-[14px] leading-relaxed mt-2 mb-6" style={{ color: "var(--ink-muted)" }}>
+            Authenticate with your configured owner credentials to open your personal intelligence
+            workspace.
           </p>
 
           <form onSubmit={handleSubmit} className="space-y-4">
