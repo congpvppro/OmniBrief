@@ -8,6 +8,7 @@ import pytest
 from app.infrastructure.http_safety import (
     UnsafeOutboundUrlError,
     safe_http_get,
+    safe_http_request,
     validate_outbound_url,
 )
 
@@ -123,3 +124,23 @@ async def test_safe_http_get_follows_safe_public_redirect() -> None:
         )
     assert resp.status_code == 200
     assert resp.text == "<rss/>"
+
+
+@pytest.mark.asyncio
+async def test_safe_http_request_post_rejects_ssrf_redirect() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://public.example.com/api":
+            return httpx.Response(307, headers={"Location": "http://127.0.0.1:8080/internal"})
+        raise AssertionError(f"Unsafe redirect target should never be requested: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        with pytest.raises(UnsafeOutboundUrlError):
+            await safe_http_request(
+                client,
+                "POST",
+                "https://public.example.com/api",
+                timeout_seconds=5.0,
+                headers={"User-Agent": "OmniBrief-Test"},
+                json_body={"query": "ai"},
+                host_resolver=_public_dns,
+            )

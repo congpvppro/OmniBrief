@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from urllib.parse import urljoin
 
 import httpx
 
@@ -13,7 +12,7 @@ from app.infrastructure.http_safety import (
     RETRYABLE_STATUS_CODES,
     HostResolver,
     UnsafeOutboundUrlError,
-    safe_http_get,
+    safe_http_request,
     sleep_backoff,
     validate_outbound_url,
 )
@@ -31,49 +30,6 @@ class JobBoardHttpError(Exception):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
-
-
-async def safe_http_request(
-    client: httpx.AsyncClient,
-    method: str,
-    url: str,
-    *,
-    timeout_seconds: float,
-    headers: dict[str, str],
-    json_body: object | None = None,
-    host_resolver: HostResolver | None = None,
-    max_redirects: int = 5,
-) -> httpx.Response:
-    """Perform SSRF-validated HTTP GET/POST checking initial URL and every redirect hop."""
-    if method.upper() == "GET" and json_body is None:
-        return await safe_http_get(
-            client,
-            url,
-            timeout_seconds=timeout_seconds,
-            headers=headers,
-            host_resolver=host_resolver,
-            max_redirects=max_redirects,
-        )
-
-    current_url = await validate_outbound_url(url, host_resolver=host_resolver)
-    for _ in range(max_redirects + 1):
-        response = await client.request(
-            method.upper(),
-            current_url,
-            timeout=timeout_seconds,
-            follow_redirects=False,
-            headers=headers,
-            json=json_body,
-        )
-        if response.is_redirect:
-            location = response.headers.get("location")
-            if not location:
-                return response
-            next_url = urljoin(current_url, location)
-            current_url = await validate_outbound_url(next_url, host_resolver=host_resolver)
-            continue
-        return response
-    raise UnsafeOutboundUrlError("Too many HTTP redirects on outbound request.")
 
 
 async def http_request_with_retries(

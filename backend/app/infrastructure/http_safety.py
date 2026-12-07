@@ -115,6 +115,48 @@ def _parse_legacy_ipv4_literal(host: str) -> str | None:
     return socket.inet_ntoa(packed)
 
 
+async def safe_http_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    timeout_seconds: float,
+    headers: dict[str, str],
+    json_body: object | None = None,
+    host_resolver: HostResolver | None = None,
+    max_redirects: int = 5,
+) -> httpx.Response:
+    """Perform SSRF-validated HTTP request checking initial target and every redirect hop."""
+    current_url = await validate_outbound_url(url, host_resolver=host_resolver)
+    upper_method = method.upper()
+    for _ in range(max_redirects + 1):
+        if upper_method == "GET" and json_body is None:
+            response = await client.get(
+                current_url,
+                timeout=timeout_seconds,
+                follow_redirects=False,
+                headers=headers,
+            )
+        else:
+            response = await client.request(
+                upper_method,
+                current_url,
+                timeout=timeout_seconds,
+                follow_redirects=False,
+                headers=headers,
+                json=json_body,
+            )
+        if response.is_redirect:
+            location = response.headers.get("location")
+            if not location:
+                return response
+            next_url = urljoin(current_url, location)
+            current_url = await validate_outbound_url(next_url, host_resolver=host_resolver)
+            continue
+        return response
+    raise UnsafeOutboundUrlError("Too many HTTP redirects on outbound request.")
+
+
 async def safe_http_get(
     client: httpx.AsyncClient,
     url: str,
@@ -125,23 +167,15 @@ async def safe_http_get(
     max_redirects: int = 5,
 ) -> httpx.Response:
     """Perform HTTP GET while validating the initial target and every redirect hop against SSRF."""
-    current_url = await validate_outbound_url(url, host_resolver=host_resolver)
-    for _ in range(max_redirects + 1):
-        response = await client.get(
-            current_url,
-            timeout=timeout_seconds,
-            follow_redirects=False,
-            headers=headers,
-        )
-        if response.is_redirect:
-            location = response.headers.get("location")
-            if not location:
-                return response
-            next_url = urljoin(current_url, location)
-            current_url = await validate_outbound_url(next_url, host_resolver=host_resolver)
-            continue
-        return response
-    raise UnsafeOutboundUrlError("Too many HTTP redirects on outbound request.")
+    return await safe_http_request(
+        client,
+        "GET",
+        url,
+        timeout_seconds=timeout_seconds,
+        headers=headers,
+        host_resolver=host_resolver,
+        max_redirects=max_redirects,
+    )
 
 
 async def sleep_backoff(attempt: int, retry_after: str | None) -> None:

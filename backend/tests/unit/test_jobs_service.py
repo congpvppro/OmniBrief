@@ -370,7 +370,9 @@ async def test_jobs_service_three_track_dedup_prefers_ats_apply_url_and_isolates
         "inserted": 0,
         "updated": 0,
         "deduped": 0,
-        "error": "itviec adapter error (RuntimeError): Cloudflare 403 block",
+        "watches_count": 1,
+        "error": "RuntimeError during board scan",
+        "errors": ["RuntimeError during board scan"],
     }
     ats_result = sync_res.run.board_results_json["ats"]
     assert isinstance(ats_result, dict)
@@ -857,3 +859,398 @@ async def test_jobs_service_ignored_age_fallback_cross_source_ats_pruning_and_de
         await service.delete_posting(actor=other, posting_id=merged_id)
     with pytest.raises(JobPostingNotFoundError):
         await service.delete_posting(actor=actor, posting_id=merged_id)
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_onboarding_multi_city_and_explicit_work_modes() -> None:
+    repo = InMemoryJobRepository()
+    seen_locations: list[tuple[str | None, bool]] = []
+
+    class _RecordingLinkedInAdapter:
+        board_name = "linkedin"
+
+        async def fetch(self, *, watch: object, results_limit: int) -> BoardFetchResult:
+            from app.modules.jobs.ports import JobWatchRecord
+
+            _ = results_limit
+            assert isinstance(watch, JobWatchRecord)
+            seen_locations.append((watch.location, watch.include_remote))
+            return BoardFetchResult(
+                board="linkedin",
+                candidates=(
+                    RawJobCandidate(
+                        board="linkedin",
+                        external_id=f"li-{len(seen_locations)}",
+                        apply_url=f"https://vn.linkedin.com/jobs/view/city-{len(seen_locations)}",
+                        title=f"AI Engineer {len(seen_locations)}",
+                        company="Acme",
+                        location_raw=watch.location or "Vietnam",
+                        posted_at=datetime.now(UTC),
+                    ),
+                ),
+            )
+
+    service = JobsService(
+        repository=repo,
+        adapters={"linkedin": _RecordingLinkedInAdapter()},
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+
+    # 1. Explicit non-remote work_modes with empty cities must NOT force include_remote=True.
+    watches_onsite, _ = await service.onboard_watches(
+        actor=actor,
+        roles=["ai_ml"],
+        work_modes=["hybrid", "onsite"],
+        cities=[],
+        include_starter_ats=False,
+        background=False,
+    )
+    assert len(watches_onsite) == 1
+    assert watches_onsite[0].include_remote is False
+    assert watches_onsite[0].location is None
+
+    # 2. Both work_modes and cities empty defaults include_remote=True.
+    watches_empty, _ = await service.onboard_watches(
+        actor=actor,
+        roles=["backend"],
+        work_modes=[],
+        cities=[],
+        include_starter_ats=False,
+        background=False,
+    )
+    assert len(watches_empty) == 1
+    assert watches_empty[0].include_remote is True
+    assert watches_empty[0].location == "Remote"
+
+    # 3. Multiple cities + Global Remote creates one watch per distinct city and scans all together.
+    seen_locations.clear()
+    watches_multi, sync_multi = await service.onboard_watches(
+        actor=actor,
+        roles=["ai_ml", "backend"],
+        work_modes=["onsite"],
+        cities=["Ho Chi Minh City", "Ha Noi", "ho chi minh city", "Global Remote"],
+        include_starter_ats=True,
+        background=False,
+    )
+    assert len(watches_multi) == 3
+    assert [(w.location, w.include_remote) for w in watches_multi] == [
+        ("Ho Chi Minh City", False),
+        ("Ha Noi", False),
+        ("Remote", True),
+    ]
+    assert len(watches_multi[0].ats_urls) >= 3
+    assert sync_multi.run.trigger_type == "onboarding"
+    assert sync_multi.run.boards_total == 3
+    assert sync_multi.run.boards_completed == 3
+    assert sync_multi.run.fetched_count == 3
+    assert seen_locations == [
+        ("Ho Chi Minh City", False),
+        ("Ha Noi", False),
+        ("Remote", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_aggregates_board_results_across_multiple_watches() -> None:
+    from app.modules.jobs.adapters.common import JobBoardHttpError
+    from app.modules.jobs.ports import JobWatchRecord
+
+    repo = InMemoryJobRepository()
+    now = datetime.now(UTC)
+
+    class _MultiWatchLinkedInAdapter:
+        board_name = "linkedin"
+
+        async def fetch(self, *, watch: object, results_limit: int) -> BoardFetchResult:
+            _ = results_limit
+            assert isinstance(watch, JobWatchRecord)
+            if watch.location == "Ha Noi":
+                raise JobBoardHttpError("Job Board returned HTTP 429.", status_code=429)
+            return BoardFetchResult(
+                board="linkedin",
+                candidates=(
+                    RawJobCandidate(
+                        board="linkedin",
+                        external_id="li-hcmc-1",
+                        apply_url="https://vn.linkedin.com/jobs/view/hcmc-1",
+                        title="AI Engineer",
+                        company="Alpha",
+                        location_raw="Ho Chi Minh City",
+                        posted_at=now,
+                    ),
+                    RawJobCandidate(
+                        board="linkedin",
+                        external_id="li-hcmc-2",
+                        apply_url="https://vn.linkedin.com/jobs/view/hcmc-2",
+                        title="Backend Engineer",
+                        company="Beta",
+                        location_raw="Ho Chi Minh City",
+                        posted_at=now,
+                    ),
+                ),
+            )
+
+    class _MultiWatchIndeedAdapter:
+        board_name = "indeed"
+
+        async def fetch(self, *, watch: object, results_limit: int) -> BoardFetchResult:
+            _ = results_limit
+            assert isinstance(watch, JobWatchRecord)
+            slug = "hn" if watch.location == "Ha Noi" else "hcmc"
+            return BoardFetchResult(
+                board="indeed",
+                candidates=(
+                    RawJobCandidate(
+                        board="indeed",
+                        external_id=f"in-{slug}",
+                        apply_url=f"https://vn.indeed.com/viewjob?jk={slug}",
+                        title=f"Data Engineer ({slug})",
+                        company=f"Gamma {slug}",
+                        location_raw=watch.location or "Vietnam",
+                        posted_at=now,
+                    ),
+                ),
+            )
+
+    service = JobsService(
+        repository=repo,
+        adapters={
+            "linkedin": _MultiWatchLinkedInAdapter(),
+            "indeed": _MultiWatchIndeedAdapter(),
+        },
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+    await service.create_watch(
+        actor=actor,
+        name="HCMC Watch",
+        keywords=["Engineer"],
+        location="Ho Chi Minh City",
+        enabled_boards=["linkedin", "indeed"],
+    )
+    await service.create_watch(
+        actor=actor,
+        name="Hanoi Watch",
+        keywords=["Engineer"],
+        location="Ha Noi",
+        enabled_boards=["linkedin", "indeed"],
+    )
+
+    sync_res = await service.trigger_sync(actor=actor, background=False)
+    assert sync_res.run.status == "partial"
+    assert sync_res.run.boards_total == 4
+    assert sync_res.run.boards_completed == 3
+    assert sync_res.run.fetched_count == 4
+    assert sync_res.run.inserted_count == 4
+
+    li_entry = sync_res.run.board_results_json["linkedin"]
+    assert isinstance(li_entry, dict)
+    assert li_entry["status"] == "partial"
+    assert li_entry["fetched"] == 2
+    assert li_entry["inserted"] == 2
+    assert li_entry["watches_count"] == 2
+    assert li_entry["error"] == "Job Board returned HTTP 429."
+    assert li_entry["errors"] == ["Job Board returned HTTP 429."]
+
+    in_entry = sync_res.run.board_results_json["indeed"]
+    assert isinstance(in_entry, dict)
+    assert in_entry["status"] == "completed"
+    assert in_entry["fetched"] == 2
+    assert in_entry["inserted"] == 2
+    assert in_entry["watches_count"] == 2
+    assert in_entry["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_watch_scoped_sync_does_not_overprune_longer_watch_postings() -> None:
+    from dataclasses import replace
+
+    repo = InMemoryJobRepository()
+    now = datetime.now(UTC)
+
+    linkedin = FakeJobSourceAdapter(
+        board_name="linkedin",
+        candidates=[
+            RawJobCandidate(
+                board="linkedin",
+                external_id="li-10d",
+                apply_url="https://vn.linkedin.com/jobs/view/undated-10d",
+                title="10-Day Undated Role",
+                company="LongWindow Co",
+                posted_at=None,
+            ),
+        ],
+    )
+    indeed = FakeJobSourceAdapter(board_name="indeed", candidates=[])
+
+    service = JobsService(
+        repository=repo,
+        adapters={"linkedin": linkedin, "indeed": indeed},
+        sync_config=JobsSyncConfig(max_age_days=21, dedup_window_days=30),
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+
+    long_watch = await service.create_watch(
+        actor=actor,
+        name="Long 21d Watch",
+        keywords=["Engineer"],
+        enabled_boards=["linkedin"],
+        max_age_days=21,
+    )
+    short_watch = await service.create_watch(
+        actor=actor,
+        name="Short 3d Watch",
+        keywords=["Engineer"],
+        enabled_boards=["indeed"],
+        max_age_days=3,
+    )
+
+    await service.trigger_sync(actor=actor, watch_id=long_watch.id, background=False)
+    items, total = await service.list_postings(actor=actor)
+    assert total == 1
+    repo.postings[items[0].id] = replace(
+        repo.postings[items[0].id],
+        first_seen_at=now - timedelta(days=10),
+    )
+
+    # Scoped single-watch scan on 3-day watch MUST NOT prune 10-day undated posting from 21d watch.
+    scoped_res = await service.trigger_sync(actor=actor, watch_id=short_watch.id, background=False)
+    assert scoped_res.run.pruned_count == 0
+    _, total_after_scoped = await service.list_postings(actor=actor)
+    assert total_after_scoped == 1
+
+    # Full scan across both watches MUST ALSO preserve 10-day posting from 21d watch.
+    full_res = await service.trigger_sync(actor=actor, background=False)
+    assert full_res.run.pruned_count == 0
+    _, total_after_full = await service.list_postings(actor=actor)
+    assert total_after_full == 1
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_sanitizes_unknown_board_and_sync_exceptions() -> None:
+    import httpx
+
+    from app.modules.jobs.ports import PruneExpiredPostingsResult
+
+    repo = InMemoryJobRepository()
+
+    class _RaisingAdapter:
+        def __init__(self, board_name: str, exc: Exception) -> None:
+            self.board_name = board_name
+            self._exc = exc
+
+        async def fetch(self, *, watch: object, results_limit: int) -> BoardFetchResult:
+            _ = (watch, results_limit)
+            raise self._exc
+
+    req = httpx.Request("GET", "https://vietnamworks.com/api")
+    http_status_exc = httpx.HTTPStatusError(
+        "secret internal response body",
+        request=req,
+        response=httpx.Response(503, request=req),
+    )
+
+    service = JobsService(
+        repository=repo,
+        adapters={
+            "linkedin": _RaisingAdapter(
+                "linkedin",
+                RuntimeError("SELECT * FROM users WHERE token='pg_secret_123'"),
+            ),
+            "indeed": _RaisingAdapter("indeed", TimeoutError("internal socket fd=19")),
+            "topdev": _RaisingAdapter(
+                "topdev",
+                UnsafeOutboundUrlError("Outbound URL resolves to a non-public IP address."),
+            ),
+            "vietnamworks": _RaisingAdapter("vietnamworks", http_status_exc),
+        },
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+    await service.create_watch(
+        actor=actor,
+        name="Sanitize Watch",
+        keywords=["AI"],
+        enabled_boards=["linkedin", "indeed", "topdev", "vietnamworks"],
+    )
+
+    res = await service.trigger_sync(actor=actor, background=False)
+    assert res.run.status == "failed"
+    assert res.run.error_summary is not None
+    assert "pg_secret_123" not in res.run.error_summary
+    assert "SELECT" not in res.run.error_summary
+    assert res.run.board_results_json["linkedin"] == {
+        "status": "failed",
+        "fetched": 0,
+        "inserted": 0,
+        "updated": 0,
+        "deduped": 0,
+        "watches_count": 1,
+        "error": "RuntimeError during board scan",
+        "errors": ["RuntimeError during board scan"],
+    }
+    assert res.run.board_results_json["indeed"]["error"] == "Timed out waiting for board response"  # type: ignore[index]
+    assert (
+        res.run.board_results_json["topdev"]["error"]  # type: ignore[index]
+        == "Outbound URL resolves to a non-public IP address."
+    )
+    assert (
+        res.run.board_results_json["vietnamworks"]["error"]  # type: ignore[index]
+        == "Upstream board returned HTTP 503"
+    )
+
+    # Also verify outer _execute_acquired_sync failure sanitizes raw SQL/password exceptions.
+    async def _exploding_prune(**_kwargs: object) -> PruneExpiredPostingsResult:
+        raise RuntimeError("FATAL: password authentication failed for postgresql://admin:pw@db")
+
+    repo_outer = InMemoryJobRepository()
+    repo_outer.prune_expired_postings = _exploding_prune  # type: ignore[method-assign]
+    outer_service = JobsService(
+        repository=repo_outer,
+        adapters={"linkedin": FakeJobSourceAdapter(board_name="linkedin", candidates=[])},
+        url_validator=_reject_internal_url,
+    )
+    await outer_service.create_watch(
+        actor=actor,
+        name="Outer Fail Watch",
+        keywords=["AI"],
+        enabled_boards=["linkedin"],
+    )
+    outer_res = await outer_service.trigger_sync(actor=actor, background=False)
+    assert outer_res.run.status == "failed"
+    assert outer_res.run.error_summary == "RuntimeError during board scan"
+    assert "password" not in outer_res.run.error_summary
+
+
+@pytest.mark.asyncio
+async def test_jobs_service_rejects_unknown_enabled_boards_on_create_and_update() -> None:
+    repo = InMemoryJobRepository()
+    service = JobsService(
+        repository=repo,
+        adapters={},
+        url_validator=_reject_internal_url,
+    )
+    actor = ActorContext(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="cookie")
+
+    with pytest.raises(InvalidJobWatchConfigError):
+        await service.create_watch(
+            actor=actor,
+            name="Unknown Board Watch",
+            keywords=["AI Engineer"],
+            enabled_boards=["linkedin", "unknown_board"],
+        )
+
+    valid_watch = await service.create_watch(
+        actor=actor,
+        name="Valid Watch",
+        keywords=["AI Engineer"],
+        enabled_boards=["linkedin", "topdev"],
+    )
+    with pytest.raises(InvalidJobWatchConfigError):
+        await service.update_watch(
+            actor=actor,
+            watch_id=valid_watch.id,
+            enabled_boards=["bogus_board"],
+        )

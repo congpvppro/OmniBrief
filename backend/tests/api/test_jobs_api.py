@@ -580,3 +580,71 @@ async def test_jobs_delete_posting_and_expired_filter_api() -> None:
             del_again = await cli.delete(f"/api/v1/jobs/postings/{posting_id}")
             assert del_again.status_code == 404
             assert del_again.json()["code"] == "JOB_POSTING_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_jobs_watch_rejects_oversized_and_unknown_enabled_boards_api() -> None:
+    job_repo = InMemoryJobRepository()
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=InMemoryEmailRepository(),
+        job_repository=job_repo,
+        job_adapters={},
+        job_url_validator=_fake_url_validator,
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_owner(cli)
+
+            oversized_resp = await cli.post(
+                "/api/v1/jobs/watches",
+                json={
+                    "name": "Too Many Boards",
+                    "keywords": ["AI Engineer"],
+                    "enabled_boards": ["linkedin"] * 21,
+                },
+            )
+            assert oversized_resp.status_code == 422
+
+            unknown_resp = await cli.post(
+                "/api/v1/jobs/watches",
+                json={
+                    "name": "Unknown Board",
+                    "keywords": ["AI Engineer"],
+                    "enabled_boards": ["linkedin", "not_a_real_board"],
+                },
+            )
+            assert unknown_resp.status_code == 400
+            assert unknown_resp.json()["code"] == "JOB_WATCH_CONFIG_INVALID"
+
+            valid_resp = await cli.post(
+                "/api/v1/jobs/watches",
+                json={
+                    "name": "Valid Board Watch",
+                    "keywords": ["AI Engineer"],
+                    "enabled_boards": ["linkedin"],
+                },
+            )
+            assert valid_resp.status_code == 200
+            watch_id = valid_resp.json()["id"]
+
+            oversized_patch = await cli.patch(
+                f"/api/v1/jobs/watches/{watch_id}",
+                json={"enabled_boards": ["linkedin"] * 21},
+            )
+            assert oversized_patch.status_code == 422
+
+            unknown_patch = await cli.patch(
+                f"/api/v1/jobs/watches/{watch_id}",
+                json={"enabled_boards": ["fake_board"]},
+            )
+            assert unknown_patch.status_code == 400
+            assert unknown_patch.json()["code"] == "JOB_WATCH_CONFIG_INVALID"

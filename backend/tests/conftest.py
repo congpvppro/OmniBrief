@@ -2034,6 +2034,16 @@ class InMemoryJobRepository:
 
             if matched is not None:
                 use_incoming_ats = item.primary_board == "ats" and matched.primary_board != "ats"
+                next_url_hash = matched.canonical_url_hash
+                if use_incoming_ats and matched.canonical_url_hash != item.canonical_url_hash:
+                    has_collision = any(
+                        p.owner_id == owner_id
+                        and p.id != matched.id
+                        and p.canonical_url_hash == item.canonical_url_hash
+                        for p in self.postings.values()
+                    )
+                    if not has_collision:
+                        next_url_hash = item.canonical_url_hash
                 merged_desc = (
                     item.description_clean
                     if len(item.description_clean) > len(matched.description_clean)
@@ -2068,6 +2078,7 @@ class InMemoryJobRepository:
                     ),
                     primary_board=item.primary_board if use_incoming_ats else matched.primary_board,
                     apply_url=item.apply_url if use_incoming_ats else matched.apply_url,
+                    canonical_url_hash=next_url_hash,
                     description_clean=merged_desc,
                     source_tags=merge_unique_strings(matched.source_tags, item.source_tags),
                     labels=merge_unique_strings(matched.labels, item.labels),
@@ -2197,7 +2208,10 @@ class InMemoryJobRepository:
                 continue
             if filters.seniority is not None and item.seniority != filters.seniority:
                 continue
-            if filters.board is not None and item.primary_board != filters.board:
+            if filters.board is not None and not (
+                item.primary_board == filters.board
+                or any(src.get("board") == filters.board for src in item.seen_sources)
+            ):
                 continue
             if filters.label is not None and filters.label not in item.labels:
                 continue
