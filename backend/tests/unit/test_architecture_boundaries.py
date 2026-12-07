@@ -98,6 +98,52 @@ def test_email_public_facade_does_not_leak_orm_or_repository_internals() -> None
     assert violations == [], f"email/public.py must only depend on contracts/services: {violations}"
 
 
+def test_jobs_domain_and_labeling_remain_framework_and_sdk_free() -> None:
+    forbidden_prefixes = ("fastapi", "sqlalchemy", "httpx", "pydantic")
+    for filename in ("domain.py", "labeling.py"):
+        imports = _imported_modules(_BACKEND_APP / "modules" / "jobs" / filename)
+        violations = [
+            mod
+            for mod in imports
+            if any(mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden_prefixes)
+        ]
+        assert violations == [], (
+            f"jobs/{filename} must not import frameworks/ORMs/SDKs: {violations}"
+        )
+
+
+def test_jobs_public_facade_does_not_leak_orm_or_repository_internals() -> None:
+    imports = _imported_modules(_BACKEND_APP / "modules" / "jobs" / "public.py")
+    forbidden = {
+        "app.modules.jobs.models",
+        "app.modules.jobs.repository",
+        "sqlalchemy",
+        "fastapi",
+    }
+    violations = [
+        mod
+        for mod in imports
+        if any(mod == item or mod.startswith(f"{item}.") for item in forbidden)
+    ]
+    assert violations == [], f"jobs/public.py must only depend on contracts/services: {violations}"
+
+
+def test_jobs_does_not_import_news_or_email_internals() -> None:
+    jobs_files = sorted((_BACKEND_APP / "modules" / "jobs").rglob("*.py"))
+    violations: list[str] = []
+    for path in jobs_files:
+        for mod in _imported_modules(path):
+            if (
+                (mod == "app.modules.news" or mod.startswith("app.modules.news."))
+                and mod != "app.modules.news.public"
+            ) or (
+                (mod == "app.modules.email" or mod.startswith("app.modules.email."))
+                and mod != "app.modules.email.public"
+            ):
+                violations.append(f"{path.name}:{mod}")
+    assert violations == [], f"jobs module must not import news/email internals: {violations}"
+
+
 def test_email_and_news_do_not_import_each_others_internals() -> None:
     email_files = sorted((_BACKEND_APP / "modules" / "email").rglob("*.py"))
     news_files = sorted((_BACKEND_APP / "modules" / "news").rglob("*.py"))
