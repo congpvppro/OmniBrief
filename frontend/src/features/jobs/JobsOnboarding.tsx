@@ -89,7 +89,7 @@ export function JobsOnboarding({
             className="font-mono-tech text-[12px] uppercase tracking-wider m-0"
             style={{ color: "var(--accent)" }}
           >
-            1-Click Setup · LinkedIn & Indeed
+            1-Click Setup · Global, ATS & Vietnam Boards
           </p>
           <h2 className="font-editorial text-[25px] font-medium leading-snug m-0">
             Set up your Job Scout

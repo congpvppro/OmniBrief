@@ -401,4 +401,147 @@ describe("Phase 3 Jobs Onboarding, Scan Now, and Card Feed", () => {
     await user.click(screen.getByRole("button", { name: /scan now/i }));
     expect(await screen.findByText(/1\/2 boards/i)).toBeInTheDocument();
   });
+
+  it("renders per-board scan status/error pills and multi-source attribution badges", async () => {
+    const posting = {
+      id: "job-3",
+      primary_board: "ats",
+      external_id: "gh-1",
+      apply_url: "https://boards.greenhouse.io/anthropic/jobs/1",
+      title: "Staff ML Engineer",
+      company: "Anthropic",
+      location_raw: "Ho Chi Minh City",
+      country: "Vietnam",
+      city: "Ho Chi Minh City",
+      role_category: "ai_ml",
+      work_mode: "hybrid",
+      seniority: "staff_lead",
+      employment_type: "full_time",
+      salary_min: 50000000,
+      salary_max: 80000000,
+      salary_currency: "VND",
+      salary_interval: "monthly",
+      salary_raw: "50 - 80 triệu",
+      source_tags: ["Python", "PyTorch"],
+      labels: ["ai-ml", "hybrid", "salary-disclosed"],
+      skills: ["Python", "PyTorch"],
+      description_clean: "Build safe frontier systems.",
+      seen_sources: [
+        {
+          board: "ats",
+          external_id: "gh-1",
+          apply_url: "https://boards.greenhouse.io/anthropic/jobs/1",
+          seen_at: "2026-12-07T06:00:00Z",
+          ats_board_url: "https://boards.greenhouse.io/anthropic",
+        },
+        {
+          board: "topdev",
+          external_id: "td-1",
+          apply_url: "https://topdev.vn/detail-jobs/staff-ml-1",
+          seen_at: "2026-12-07T06:01:00Z",
+        },
+        {
+          board: "linkedin",
+          external_id: "li-1",
+          apply_url: "https://vn.linkedin.com/jobs/view/staff-ml-1",
+          seen_at: "2026-12-07T06:02:00Z",
+        },
+      ],
+      status: "new",
+      is_expired: false,
+      expires_at: null,
+      posted_at: "2026-12-07T05:00:00Z",
+      first_seen_at: "2026-12-07T06:00:00Z",
+      last_seen_at: "2026-12-07T06:02:00Z",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/auth/me")) {
+        return jsonResponse({
+          user_id: "00000000-0000-0000-0000-000000000001",
+          email: "owner@omnibrief.local",
+          auth_mode: "cookie",
+        });
+      }
+      if (url.endsWith("/api/v1/jobs/boards")) {
+        return jsonResponse(BOARDS_PAYLOAD);
+      }
+      if (url.endsWith("/api/v1/jobs/watches")) {
+        return jsonResponse({
+          watches: [
+            {
+              id: "watch-3",
+              name: "All Tracks",
+              keywords: ["ML Engineer"],
+              location: "Ho Chi Minh City",
+              country: "Vietnam",
+              include_remote: true,
+              enabled_boards: ["linkedin", "topdev", "itviec", "ats"],
+              ats_urls: ["https://boards.greenhouse.io/anthropic"],
+              results_per_board: 25,
+              max_age_days: 21,
+              is_enabled: true,
+              last_scanned_at: "2026-12-07T06:02:00Z",
+              created_at: "2026-12-07T06:00:00Z",
+              updated_at: "2026-12-07T06:02:00Z",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/jobs/sync/latest")) {
+        return jsonResponse({
+          run: {
+            id: "run-partial",
+            trigger_type: "manual",
+            status: "partial",
+            boards_total: 3,
+            boards_completed: 2,
+            fetched_count: 14,
+            inserted_count: 1,
+            updated_count: 0,
+            deduped_count: 2,
+            pruned_count: 0,
+            board_results: {
+              ats: { status: "completed", fetched: 8, inserted: 1, updated: 0, deduped: 0, error: null },
+              topdev: { status: "completed", fetched: 6, inserted: 0, updated: 0, deduped: 2, error: null },
+              itviec: { status: "failed", fetched: 0, inserted: 0, updated: 0, deduped: 0, error: "ITViec returned HTTP 403" },
+            },
+            started_at: "2026-12-07T06:00:00Z",
+            finished_at: "2026-12-07T06:02:00Z",
+            error_summary: "ITViec returned HTTP 403",
+          },
+        });
+      }
+      if (url.includes("/api/v1/jobs/postings")) {
+        return jsonResponse({
+          postings: [posting],
+          total: 1,
+          limit: 50,
+          offset: 0,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: /staff ml engineer/i })).toBeInTheDocument();
+    expect(screen.getByText(/^3 boards$/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /^TopDev$/i })).toHaveAttribute(
+      "href",
+      "https://topdev.vn/detail-jobs/staff-ml-1",
+    );
+    expect(screen.getByRole("link", { name: /^LinkedIn$/i })).toHaveAttribute(
+      "href",
+      "https://vn.linkedin.com/jobs/view/staff-ml-1",
+    );
+
+    const boardStatusRegion = screen.getByLabelText(/per-board scan status/i);
+    expect(boardStatusRegion).toHaveTextContent(/Company ATS.*8/i);
+    expect(boardStatusRegion).toHaveTextContent(/TopDev.*6/i);
+    expect(boardStatusRegion).toHaveTextContent(/ITViec.*error/i);
+    expect(screen.getByText(/some boards reported errors: itviec returned http 403/i)).toBeInTheDocument();
+  });
 });

@@ -113,6 +113,42 @@ SUPPORTED_BOARDS: tuple[BoardDefinition, ...] = (
         enabled_by_default=True,
         description="Regional and international postings via JobSpy Indeed queries.",
     ),
+    BoardDefinition(
+        id="ats",
+        name="Company ATS",
+        track="ats",
+        region="Direct Employer Boards",
+        is_available=True,
+        enabled_by_default=False,
+        description="Direct Greenhouse, Lever, Ashby, and Workday company career boards.",
+    ),
+    BoardDefinition(
+        id="topdev",
+        name="TopDev",
+        track="vietnam_native",
+        region="Vietnam",
+        is_available=True,
+        enabled_by_default=True,
+        description="Vietnam tech & engineering openings from TopDev public API.",
+    ),
+    BoardDefinition(
+        id="vietnamworks",
+        name="VietnamWorks",
+        track="vietnam_native",
+        region="Vietnam",
+        is_available=True,
+        enabled_by_default=True,
+        description="Bilingual Vietnam engineering roles from VietnamWorks search API.",
+    ),
+    BoardDefinition(
+        id="itviec",
+        name="ITViec",
+        track="vietnam_native",
+        region="Vietnam",
+        is_available=True,
+        enabled_by_default=True,
+        description="Vietnam IT openings from ITViec with optional Playwright fallback.",
+    ),
 )
 
 ONBOARDING_ROLE_PRESETS: tuple[OnboardingRolePreset, ...] = (

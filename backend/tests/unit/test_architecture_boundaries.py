@@ -217,6 +217,7 @@ def test_http_clients_do_not_call_raw_asyncio_sleep() -> None:
         list((_BACKEND_APP / "modules").glob("*/*client*.py"))
         + list((_BACKEND_APP / "modules").glob("*/classifier.py"))
         + list((_BACKEND_APP / "modules").glob("*/*oauth*.py"))
+        + list((_BACKEND_APP / "modules").glob("*/adapters/*.py"))
     )
     violations: list[str] = []
     for path in sorted(set(candidates)):

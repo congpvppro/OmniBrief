@@ -154,7 +154,7 @@ class JobsService:
         location: str | None = None,
         country: str = "Vietnam",
         include_remote: bool = True,
-        enabled_boards: Sequence[str] = ("linkedin", "indeed"),
+        enabled_boards: Sequence[str] | None = None,
         ats_urls: Sequence[str] = (),
         results_per_board: int | None = None,
         max_age_days: int | None = None,
@@ -172,9 +172,18 @@ class JobsService:
                 "Provide at least one search keyword or ATS board URL."
             )
 
-        cleaned_boards = tuple(
-            dict.fromkeys(b.strip().lower() for b in enabled_boards if b and b.strip())
-        ) or ("linkedin", "indeed")
+        if enabled_boards is None:
+            if not cleaned_keywords and validated_ats_urls:
+                cleaned_boards: tuple[str, ...] = ("ats",)
+            else:
+                default_boards = [b.id for b in SUPPORTED_BOARDS if b.enabled_by_default]
+                if validated_ats_urls and "ats" not in default_boards:
+                    default_boards.append("ats")
+                cleaned_boards = tuple(default_boards)
+        else:
+            cleaned_boards = tuple(
+                dict.fromkeys(b.strip().lower() for b in enabled_boards if b and b.strip())
+            ) or tuple(b.id for b in SUPPORTED_BOARDS if b.enabled_by_default)
 
         data = NewJobWatchData(
             name=cleaned_name,
@@ -476,8 +485,10 @@ class JobsService:
                             error=f"{board_name} adapter error ({type(exc).__name__}): {exc}",
                         )
 
-                    if fetch_res.error is not None and not fetch_res.candidates:
+                    if fetch_res.error is not None:
                         board_errors.append(fetch_res.error)
+
+                    if fetch_res.error is not None and not fetch_res.candidates:
                         board_results[board_name] = {
                             "status": "failed",
                             "fetched": 0,
@@ -503,14 +514,17 @@ class JobsService:
                         inserted_count += persist_res.inserted_count
                         updated_count += persist_res.updated_count
                         deduped_count += persist_res.deduped_count
-                        board_results[board_name] = {
-                            "status": "completed",
+                        board_entry: dict[str, object] = {
+                            "status": "partial" if fetch_res.error is not None else "completed",
                             "fetched": len(fetch_res.candidates),
                             "inserted": persist_res.inserted_count,
                             "updated": persist_res.updated_count,
                             "deduped": persist_res.deduped_count,
                             "error": fetch_res.error,
                         }
+                        if fetch_res.completed_ats_urls:
+                            board_entry["completed_ats_urls"] = list(fetch_res.completed_ats_urls)
+                        board_results[board_name] = board_entry
 
                     await self._repository.update_sync_run_progress(
                         run_id=run.id,
