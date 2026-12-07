@@ -32,15 +32,54 @@ test.describe("Ticket 01 Regression: Owner Auth, Persistence & Dark Mode Shell",
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
     await expect(page.getByText("No curated articles yet")).toBeVisible();
 
-    // Emails tab is enabled in Phase 2 while Jobs & Assistant remain disabled.
+    // Phase 3 workspace shell enables Emails and Jobs while Assistant remains disabled.
+    await expect(page.getByText("Phase 3")).toBeVisible();
     await expect(page.getByRole("button", { name: /emails/i })).toBeEnabled();
-    for (const label of ["Jobs", "Assistant"]) {
-      await expect(page.getByRole("button", { name: new RegExp(label, "i") })).toBeDisabled();
-    }
+    await expect(page.getByRole("button", { name: /jobs/i })).toBeEnabled();
+    const assistantNav = page.getByRole("button", { name: /assistant/i });
+    await expect(assistantNav).toBeDisabled();
+    await expect(assistantNav).toHaveAttribute("aria-disabled", "true");
+
+    // Verify Dark mode Perplexity + Claude tokens and Google Fonts links before toggling.
+    const darkCanvas = await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue("--bg-canvas").trim(),
+    );
+    const darkAccent = await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue("--accent").trim(),
+    );
+    expect(darkCanvas.toLowerCase()).toBe("#121210");
+    expect(darkAccent.toLowerCase()).toBe("#2cb5be");
+
+    // Clicking Jobs switches to full-canvas layout and syncs ?tab=jobs URL.
+    await page.getByRole("button", { name: /jobs/i }).click();
+    await expect(page).toHaveURL(/\?tab=jobs/);
+    await expect(page.getByRole("heading", { name: /jobs/i })).toBeVisible();
+    await expect(page.getByTestId("workspace-shell-grid")).toHaveClass(
+      /lg:grid-cols-\[232px_minmax\(0,1fr\)\]/,
+    );
+
+    // Reload preserves ?tab=jobs and switching back to Daily Brief restores 3-column layout.
+    await page.reload();
+    await expect(page).toHaveURL(/\?tab=jobs/);
+    await expect(page.getByRole("heading", { name: /jobs/i })).toBeVisible();
+    await page.getByRole("button", { name: /daily brief/i }).click();
+    await expect(page).not.toHaveURL(/tab=/);
+    await expect(page.getByRole("heading", { name: "Daily Brief" })).toBeVisible();
+    await expect(page.getByTestId("workspace-shell-grid")).toHaveClass(
+      /lg:grid-cols-\[232px_minmax\(0,1fr\)_minmax\(360px,42%\)\]/,
+    );
 
     // Session & Light/Dark preference survive a real browser reload.
     await page.getByRole("button", { name: "Switch to light theme" }).click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    const lightCanvas = await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue("--bg-canvas").trim(),
+    );
+    const lightAccent = await page.evaluate(() =>
+      getComputedStyle(document.documentElement).getPropertyValue("--accent").trim(),
+    );
+    expect(lightCanvas.toLowerCase()).toBe("#fcfcf4");
+    expect(lightAccent.toLowerCase()).toBe("#016a71");
 
     await page.reload();
     await expect(page.getByRole("heading", { name: "Daily Brief" })).toBeVisible();

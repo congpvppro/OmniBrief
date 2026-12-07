@@ -28,6 +28,7 @@ function problemResponse(status: number, code: string, detail: string): Response
 describe("OmniBrief Owner Login & Dark Mode Shell", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.history.replaceState({}, "", "/");
     document.documentElement.dataset.theme = "dark";
     vi.restoreAllMocks();
   });
@@ -160,14 +161,34 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
 
     const activeNav = screen.getByRole("button", { name: /daily brief/i });
     expect(activeNav).toHaveAttribute("aria-current", "page");
+    expect(screen.getByText("Phase 3")).toBeInTheDocument();
 
-    for (const upcomingLabel of ["Jobs", "Assistant"]) {
-      const item = screen.getByRole("button", { name: new RegExp(upcomingLabel, "i") });
-      expect(item).toBeDisabled();
-    }
+    const shellGrid = screen.getByTestId("workspace-shell-grid");
+    expect(shellGrid.className).toContain("lg:grid-cols-[232px_minmax(0,1fr)_minmax(360px,42%)]");
+
+    const assistantNav = screen.getByRole("button", { name: /assistant/i });
+    expect(assistantNav).toBeDisabled();
+    expect(assistantNav).toHaveAttribute("aria-disabled", "true");
+
+    const jobsNav = screen.getByRole("button", { name: /jobs/i });
+    expect(jobsNav).toBeEnabled();
 
     const emailsNav = screen.getByRole("button", { name: /emails/i });
     expect(emailsNav).toBeEnabled();
+
+    // Switch to Jobs tab: full-canvas grid & ?tab=jobs URL sync.
+    await user.click(jobsNav);
+    expect(jobsNav).toHaveAttribute("aria-current", "page");
+    expect(window.location.search).toBe("?tab=jobs");
+    expect(shellGrid.className).toContain("lg:grid-cols-[232px_minmax(0,1fr)]");
+    expect(shellGrid.className).not.toContain("minmax(360px,42%)");
+    expect(await screen.findByRole("heading", { name: /jobs/i })).toBeInTheDocument();
+
+    // Switch back to Daily Brief: clears tab query param & restores 3-column grid.
+    await user.click(activeNav);
+    expect(window.location.search).toBe("");
+    expect(shellGrid.className).toContain("lg:grid-cols-[232px_minmax(0,1fr)_minmax(360px,42%)]");
+    expect(await screen.findByRole("heading", { name: /daily brief/i })).toBeInTheDocument();
 
     const themeToggle = screen.getByRole("button", { name: /switch to light theme/i });
     await user.click(themeToggle);
@@ -225,5 +246,30 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Sign out temporarily unavailable.",
     );
+  });
+
+  it("deep-links to ?tab=jobs with full-canvas layout while keeping Assistant disabled", async () => {
+    window.history.replaceState({}, "", "/?tab=jobs");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/auth/me")) {
+        return jsonResponse({
+          user_id: "00000000-0000-0000-0000-000000000001",
+          email: "owner@omnibrief.local",
+          auth_mode: "cookie",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: /jobs/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /jobs/i })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByTestId("workspace-shell-grid").className).toContain(
+      "lg:grid-cols-[232px_minmax(0,1fr)]",
+    );
+    expect(screen.getByRole("button", { name: /assistant/i })).toBeDisabled();
   });
 });
