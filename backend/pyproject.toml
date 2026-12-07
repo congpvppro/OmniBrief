@@ -23,6 +23,9 @@ dependencies = [
     "cryptography>=44.0,<47.0",
     "youtube-transcript-api>=1.0,<2.0",
     "playwright>=1.50,<2.0",
+    "python-jobspy>=1.5,<2.0",
+    "ats-scrapers>=0.4,<1.0",
+    "beautifulsoup4>=4.12,<5.0",
 ]
 
 [project.optional-dependencies]

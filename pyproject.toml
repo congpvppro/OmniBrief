@@ -14,6 +14,10 @@ explicit_package_bases = true
 plugins = ["pydantic.mypy"]
 exclude = "^backend/migrations/"
 
+[[tool.mypy.overrides]]
+module = ["jobspy", "jobspy.*", "ats_scrapers", "ats_scrapers.*", "pandas", "pandas.*", "bs4", "bs4.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
 pythonpath = ["backend"]
