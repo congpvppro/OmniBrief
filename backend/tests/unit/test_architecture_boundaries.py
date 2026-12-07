@@ -1,11 +1,24 @@
-"""Automated module boundary checks enforcing ARC-03, ARC-04, and ARC-11."""
+"""Automated module boundary checks enforcing ARC-03, ARC-04, ARC-11, CONF-01, IO-02, CFG-02."""
 
 from __future__ import annotations
 
 import ast
+import importlib.util
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 _BACKEND_APP = Path(__file__).resolve().parents[2] / "app"
+
+
+def _load_env_example_scanner() -> Callable[[Path], list[tuple[int, str]]]:
+    script_path = _REPO_ROOT / "scripts" / "check_secrets_example.py"
+    spec = importlib.util.spec_from_file_location("check_secrets_example", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return cast(Callable[[Path], list[tuple[int, str]]], module.scan_env_example_file)
 
 
 def _imported_modules(path: Path) -> set[str]:
@@ -124,3 +137,54 @@ def test_workers_do_not_import_orm_models_or_repositories() -> None:
             ):
                 violations.append(f"{path.name}:{mod}")
     assert violations == [], f"workers must delegate via services, not ORM/repo: {violations}"
+
+
+def _is_raw_asyncio_sleep_call(node: ast.Call) -> bool:
+    func = node.func
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "sleep"
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "asyncio"
+    )
+
+
+def test_email_and_new_services_do_not_import_global_settings() -> None:
+    """Enforce CONF-01: module services inject scoped settings rather than global `Settings`."""
+    violations: list[str] = []
+    for path in sorted((_BACKEND_APP / "modules").glob("*/service.py")):
+        if path.parent.name == "news":
+            # Phase 1 legacy service carries technical debt prior to Phase 2 boundary hardening.
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "app.core.config":
+                for alias in node.names:
+                    if alias.name == "Settings":
+                        violations.append(f"{path.parent.name}/service.py")
+    assert violations == [], f"services must inject scoped settings (CONF-01): {violations}"
+
+
+def test_http_clients_do_not_call_raw_asyncio_sleep() -> None:
+    """Enforce IO-02: HTTP adapters/classifiers must not hardcode raw `asyncio.sleep(...)`."""
+    candidates = (
+        list((_BACKEND_APP / "modules").glob("*/*client*.py"))
+        + list((_BACKEND_APP / "modules").glob("*/classifier.py"))
+        + list((_BACKEND_APP / "modules").glob("*/*oauth*.py"))
+    )
+    violations: list[str] = []
+    for path in sorted(set(candidates)):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _is_raw_asyncio_sleep_call(node):
+                violations.append(f"{path.parent.name}/{path.name}:{node.lineno}")
+    assert violations == [], (
+        f"HTTP clients must use jittered backoff helpers instead of raw asyncio.sleep: {violations}"
+    )
+
+
+def test_env_example_contains_no_real_secrets() -> None:
+    """Enforce CFG-02: `.env.example` must contain only placeholders, never live secrets."""
+    scan_env_example_file = _load_env_example_scanner()
+    violations = scan_env_example_file(_REPO_ROOT / ".env.example")
+    assert violations == [], f".env.example contains non-placeholder secrets: {violations}"

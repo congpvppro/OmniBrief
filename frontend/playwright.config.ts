@@ -1,5 +1,8 @@
 import { defineConfig } from "@playwright/test";
 
+const e2ePython =
+  process.platform === "win32" ? "..\\.venv\\Scripts\\python.exe" : "../.venv/bin/python";
+
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
@@ -8,12 +11,12 @@ export default defineConfig({
   reporter: "list",
   use: {
     baseURL: "http://127.0.0.1:5174",
-    channel: "chrome",
+    ...(process.platform === "win32" && !process.env.CI ? { channel: "chrome" } : {}),
     headless: true,
   },
   webServer: [
     {
-      command: "..\\.venv\\Scripts\\python.exe -m tests.e2e_server",
+      command: `${e2ePython} -m tests.e2e_server`,
       cwd: "../backend",
       url: "http://127.0.0.1:8123/api/v1/health/live",
       reuseExistingServer: false,
