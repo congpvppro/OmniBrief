@@ -187,7 +187,6 @@ export function useJobScout() {
         if (cancelled || !mountedRef.current) {
           return;
         }
-        setLatestRun(syncPayload.run);
         const currentFilters = filtersRef.current;
         const [postingsPayload, watchesPayload, facetsPayload] = await Promise.all([
           fetchJobPostings(currentFilters),
@@ -197,6 +196,7 @@ export function useJobScout() {
         if (cancelled || !mountedRef.current) {
           return;
         }
+        setLatestRun(syncPayload.run);
         setPostings(postingsPayload.postings);
         setTotal(postingsPayload.total);
         setWatches(watchesPayload.watches);
