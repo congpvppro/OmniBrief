@@ -18,6 +18,7 @@ from app.modules.email.domain import (
     FeedbackKind,
     TopicName,
     TrayName,
+    TriageProviderName,
 )
 from app.modules.email.ports import (
     EmailStatsRecord,
@@ -326,6 +327,7 @@ class EmailStatsResponse(BaseModel):
     total_input_tokens: int
     latest_sync_run: EmailSyncRunResponse | None
     triage: EmailTriageStateResponse
+    active_provider: TriageProviderName | None = None
 
     @classmethod
     def from_record(cls, record: EmailStatsRecord) -> EmailStatsResponse:
@@ -348,4 +350,5 @@ class EmailStatsResponse(BaseModel):
                 else None
             ),
             triage=EmailTriageStateResponse.from_record(record.triage),
+            active_provider=record.active_provider,
         )

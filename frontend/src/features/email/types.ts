@@ -128,6 +128,7 @@ export interface EmailStats {
   total_input_tokens: number;
   latest_sync_run: EmailSyncRun | null;
   triage: EmailTriageState;
+  active_provider?: "jev" | "llm" | null;
 }
 
 export interface MarkTrayHandledResponse {

@@ -190,6 +190,7 @@ class EmailStatsRecord:
     total_input_tokens: int
     latest_sync_run: EmailSyncRunRecord | None
     triage: EmailTriageStateRecord
+    active_provider: TriageProviderName | None = None
 
 
 @dataclass(frozen=True)

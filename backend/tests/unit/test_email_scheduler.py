@@ -293,7 +293,6 @@ async def test_email_scheduler_runs_new_sync_with_real_service_and_kicks_drainer
         gmail_oauth_settings=make_test_gmail_oauth_settings(),
         secret_box=secret_box,
         gmail_client=gmail_client,
-        settings=make_test_settings(),
         drainer=drainer,
     )
     scheduler = EmailSyncScheduler(

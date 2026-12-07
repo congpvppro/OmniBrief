@@ -89,7 +89,11 @@ async def test_jev_classifier_posts_systemone_questions_and_parses_calibrated_pr
                             "general": 0.05,
                         },
                     },
-                    "urgency": {"type": "score", "score": 4},
+                    "urgency": {
+                        "type": "score",
+                        "score": 3.0,
+                        "probabilities": [0.0, 0.0, 0.1, 0.8, 0.1],
+                    },
                     "is_personal": {"type": "noul", "noul": 0.87},
                 },
             },
@@ -112,14 +116,22 @@ async def test_jev_classifier_posts_systemone_questions_and_parses_calibrated_pr
     questions = req["questions"]
     assert isinstance(questions, dict)
     assert set(questions.keys()) == {"tray", "topic", "urgency", "is_personal"}
-    tray_choices = questions["tray"]["choices"]
-    assert "interview" in tray_choices["needs_reply"].lower()
-    assert "deadline" in tray_choices["needs_reply"].lower()
-    assert "one-way" in tray_choices["updates"].lower()
-    assert "informational" in tray_choices["updates"].lower()
-    assert questions["topic"]["choices"]
+    assert "question" not in questions["tray"]
+    assert "choices" not in questions["tray"]
+    assert questions["tray"]["instructions"]
+    tray_criteria = questions["tray"]["criteria"]
+    assert "interview" in tray_criteria["needs_reply"].lower()
+    assert "deadline" in tray_criteria["needs_reply"].lower()
+    assert "one-way" in tray_criteria["updates"].lower()
+    assert "informational" in tray_criteria["updates"].lower()
+    assert questions["topic"]["instructions"]
+    assert questions["topic"]["criteria"]
     assert questions["urgency"]["type"] == "score"
+    assert questions["urgency"]["instructions"]
+    assert "min" not in questions["urgency"]
+    assert len(questions["urgency"]["criteria"]) == 5
     assert questions["is_personal"]["type"] == "noul"
+    assert questions["is_personal"]["instructions"]
 
     assert result.tray == "needs_reply"
     assert result.topic == "career"
@@ -160,7 +172,7 @@ async def test_jev_classifier_maps_429_401_403_and_retries_5xx() -> None:
                         },
                     },
                     "topic": {"choice": "school"},
-                    "urgency": {"score": 2},
+                    "urgency": {"score": 1.0},
                     "is_personal": {"noul": 0.12},
                 },
             },
@@ -183,6 +195,7 @@ async def test_jev_classifier_maps_429_401_403_and_retries_5xx() -> None:
         )
     assert attempts["count"] == 2
     assert ok_res.tray == "updates"
+    assert ok_res.urgency == 2
     assert ok_res.low_confidence is False
     assert ok_res.input_tokens == 120
 
@@ -202,7 +215,15 @@ async def test_jev_classifier_maps_429_401_403_and_retries_5xx() -> None:
 
     def forbidden_handler(request: httpx.Request) -> httpx.Response:
         _ = request
-        return httpx.Response(403, json={"error": "forbidden"})
+        return httpx.Response(
+            403,
+            json={
+                "error": {
+                    "type": "customer_verification_required",
+                    "message": "To use free AI Gateway credit, add a credit card.",
+                }
+            },
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden_handler)) as http_client:
         classifier = JevEmailClassifier(
@@ -210,7 +231,7 @@ async def test_jev_classifier_maps_429_401_403_and_retries_5xx() -> None:
             http_client=http_client,
             sleep_fn=no_sleep,
         )
-        with pytest.raises(ClassifierAuthError):
+        with pytest.raises(ClassifierAuthError, match="add a credit card"):
             await classifier.classify(_sample_email())
 
 

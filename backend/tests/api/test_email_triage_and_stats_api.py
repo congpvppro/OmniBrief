@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -569,3 +570,43 @@ async def test_triage_reset_stops_active_drainer_before_clearing_state() -> None
             assert stats["classified"] == 0
             assert stats["pending"] == 1
             assert stats["triage"]["active"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_mode", "jev_key", "llm_key", "expected_provider"),
+    [
+        ("auto", "test-jev-key", "test-llm-key", "jev"),
+        ("auto", None, "test-llm-key", "llm"),
+        ("llm", "test-jev-key", "test-llm-key", "llm"),
+        ("auto", None, None, None),
+    ],
+)
+async def test_email_stats_reports_active_provider(
+    provider_mode: Literal["auto", "jev", "llm"],
+    jev_key: str | None,
+    llm_key: str | None,
+    expected_provider: str | None,
+) -> None:
+    app = create_app(
+        settings=make_test_settings(),
+        llm_settings=make_test_llm_settings(api_key=llm_key),
+        embedding_settings=make_test_embedding_settings(),
+        gmail_oauth_settings=make_test_gmail_oauth_settings(),
+        jev_settings=make_test_jev_settings(api_key=jev_key),
+        email_settings=make_test_email_settings(classifier_provider=provider_mode),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=InMemoryEmailRepository(),
+        gmail_oauth_client=FakeGmailOAuthClient(),
+        gmail_client=FakeGmailClient(),
+    )
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost"
+        ) as cli:
+            await _login_and_connect(cli)
+            resp = await cli.get("/api/v1/email/stats")
+            assert resp.status_code == 200
+            assert resp.json()["active_provider"] == expected_provider

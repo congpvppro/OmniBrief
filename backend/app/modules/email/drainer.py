@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from app.core.logging import log_event
+from app.modules.email.domain import TriageProviderName
 from app.modules.email.errors import (
     ClassifierAuthError,
     ClassifierError,
@@ -96,6 +97,18 @@ class EmailTriageDrainer:
     def is_enabled(self) -> bool:
         """Return True when the underlying `EmailClassifier` has credentials configured."""
         return bool(getattr(self._classifier, "is_configured", True))
+
+    @property
+    def active_provider(self) -> TriageProviderName | None:
+        """Return configured classifier engine (`jev` or `llm`), or None when disabled."""
+        if not self.is_enabled:
+            return None
+        provider = getattr(self._classifier, "provider_name", None)
+        if provider == "jev":
+            return "jev"
+        if provider == "llm":
+            return "llm"
+        return None
 
     @property
     def has_active_tasks(self) -> bool:

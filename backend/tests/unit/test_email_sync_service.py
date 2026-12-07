@@ -29,7 +29,7 @@ from app.modules.email.ports import (
     TriageResult,
     UpsertEmailData,
 )
-from app.modules.email.service import EmailService, _serialize_token_bundle
+from app.modules.email.service import EmailService, EmailSyncConfig, _serialize_token_bundle
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
     FakeGmailOAuthClient,
@@ -188,7 +188,11 @@ async def test_sync_initial_new_with_404_fallback_and_older_modes() -> None:
         gmail_oauth_settings=make_test_gmail_oauth_settings(),
         secret_box=secret_box,
         gmail_client=gmail_client,
-        settings=settings,
+        sync_config=EmailSyncConfig(
+            sync_limit=settings.email_sync_limit,
+            fetch_more_limit=settings.email_fetch_more_limit,
+            snippet_max_chars=settings.email_snippet_max_chars,
+        ),
     )
     actor = _make_actor()
     await _seed_connected_owner(repo, secret_box)
@@ -300,7 +304,6 @@ async def test_sync_concurrent_lock_and_invalid_grant_marks_reauth() -> None:
         gmail_oauth_settings=make_test_gmail_oauth_settings(),
         secret_box=secret_box,
         gmail_client=gmail_client,
-        settings=make_test_settings(),
     )
     actor = _make_actor()
     await _seed_connected_owner(repo, secret_box)

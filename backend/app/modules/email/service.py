@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TypeVar
 from uuid import UUID
@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 
 from app.core.actor import ActorContext
-from app.core.config import GmailOAuthSettings, Settings
+from app.core.config import GmailOAuthSettings
 from app.core.crypto import CredentialDecryptionError, SecretBox
 from app.core.logging import log_event
 from app.modules.email.domain import (
@@ -66,6 +66,15 @@ logger = logging.getLogger("omnibrief.email.service")
 _TOKEN_REFRESH_SKEW = timedelta(seconds=60)
 _SYNC_BATCH_SIZE = 10
 _T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class EmailSyncConfig:
+    """Scoped sync limits injected into `EmailService` instead of global `Settings`."""
+
+    sync_limit: int = 20
+    fetch_more_limit: int = 100
+    snippet_max_chars: int = 2000
 
 
 @dataclass(frozen=True)
@@ -130,7 +139,7 @@ class EmailService:
         gmail_oauth_settings: GmailOAuthSettings,
         secret_box: SecretBox,
         gmail_client: GmailClient | None = None,
-        settings: Settings | None = None,
+        sync_config: EmailSyncConfig | None = None,
         drainer: EmailTriageDrainer | None = None,
     ) -> None:
         self._repository = repository
@@ -138,7 +147,7 @@ class EmailService:
         self._gmail_oauth_settings = gmail_oauth_settings
         self._secret_box = secret_box
         self._gmail_client = gmail_client
-        self._settings = settings
+        self._sync_config = sync_config if sync_config is not None else EmailSyncConfig()
         self._drainer = drainer
         self._state_codec = OAuthStateCookieCodec(secret_box)
         self._background_sync_tasks: set[asyncio.Task[None]] = set()
@@ -554,7 +563,9 @@ class EmailService:
 
     async def get_stats(self, *, actor: ActorContext) -> EmailStatsRecord:
         """Return per-Tray counts, agreement %, token spend, and drainer state for Owner."""
-        return await self._repository.get_email_stats(owner_id=actor.user_id)
+        stats = await self._repository.get_email_stats(owner_id=actor.user_id)
+        active_provider = self._drainer.active_provider if self._drainer is not None else None
+        return replace(stats, active_provider=active_provider)
 
     async def sync_emails(
         self,
@@ -765,13 +776,9 @@ class EmailService:
         if callable(reset_fn):
             reset_fn()
 
-        sync_limit = self._settings.email_sync_limit if self._settings is not None else 20
-        fetch_more_limit = (
-            self._settings.email_fetch_more_limit if self._settings is not None else 100
-        )
-        snippet_max_chars = (
-            self._settings.email_snippet_max_chars if self._settings is not None else 2000
-        )
+        sync_limit = self._sync_config.sync_limit
+        fetch_more_limit = self._sync_config.fetch_more_limit
+        snippet_max_chars = self._sync_config.snippet_max_chars
         runner = _SyncGmailRunner(self, actor, initial_access_token)
         fetched_count = 0
         total_count = 0

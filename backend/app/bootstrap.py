@@ -38,7 +38,7 @@ from app.modules.email.ports import (
 )
 from app.modules.email.public import EmailFacade, EmailPublicFacade
 from app.modules.email.repository import SqlEmailRepository
-from app.modules.email.service import EmailService
+from app.modules.email.service import EmailService, EmailSyncConfig
 from app.modules.news.curation import NewsCurationWorkflow
 from app.modules.news.embeddings import (
     NewsArticleEmbedder,
@@ -343,7 +343,11 @@ def build_container(
         gmail_oauth_settings=resolved_gmail_oauth,
         secret_box=secret_box,
         gmail_client=resolved_gmail_client,
-        settings=settings,
+        sync_config=EmailSyncConfig(
+            sync_limit=settings.email_sync_limit,
+            fetch_more_limit=settings.email_fetch_more_limit,
+            snippet_max_chars=settings.email_snippet_max_chars,
+        ),
         drainer=email_drainer,
     )
 

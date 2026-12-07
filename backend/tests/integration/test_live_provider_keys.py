@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
+from uuid import uuid4
 
 import httpx
 import pytest
 
-from app.core.config import EmbeddingSettings, LlmSettings
+from app.core.config import EmbeddingSettings, JevSettings, LlmSettings
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
+from app.modules.email.classifier import JevEmailClassifier
+from app.modules.email.ports import EmailTriageInput
 from app.modules.news.embeddings import OpenAICompatibleEmbeddingClient
 
 _RUN_LIVE_TESTS = os.getenv("RUN_LIVE_PROVIDER_TESTS") == "1"
@@ -50,3 +54,32 @@ async def test_live_embedding_api_key_works() -> None:
 
     assert vector is not None
     assert len(vector) == settings.dimensions
+
+
+@pytest.mark.asyncio
+async def test_live_jev_api_key_and_systemone_schema_work() -> None:
+    settings = JevSettings()
+    if settings.api_key is None:
+        pytest.skip("JEV_API_KEY is not set; skipping live TypeSafe /v1/systemone probe")
+
+    sample = EmailTriageInput(
+        email_id=uuid4(),
+        from_name="OmniBrief Smoke Test",
+        from_email="smoke@omnibrief.local",
+        from_domain="omnibrief.local",
+        subject="Technical interview invitation for Thursday",
+        body_clean="Hi, please pick a slot on our scheduling link for Thursday.",
+        snippet="Hi, please pick a slot on our scheduling link for Thursday.",
+        received_at=datetime.now(UTC),
+        has_unsubscribe=False,
+        is_reply_to_me=False,
+    )
+
+    async with httpx.AsyncClient() as http_client:
+        classifier = JevEmailClassifier(settings=settings, http_client=http_client)
+        result = await classifier.classify(sample)
+
+    assert result.provider == "jev"
+    assert result.is_calibrated is True
+    assert 1 <= result.urgency <= 5
+    assert 0.0 <= result.is_personal <= 1.0
