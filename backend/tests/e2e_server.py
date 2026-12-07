@@ -6,6 +6,7 @@ import asyncio
 import base64
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -18,6 +19,7 @@ from pydantic import SecretStr
 
 from app.core.crypto import SecretBox
 from app.infrastructure.browser.playwright_runner import BrowserFetchResult
+from app.infrastructure.http_safety import validate_outbound_url
 from app.main import create_app
 from app.modules.email.domain import GMAIL_READONLY_SCOPE, TopicName, TrayName
 from app.modules.email.errors import ClassifierRateLimitError
@@ -30,7 +32,7 @@ from app.modules.email.ports import (
     TriageResult,
     UpsertEmailData,
 )
-from app.modules.jobs.ports import RawJobCandidate
+from app.modules.jobs.ports import BoardFetchResult, JobWatchRecord, RawJobCandidate
 from app.modules.news.domain import (
     DEFAULT_AI_RSS_SOURCES,
     DEFAULT_MULTI_SOURCE_SEEDS,
@@ -59,7 +61,6 @@ from tests.conftest import (
     FakeDatabaseHealthChecker,
     FakeGmailClient,
     FakeGmailOAuthClient,
-    FakeJobSourceAdapter,
     InMemoryEmailRepository,
     InMemoryJobRepository,
     InMemoryNewsRepository,
@@ -735,6 +736,221 @@ def _seed_fake_gmail_client(client: FakeGmailClient) -> None:
     }
 
 
+class _ScenarioJobBoardAdapter:
+    """Deterministic multi-track Job Scout board adapter for E2E scenarios."""
+
+    def __init__(self, board_name: str, state: dict[str, str]) -> None:
+        self._board_name = board_name
+        self._state = state
+
+    @property
+    def board_name(self) -> str:
+        return self._board_name
+
+    async def fetch(self, *, watch: JobWatchRecord, results_limit: int) -> BoardFetchResult:
+        _ = results_limit
+        now = datetime.now(UTC)
+        scenario = self._state.get("jobs_scenario", "baseline")
+
+        if self._board_name == "linkedin":
+            candidates = [
+                RawJobCandidate(
+                    board="linkedin",
+                    external_id="e2e-li-ai-1",
+                    apply_url="https://vn.linkedin.com/jobs/view/e2e-ai-1",
+                    title="Senior AI Engineer",
+                    company="Acme AI Vietnam",
+                    location_raw="TP.HCM",
+                    country="Vietnam",
+                    city="Ho Chi Minh City",
+                    description_raw=(
+                        "<script>window.__jobsXss = true;</script>"
+                        '<img src=x onerror="window.__jobsXss=true">'
+                        "<p>Build production RAG agents and LLM systems.</p>"
+                        "<p>Lương 40 - 60 triệu.</p>"
+                    ),
+                    posted_at=now - timedelta(hours=2),
+                    expires_at=now + timedelta(days=7),
+                    source_tags=("Python", "PyTorch", "RAG"),
+                ),
+            ]
+            if scenario == "baseline":
+                candidates.append(
+                    RawJobCandidate(
+                        board="linkedin",
+                        external_id="e2e-li-qa-2",
+                        apply_url="https://vn.linkedin.com/jobs/view/e2e-qa-2",
+                        title="Junior QA Tester",
+                        company="Legacy Outsourcing",
+                        location_raw="Hanoi",
+                        country="Vietnam",
+                        city="Hanoi",
+                        description_raw="<p>Manual QA testing role closing soon.</p>",
+                        posted_at=now - timedelta(days=2),
+                        expires_at=now + timedelta(days=1),
+                        source_tags=("QA", "Selenium"),
+                    )
+                )
+            return BoardFetchResult(board="linkedin", candidates=tuple(candidates))
+
+        if self._board_name == "indeed":
+            return BoardFetchResult(
+                board="indeed",
+                candidates=(
+                    RawJobCandidate(
+                        board="indeed",
+                        external_id="e2e-in-1",
+                        apply_url="https://vn.indeed.com/viewjob?jk=e2e-in-1",
+                        title="Remote Backend Engineer",
+                        company="Global Systems",
+                        location_raw="Remote",
+                        country="USA",
+                        description_raw="<p>FastAPI &amp; PostgreSQL distributed services.</p>",
+                        posted_at=now - timedelta(hours=3),
+                        salary_min_amount=3000,
+                        salary_max_amount=4500,
+                        salary_currency="USD",
+                        salary_interval="monthly",
+                        is_remote=True,
+                        source_tags=("Python", "FastAPI", "PostgreSQL"),
+                    ),
+                ),
+            )
+
+        if self._board_name == "ats":
+            anthropic_url = "https://boards.greenhouse.io/anthropic"
+            if anthropic_url not in watch.ats_urls:
+                return BoardFetchResult(board="ats", candidates=())
+            ats_candidates: list[RawJobCandidate] = [
+                RawJobCandidate(
+                    board="ats",
+                    external_id="e2e-gh-rs-2",
+                    apply_url="https://boards.greenhouse.io/anthropic/jobs/e2e-rs-2",
+                    title="Research Scientist (ATS)",
+                    company="Anthropic",
+                    location_raw="San Francisco, CA",
+                    country="USA",
+                    description_raw="<p>Alignment research and frontier evals.</p>",
+                    posted_at=now - timedelta(hours=5),
+                    salary_min_amount=220_000,
+                    salary_max_amount=300_000,
+                    salary_currency="USD",
+                    salary_interval="yearly",
+                    is_remote=False,
+                    ats_board_url=anthropic_url,
+                    source_tags=("Research", "PyTorch"),
+                ),
+            ]
+            if scenario == "baseline":
+                ats_candidates.insert(
+                    0,
+                    RawJobCandidate(
+                        board="ats",
+                        external_id="e2e-gh-ai-1",
+                        apply_url="https://boards.greenhouse.io/anthropic/jobs/e2e-ai-1",
+                        title="Senior AI Engineer",
+                        company="Acme AI Vietnam",
+                        location_raw="Ho Chi Minh City",
+                        country="Vietnam",
+                        city="Ho Chi Minh City",
+                        description_raw="<p>Direct ATS Senior AI Engineer listing.</p>",
+                        posted_at=now - timedelta(hours=2),
+                        ats_board_url=anthropic_url,
+                        source_tags=("greenhouse", "LLM"),
+                    ),
+                )
+            return BoardFetchResult(
+                board="ats",
+                candidates=tuple(ats_candidates),
+                board_scan_complete=True,
+                completed_ats_urls=(anthropic_url,),
+            )
+
+        if self._board_name == "topdev":
+            return BoardFetchResult(
+                board="topdev",
+                candidates=(
+                    RawJobCandidate(
+                        board="topdev",
+                        external_id="e2e-td-ai-1",
+                        apply_url="https://topdev.vn/detail-jobs/senior-ai-engineer-acme-1",
+                        title="Senior AI Engineer",
+                        company="Công ty TNHH Acme AI Vietnam",
+                        location_raw="Ho Chi Minh",
+                        country="Vietnam",
+                        city="Ho Chi Minh City",
+                        description_raw=(
+                            "<script>window.__jobsXss = true;</script>"
+                            '<img src=x onerror="window.__jobsXss=true">'
+                            "<p>Build production RAG agents and LLM pipelines with LangGraph. "
+                            "Lương 40 - 60 triệu.</p>"
+                        ),
+                        posted_at=now - timedelta(hours=2),
+                        salary_min_amount=40_000_000,
+                        salary_max_amount=60_000_000,
+                        salary_currency="VND",
+                        salary_interval="monthly",
+                        salary_raw="40 - 60 triệu",
+                        source_tags=("LangGraph", "AI"),
+                    ),
+                ),
+            )
+
+        if self._board_name == "vietnamworks":
+            return BoardFetchResult(
+                board="vietnamworks",
+                candidates=(
+                    RawJobCandidate(
+                        board="vietnamworks",
+                        external_id="e2e-vnw-1",
+                        apply_url="https://www.vietnamworks.com/ky-su-du-lieu-e2e-1-jv",
+                        title="Kỹ sư Dữ liệu (Data Engineer)",
+                        company="VNPay Digital",
+                        location_raw="TP. Hồ Chí Minh",
+                        country="Vietnam",
+                        city="Ho Chi Minh City",
+                        description_raw=(
+                            "<p>Xây dựng hệ thống ETL và kho dữ liệu Spark, Airflow. "
+                            "Lương 30 - 50 triệu.</p>"
+                        ),
+                        posted_at=now - timedelta(hours=4),
+                        native_role_category="data",
+                        native_work_mode="hybrid",
+                        source_tags=("Spark", "Airflow", "SQL"),
+                    ),
+                ),
+            )
+
+        if self._board_name == "itviec":
+            return BoardFetchResult(
+                board="itviec",
+                candidates=(
+                    RawJobCandidate(
+                        board="itviec",
+                        external_id="e2e-itv-1",
+                        apply_url="https://itviec.com/it-jobs/devops-cloud-engineer-saigon-e2e",
+                        title="DevOps / Cloud Engineer",
+                        company="Saigon Cloud Tech",
+                        location_raw="Da Nang",
+                        country="Vietnam",
+                        city="Da Nang",
+                        description_raw=(
+                            "<p>Kubernetes, Terraform, AWS infrastructure in Da Nang.</p>"
+                        ),
+                        posted_at=now - timedelta(hours=6),
+                        salary_min_amount=2500,
+                        salary_max_amount=3500,
+                        salary_currency="USD",
+                        salary_interval="monthly",
+                        native_work_mode="onsite",
+                        source_tags=("Kubernetes", "Terraform", "AWS"),
+                    ),
+                ),
+            )
+
+        return BoardFetchResult(board=self._board_name, candidates=())
+
+
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
@@ -744,7 +960,7 @@ def build_e2e_app() -> object:
     email_gmail_client = FakeGmailClient()
     e2e_classifier = _DeterministicE2EClassifier()
     _seed_fake_gmail_client(email_gmail_client)
-    state = {"scenario": "baseline"}
+    state = {"scenario": "baseline", "jobs_scenario": "baseline"}
     asyncio.run(repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES))
     probe_client = httpx.AsyncClient(transport=httpx.MockTransport(_e2e_mock_transport))
     multi_source_client = httpx.AsyncClient(
@@ -785,46 +1001,14 @@ def build_e2e_app() -> object:
         email_repository=email_repo,
         job_repository=job_repo,
         job_adapters={
-            "linkedin": FakeJobSourceAdapter(
-                board_name="linkedin",
-                candidates=[
-                    RawJobCandidate(
-                        board="linkedin",
-                        external_id="e2e-li-1",
-                        apply_url="https://vn.linkedin.com/jobs/view/e2e-ai-1",
-                        title="Senior AI Engineer",
-                        company="Acme AI Vietnam",
-                        location_raw="TP.HCM",
-                        country="Vietnam",
-                        description_raw="<p>Build RAG agents. Lương 40 - 60 triệu.</p>",
-                        posted_at=datetime.now(UTC),
-                        source_tags=("Python", "PyTorch", "RAG"),
-                    )
-                ],
-            ),
-            "indeed": FakeJobSourceAdapter(
-                board_name="indeed",
-                candidates=[
-                    RawJobCandidate(
-                        board="indeed",
-                        external_id="e2e-in-1",
-                        apply_url="https://vn.indeed.com/viewjob?jk=e2e-in-1",
-                        title="Remote Backend Engineer",
-                        company="Global Systems",
-                        location_raw="Remote",
-                        country="USA",
-                        description_raw="<p>FastAPI & PostgreSQL services.</p>",
-                        posted_at=datetime.now(UTC),
-                        salary_min_amount=3000,
-                        salary_max_amount=4500,
-                        salary_currency="USD",
-                        salary_interval="monthly",
-                        is_remote=True,
-                        source_tags=("Python", "FastAPI", "PostgreSQL"),
-                    )
-                ],
-            ),
+            "linkedin": _ScenarioJobBoardAdapter("linkedin", state),
+            "indeed": _ScenarioJobBoardAdapter("indeed", state),
+            "ats": _ScenarioJobBoardAdapter("ats", state),
+            "topdev": _ScenarioJobBoardAdapter("topdev", state),
+            "vietnamworks": _ScenarioJobBoardAdapter("vietnamworks", state),
+            "itviec": _ScenarioJobBoardAdapter("itviec", state),
         },
+        job_url_validator=lambda url: validate_outbound_url(url, host_resolver=_e2e_dns_resolver),
         gmail_oauth_client=email_oauth_client,
         gmail_client=email_gmail_client,
         email_classifier=e2e_classifier,
@@ -895,6 +1079,7 @@ def build_e2e_app() -> object:
     @test_router.post("/reset")
     async def reset_e2e_state(scenario: str = Query(default="baseline")) -> dict[str, str]:
         state["scenario"] = scenario
+        state["jobs_scenario"] = "baseline"
         if app.state.container.email_drainer is not None:
             await app.state.container.email_drainer.shutdown()
         repo.articles.clear()
@@ -1629,6 +1814,17 @@ def build_e2e_app() -> object:
             "today": today_local.isoformat(),
             "yesterday": yesterday_local.isoformat(),
         }
+
+    @test_router.post("/jobs/prepare-followup-prune")
+    async def prepare_jobs_followup_prune() -> dict[str, object]:
+        state["jobs_scenario"] = "followup"
+        past_ts = datetime.now(UTC) - timedelta(hours=2)
+        expired_titles: list[str] = []
+        for posting_id, posting in list(job_repo.postings.items()):
+            if posting.title == "Junior QA Tester":
+                job_repo.postings[posting_id] = replace(posting, expires_at=past_ts)
+                expired_titles.append(posting.title)
+        return {"jobs_scenario": "followup", "expired_titles": expired_titles}
 
     app.include_router(test_router)
     return app

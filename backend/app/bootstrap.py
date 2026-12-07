@@ -74,6 +74,7 @@ from app.modules.news.service import (
     OwnerScraperCredentialStore,
 )
 from app.workers.email_scheduler import EmailSyncScheduler
+from app.workers.jobs_scheduler import JobsSyncScheduler
 from app.workers.news_scheduler import NewsSyncScheduler
 
 
@@ -95,6 +96,7 @@ class AppContainer:
     email_drainer: EmailTriageDrainer | None = None
     news_scheduler: NewsSyncScheduler | None = None
     email_scheduler: EmailSyncScheduler | None = None
+    jobs_scheduler: JobsSyncScheduler | None = None
     db_manager: DatabaseManager | None = None
     http_client: httpx.AsyncClient | None = None
     browser_runner: BrowserPageFetcher | None = None
@@ -126,6 +128,7 @@ def build_container(
     job_adapters: Mapping[str, JobSourceAdapter] | None = None,
     job_enricher: JobEnricher | None = None,
     job_url_validator: UrlValidator | None = None,
+    jobs_scheduler: JobsSyncScheduler | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -446,6 +449,20 @@ def build_container(
     )
     jobs_facade = JobsPublicFacade(jobs_service)
 
+    resolved_jobs_scheduler: JobsSyncScheduler | None = None
+    if settings.jobs_scheduler_enabled:
+        resolved_jobs_scheduler = (
+            jobs_scheduler
+            if jobs_scheduler is not None
+            else JobsSyncScheduler(
+                jobs_service=jobs_service,
+                owner_id=settings.owner_id,
+                owner_email=settings.owner_email,
+                interval_seconds=float(settings.jobs_sync_interval_minutes) * 60.0,
+                run_timeout_seconds=settings.jobs_sync_timeout_seconds + 15.0,
+            )
+        )
+
     return AppContainer(
         settings=settings,
         gmail_oauth_settings=resolved_gmail_oauth,
@@ -461,6 +478,7 @@ def build_container(
         email_drainer=email_drainer,
         news_scheduler=resolved_scheduler,
         email_scheduler=resolved_email_scheduler,
+        jobs_scheduler=resolved_jobs_scheduler,
         db_manager=db_manager,
         http_client=http_client,
         browser_runner=owned_browser_runner,

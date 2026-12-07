@@ -16,6 +16,7 @@ from app.modules.jobs.domain import (
     SeniorityLevel,
     WorkMode,
 )
+from app.modules.jobs.errors import JobPostingNotFoundError
 from app.modules.jobs.ports import JobPostingFilters, JobPostingRecord
 from app.modules.jobs.service import JobsService
 
@@ -173,7 +174,7 @@ class JobsPublicFacade:
     ) -> JobPostingDetailDTO | None:
         try:
             record = await self._service.get_posting(actor=actor, posting_id=posting_id)
-        except Exception:
+        except JobPostingNotFoundError:
             return None
         return _to_detail_dto(record)
 

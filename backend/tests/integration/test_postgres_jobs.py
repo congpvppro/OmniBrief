@@ -17,9 +17,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from app.core.actor import ActorContext
 from app.main import create_app
+from app.modules.jobs.errors import JobPostingNotFoundError
 from app.modules.jobs.models import JobSyncRunModel
 from app.modules.jobs.ports import BoardFetchResult, JobWatchRecord, RawJobCandidate
+from app.modules.jobs.public import JobsPublicFacade
 from tests.conftest import (
     DEFAULT_TEST_OWNER_ID,
     make_test_email_settings,
@@ -175,9 +178,45 @@ async def test_jobs_migrations_partial_index_onboarding_and_postings_postgres() 
             del_watch = await cli.delete(f"/api/v1/jobs/watches/{watch_id}")
             assert del_watch.status_code == 204
 
+            # Verify JobsPublicFacade read, bookmark, and cross-owner isolation on PostgreSQL.
+            posting_id = postings_data["postings"][0]["id"]
+            facade = JobsPublicFacade(app.state.container.jobs_service)
+            owner_actor = ActorContext(
+                user_id=DEFAULT_TEST_OWNER_ID,
+                email="owner@omnibrief.local",
+                auth_mode="cookie",
+            )
+            other_actor = ActorContext(
+                user_id=uuid4(),
+                email="other@omnibrief.local",
+                auth_mode="cookie",
+            )
+            facade_hits = await facade.search_jobs(
+                actor=owner_actor,
+                query="RAG",
+                role_category="ai_ml",
+                limit=5,
+            )
+            assert len(facade_hits) == 1
+            assert facade_hits[0].id == UUID(posting_id)
+            assert await facade.search_jobs(actor=other_actor, query="RAG", limit=5) == []
+
+            facade_detail = await facade.get_job_detail(
+                actor=owner_actor, posting_id=UUID(posting_id)
+            )
+            assert facade_detail is not None
+            assert len(facade_detail.seen_sources) == 2
+            assert (
+                await facade.get_job_detail(actor=other_actor, posting_id=UUID(posting_id)) is None
+            )
+            with pytest.raises(JobPostingNotFoundError):
+                await facade.bookmark_job(actor=other_actor, posting_id=UUID(posting_id))
+
+            bookmarked = await facade.bookmark_job(actor=owner_actor, posting_id=UUID(posting_id))
+            assert bookmarked.status == "saved"
+
             # Verify Ticket 05 PostgreSQL deadline pruning, saved/applied protection,
             # include_expired filtering, and manual DELETE /postings/{posting_id}.
-            posting_id = postings_data["postings"][0]["id"]
             save_resp = await cli.patch(
                 f"/api/v1/jobs/postings/{posting_id}/status",
                 json={"status": "saved"},
