@@ -7,8 +7,10 @@ import {
   RefreshCw,
   Rss,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import type { OwnerSession } from "../../shared/api/types";
+import { ResizeHandle } from "../../shared/layout/ResizeHandle";
+import { useElementWidth, useResizableWidth } from "../../shared/layout/useResizableWidth";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
 import { EmailWorkspace } from "../email/EmailWorkspace";
@@ -139,6 +141,16 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
   const [isSourcesOpen, setSourcesOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const sourcesButtonRef = useRef<HTMLButtonElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const stageWidth = useElementWidth(stageRef, 1040);
+  const readerResize = useResizableWidth({
+    storageKey: "omnibrief_pane_news_reader_width",
+    defaultWidth: Math.round(stageWidth * 0.44),
+    minWidth: 320,
+    maxWidth: () => Math.max(320, Math.min(Math.floor(stageWidth * 0.65), Math.floor(stageWidth - 320))),
+    direction: "left",
+  });
+
   const handleCloseSources = useCallback(() => {
     setSourcesOpen(false);
     sourcesButtonRef.current?.focus();
@@ -151,6 +163,37 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
     return () => window.clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    if (!selectedArticle) {
+      return;
+    }
+    function handleKeyDown(event: KeyboardEvent): void {
+      if (event.defaultPrevented || event.key !== "Escape") {
+        return;
+      }
+      if (
+        document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !==
+        null
+      ) {
+        return;
+      }
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName.toLowerCase() === "input" ||
+          target.tagName.toLowerCase() === "textarea" ||
+          target.tagName.toLowerCase() === "select" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      selectArticle(null);
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [selectArticle, selectedArticle]);
+
   const activeDateIso = filters.date ?? (brief?.date || new Date().toISOString().slice(0, 10));
   const articleCount = brief?.total ?? 0;
   const combinedError = briefErrorMessage ?? errorMessage;
@@ -161,10 +204,16 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
   const hasNextPage = currentOffset + articles.length < articleCount;
 
   return (
-    <>
-      <main id="main-content" className="flex flex-col min-w-0">
+    <div
+      ref={stageRef}
+      className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row lg:h-full lg:overflow-hidden"
+    >
+      <main
+        id="main-content"
+        className="flex-1 min-w-0 lg:min-w-[320px] min-h-0 flex flex-col lg:h-full lg:overflow-hidden"
+      >
         <header
-          className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
           style={{ borderColor: "var(--border-hairline)" }}
         >
           <div>
@@ -182,7 +231,7 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
               </span>
             </div>
             <p
-              className="font-mono-tech text-[13px] mt-1"
+              className="font-mono-tech text-[13px] mt-1 mb-0"
               style={{ color: "var(--ink-muted)" }}
               title={lastSyncTimestamp ? `Last sync timestamp: ${lastSyncTimestamp}` : undefined}
             >
@@ -217,174 +266,195 @@ function DailyBriefWorkspace({ errorMessage = null }: { errorMessage?: string | 
           </div>
         </header>
 
-        <BriefFilterBar
-          briefDates={briefDates}
-          timezone={datesTimezone}
-          facets={facets}
-          filters={filters}
-          hasActiveFilters={hasActiveFilters}
-          onSelectDate={setDate}
-          onSelectCategory={setCategory}
-          onSelectSourceType={setSourceType}
-          onSelectSourceId={setSourceId}
-          onSelectTag={setTag}
-          onChangeQuery={setQuery}
-          onResetFilters={resetFilters}
-        />
+        <div data-testid="news-scroll-pane" className="flex-1 min-h-0 flex flex-col overflow-y-auto">
+          <BriefFilterBar
+            briefDates={briefDates}
+            timezone={datesTimezone}
+            facets={facets}
+            filters={filters}
+            hasActiveFilters={hasActiveFilters}
+            onSelectDate={setDate}
+            onSelectCategory={setCategory}
+            onSelectSourceType={setSourceType}
+            onSelectSourceId={setSourceId}
+            onSelectTag={setTag}
+            onChangeQuery={setQuery}
+            onResetFilters={resetFilters}
+          />
 
-        {syncNotice && (
-          <div className="px-6 pt-4">
-            <div
-              role="status"
-              className="flex items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
-              style={{
-                backgroundColor: "var(--accent-soft)",
-                borderColor: "var(--border-hairline)",
-                color: "var(--ink-primary)",
-              }}
-            >
-              <span>{syncNotice}</span>
-            </div>
-          </div>
-        )}
-
-        {combinedError && (
-          <div className="px-6 pt-4">
-            <div
-              role="alert"
-              className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
-              style={{
-                backgroundColor: "var(--danger-soft)",
-                borderColor: "var(--danger)",
-                color: "var(--danger)",
-              }}
-            >
-              <span>{combinedError}</span>
-              {briefErrorMessage && (
-                <button
-                  type="button"
-                  onClick={() => void reload()}
-                  disabled={isLoading || isSyncing}
-                  className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
-                >
-                  Retry
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        <section
-          aria-label="Daily Brief articles"
-          className={
-            articles.length > 0
-              ? "flex-1 p-6 overflow-y-auto space-y-4"
-              : "flex-1 flex items-center justify-center p-6"
-          }
-        >
-          {isLoading ? (
-            <p
-              className="font-mono-tech text-[13px]"
-              role="status"
-              style={{ color: "var(--ink-muted)" }}
-            >
-              Loading Daily Brief...
-            </p>
-          ) : articles.length === 0 ? (
-            hasActiveFilters ? (
+          {syncNotice && (
+            <div className="px-6 pt-4">
               <div
-                className="max-w-md w-full p-6 rounded-lg border space-y-3"
+                role="status"
+                className="flex items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
                 style={{
-                  backgroundColor: "var(--bg-surface)",
+                  backgroundColor: "var(--accent-soft)",
                   borderColor: "var(--border-hairline)",
+                  color: "var(--ink-primary)",
                 }}
               >
-                <h2 className="text-[17px] font-semibold m-0">No matching articles</h2>
-                <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-                  No articles match your active date, source, tag, or search filters.
-                </p>
-                <button
-                  type="button"
-                  onClick={resetFilters}
-                  className="ob-btn ob-btn-secondary text-[13px]"
-                >
-                  Reset filters
-                </button>
+                <span>{syncNotice}</span>
               </div>
-            ) : (
-              <div
-                className="max-w-md w-full p-6 rounded-xl border"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  borderColor: "var(--border-hairline)",
-                }}
-              >
-                <p
-                  className="font-mono-tech text-[12px] font-medium mb-2"
-                  style={{ color: "var(--accent)" }}
-                >
-                  Ready for ingestion
-                </p>
-                <h2 className="font-editorial text-[21px] font-medium m-0">No curated articles yet</h2>
-                <p
-                  className="text-[14px] leading-relaxed mt-2 mb-0"
-                  style={{ color: "var(--ink-muted)" }}
-                >
-                  Click Sync Now to fetch pre-seeded AI sources, filter duplicates, and generate
-                  ranked Vietnamese summaries.
-                </p>
-              </div>
-            )
-          ) : (
-            <>
-              <ArticleList
-                articles={articles}
-                selectedArticleId={selectedArticleId}
-                onSelectArticle={selectArticle}
-              />
-
-              {(hasPrevPage || hasNextPage) && (
-                <div
-                  className="flex items-center justify-between pt-3 border-t"
-                  style={{ borderColor: "var(--border-hairline)" }}
-                >
-                  <span className="font-mono-tech text-[13px]" style={{ color: "var(--ink-muted)" }}>
-                    Showing {currentOffset + 1}–{currentOffset + articles.length} of {articleCount}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={!hasPrevPage}
-                      onClick={() => setOffset(Math.max(0, currentOffset - currentLimit))}
-                      className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
-                    >
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!hasNextPage}
-                      onClick={() => setOffset(currentOffset + currentLimit)}
-                      className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
-                    >
-                      Next
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
+            </div>
           )}
-        </section>
+
+          {combinedError && (
+            <div className="px-6 pt-4">
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-md border text-[13px] leading-snug"
+                style={{
+                  backgroundColor: "var(--danger-soft)",
+                  borderColor: "var(--danger)",
+                  color: "var(--danger)",
+                }}
+              >
+                <span>{combinedError}</span>
+                {briefErrorMessage && (
+                  <button
+                    type="button"
+                    onClick={() => void reload()}
+                    disabled={isLoading || isSyncing}
+                    className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          <section
+            aria-label="Daily Brief articles"
+            className={
+              articles.length > 0
+                ? "flex-1 p-6 space-y-4"
+                : "flex-1 flex items-center justify-center p-6"
+            }
+          >
+            {isLoading ? (
+              <p
+                className="font-mono-tech text-[13px]"
+                role="status"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                Loading Daily Brief...
+              </p>
+            ) : articles.length === 0 ? (
+              hasActiveFilters ? (
+                <div
+                  className="max-w-md w-full p-6 rounded-lg border space-y-3"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-hairline)",
+                  }}
+                >
+                  <h2 className="text-[17px] font-semibold m-0">No matching articles</h2>
+                  <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
+                    No articles match your active date, source, tag, or search filters.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="ob-btn ob-btn-secondary text-[13px]"
+                  >
+                    Reset filters
+                  </button>
+                </div>
+              ) : (
+                <div
+                  className="max-w-md w-full p-6 rounded-xl border"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-hairline)",
+                  }}
+                >
+                  <p
+                    className="font-mono-tech text-[12px] font-medium mb-2"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    Ready for ingestion
+                  </p>
+                  <h2 className="font-editorial text-[21px] font-medium m-0">No curated articles yet</h2>
+                  <p
+                    className="text-[14px] leading-relaxed mt-2 mb-0"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    Click Sync Now to fetch pre-seeded AI sources, filter duplicates, and generate
+                    ranked Vietnamese summaries.
+                  </p>
+                </div>
+              )
+            ) : (
+              <>
+                <ArticleList
+                  articles={articles}
+                  selectedArticleId={selectedArticleId}
+                  timezone={datesTimezone}
+                  onSelectArticle={selectArticle}
+                  onDeselectArticle={() => selectArticle(null)}
+                />
+
+                {(hasPrevPage || hasNextPage) && (
+                  <div
+                    className="flex items-center justify-between pt-3 border-t"
+                    style={{ borderColor: "var(--border-hairline)" }}
+                  >
+                    <span className="font-mono-tech text-[13px]" style={{ color: "var(--ink-muted)" }}>
+                      Showing {currentOffset + 1}–{currentOffset + articles.length} of {articleCount}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!hasPrevPage}
+                        onClick={() => setOffset(Math.max(0, currentOffset - currentLimit))}
+                        className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!hasNextPage}
+                        onClick={() => setOffset(currentOffset + currentLimit)}
+                        className="ob-btn ob-btn-secondary min-h-[34px] px-3 text-[13px]"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        </div>
       </main>
 
-      <ArticleReaderPane
-        article={selectedArticle}
-        timezone={datesTimezone}
-        onClose={() => selectArticle(null)}
-        onSelectTag={(clickedTag) => setTag(filters.tag === clickedTag ? null : clickedTag)}
-      />
+      {selectedArticle !== null && (
+        <>
+          <ResizeHandle
+            label="Resize news split pane"
+            value={readerResize.width}
+            min={readerResize.clampedMin}
+            max={readerResize.clampedMax}
+            isDragging={readerResize.isDragging}
+            onPointerDown={readerResize.handlePointerDown}
+            onKeyDown={readerResize.handleKeyDown}
+            onReset={readerResize.resetWidth}
+            testId="news-reader-resize-handle"
+          />
+
+          <ArticleReaderPane
+            article={selectedArticle}
+            timezone={datesTimezone}
+            width={readerResize.width}
+            onClose={() => selectArticle(null)}
+            onSelectTag={(clickedTag) => setTag(filters.tag === clickedTag ? null : clickedTag)}
+          />
+        </>
+      )}
 
       <SourcesModal isOpen={isSourcesOpen} onClose={handleCloseSources} />
-    </>
+    </div>
   );
 }
 
@@ -397,6 +467,13 @@ export function WorkspaceShell({
   errorMessage = null,
 }: WorkspaceShellProps) {
   const [activeTab, setActiveTab] = useState<ActiveModuleTab>(readInitialTab);
+  const railResize = useResizableWidth({
+    storageKey: "omnibrief_pane_rail_width",
+    defaultWidth: 232,
+    minWidth: 192,
+    maxWidth: 340,
+    direction: "right",
+  });
 
   const selectTab = useCallback((tab: ActiveModuleTab) => {
     setActiveTab(tab);
@@ -411,15 +488,16 @@ export function WorkspaceShell({
     }
   }, []);
 
-  const gridColumnsClass =
-    activeTab === "jobs"
-      ? "lg:grid-cols-[232px_minmax(0,1fr)]"
-      : "lg:grid-cols-[232px_minmax(0,1fr)_minmax(360px,42%)]";
+  const railStyle: CSSProperties & Record<"--rail-width", string> = {
+    backgroundColor: "var(--bg-rail)",
+    borderColor: "var(--border-hairline)",
+    "--rail-width": `${railResize.width}px`,
+  };
 
   return (
     <div
       data-testid="workspace-shell-grid"
-      className={`min-h-screen flex flex-col lg:grid ${gridColumnsClass}`}
+      className="min-h-screen flex flex-col lg:h-screen lg:overflow-hidden lg:flex-row"
       style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-primary)" }}
     >
       <a className="skip-link" href="#main-content">
@@ -429,11 +507,8 @@ export function WorkspaceShell({
       {/* Left Navigation Rail */}
       <aside
         aria-label="Workspace navigation"
-        className="flex flex-col justify-between border-b lg:border-b-0 lg:border-r p-4"
-        style={{
-          backgroundColor: "var(--bg-rail)",
-          borderColor: "var(--border-hairline)",
-        }}
+        className="w-full lg:w-[var(--rail-width)] lg:shrink-0 lg:h-full lg:overflow-y-auto flex flex-col justify-between border-b lg:border-b-0 lg:border-r p-4"
+        style={railStyle}
       >
         <div className="space-y-6">
           <div className="flex items-center justify-between px-1.5 pt-1">
@@ -561,6 +636,18 @@ export function WorkspaceShell({
           </div>
         </div>
       </aside>
+
+      <ResizeHandle
+        label="Resize navigation rail"
+        value={railResize.width}
+        min={railResize.clampedMin}
+        max={railResize.clampedMax}
+        isDragging={railResize.isDragging}
+        onPointerDown={railResize.handlePointerDown}
+        onKeyDown={railResize.handleKeyDown}
+        onReset={railResize.resetWidth}
+        testId="rail-resize-handle"
+      />
 
       {activeTab === "jobs" ? (
         <JobsWorkspace errorMessage={errorMessage} />

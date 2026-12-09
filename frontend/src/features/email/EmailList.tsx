@@ -7,9 +7,15 @@ interface EmailListProps {
   emails: EmailItem[];
   selectedEmailId: string | null;
   onSelectEmail: (emailId: string) => void;
+  onDeselectEmail?: () => void;
 }
 
-export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListProps) {
+export function EmailList({
+  emails,
+  selectedEmailId,
+  onSelectEmail,
+  onDeselectEmail,
+}: EmailListProps) {
   const listRef = useRef<HTMLUListElement | null>(null);
 
   useEffect(() => {
@@ -40,6 +46,15 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
         const isUnread = !email.is_read;
         const isUrgent = email.urgency !== null && email.urgency >= 4;
         const senderLabel = email.from_name || email.from_email;
+        const hasBadges = Boolean(
+          email.tray ||
+            email.topic ||
+            email.urgency !== null ||
+            email.is_personal !== null ||
+            email.low_confidence ||
+            email.is_reply_to_me ||
+            email.has_unsubscribe,
+        );
 
         return (
           <li
@@ -56,8 +71,14 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
                 data-email-row="true"
                 data-email-id={email.id}
                 aria-pressed={isSelected}
-                onClick={() => onSelectEmail(email.id)}
-                className="w-full text-left p-4 rounded-xl cursor-pointer"
+                onClick={() => {
+                  if (isSelected && onDeselectEmail) {
+                    onDeselectEmail();
+                  } else {
+                    onSelectEmail(email.id);
+                  }
+                }}
+                className={`w-full text-left p-4 ${hasBadges ? "pb-4" : "pb-11"} rounded-xl cursor-pointer`}
               >
                 <div className="flex items-center justify-between gap-3 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
@@ -108,14 +129,8 @@ export function EmailList({ emails, selectedEmailId, onSelectEmail }: EmailListP
                   {email.snippet}
                 </p>
 
-                {(email.tray ||
-                  email.topic ||
-                  email.urgency !== null ||
-                  email.is_personal !== null ||
-                  email.low_confidence ||
-                  email.is_reply_to_me ||
-                  email.has_unsubscribe) && (
-                  <div className="flex flex-wrap items-center gap-1.5 mt-2.5 pr-16">
+                {hasBadges && (
+                  <div className="flex flex-wrap items-center gap-1.5 mt-2.5 pr-20 min-h-[26px]">
                     {email.tray && (
                       <span
                         className="font-mono-tech text-[12px] px-2 py-0.5 rounded border"

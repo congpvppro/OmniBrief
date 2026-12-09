@@ -6,12 +6,15 @@ const DANGEROUS_HTML_TOKEN = "dangerouslySetInnerHTML";
 const UNSAFE_API_CAST_PATTERN = /\bas\s+(?!const\b|Record<string,\s*unknown>)[A-Za-z_]/;
 const EXPLICIT_ANY_PATTERN = /(?:\bas\s+any\b|:\s*any\b)/;
 const TS_SUPPRESSION_PATTERN = /@ts-ignore\b|@ts-nocheck\b/;
+const TAILWIND_IMPORT_PATTERN = /@import\s+["']tailwindcss["']/;
+const LAYER_COMPONENTS_PATTERN = /@layer\s+components\b/;
+const OB_COMPONENT_SELECTOR_PATTERN = /(?:^|,)\s*\.ob-[A-Za-z0-9_-]+/;
 
 function toPosixPath(filePath) {
   return filePath.split(path.sep).join("/");
 }
 
-function walkSourceFiles(dirPath) {
+function walkFilesByExtensions(dirPath, extensions) {
   if (!fs.existsSync(dirPath)) {
     return [];
   }
@@ -23,9 +26,9 @@ function walkSourceFiles(dirPath) {
     }
     const fullPath = path.join(dirPath, entry.name);
     if (entry.isDirectory()) {
-      results.push(...walkSourceFiles(fullPath));
+      results.push(...walkFilesByExtensions(fullPath, extensions));
     } else if (
-      (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) &&
+      extensions.some((ext) => entry.name.endsWith(ext)) &&
       !entry.name.endsWith(".test.ts") &&
       !entry.name.endsWith(".test.tsx")
     ) {
@@ -33,6 +36,75 @@ function walkSourceFiles(dirPath) {
     }
   }
   return results;
+}
+
+function scanCssLayerGuardrails(relPath, content) {
+  if (!TAILWIND_IMPORT_PATTERN.test(content)) {
+    return [];
+  }
+  const violations = [];
+  const lines = content.split(/\r?\n/);
+  let braceDepth = 0;
+  let layerComponentsStartDepth = null;
+  let pendingLayerComponents = false;
+  let inBlockComment = false;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx];
+    const lineNo = idx + 1;
+
+    let clean = "";
+    for (let i = 0; i < rawLine.length; i += 1) {
+      if (inBlockComment) {
+        if (rawLine[i] === "*" && rawLine[i + 1] === "/") {
+          inBlockComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (rawLine[i] === "/" && rawLine[i + 1] === "*") {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+      clean += rawLine[i];
+    }
+
+    if (layerComponentsStartDepth === null && LAYER_COMPONENTS_PATTERN.test(clean)) {
+      pendingLayerComponents = true;
+    }
+
+    if (
+      layerComponentsStartDepth === null &&
+      !pendingLayerComponents &&
+      OB_COMPONENT_SELECTOR_PATTERN.test(clean)
+    ) {
+      violations.push({
+        rule: "UI-06/CSS-LAYER",
+        file: relPath,
+        line: lineNo,
+        message:
+          "Custom `.ob-*` component selector declared outside `@layer components`; wrap it in `@layer components { ... }` so Tailwind v4 utilities are not overridden.",
+      });
+    }
+
+    for (let i = 0; i < clean.length; i += 1) {
+      if (clean[i] === "{") {
+        if (pendingLayerComponents) {
+          layerComponentsStartDepth = braceDepth;
+          pendingLayerComponents = false;
+        }
+        braceDepth += 1;
+      } else if (clean[i] === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+        if (layerComponentsStartDepth !== null && braceDepth <= layerComponentsStartDepth) {
+          layerComponentsStartDepth = null;
+        }
+      }
+    }
+  }
+
+  return violations;
 }
 
 function isCommentOrImportLine(trimmedLine) {
@@ -46,7 +118,14 @@ function isCommentOrImportLine(trimmedLine) {
 
 export function scanFrontendGuardrails(srcRoot) {
   const violations = [];
-  const files = walkSourceFiles(srcRoot).sort();
+  const files = walkFilesByExtensions(srcRoot, [".ts", ".tsx"]).sort();
+  const cssFiles = walkFilesByExtensions(srcRoot, [".css"]).sort();
+
+  for (const cssPath of cssFiles) {
+    const relPath = toPosixPath(path.relative(srcRoot, cssPath));
+    const content = fs.readFileSync(cssPath, "utf8");
+    violations.push(...scanCssLayerGuardrails(relPath, content));
+  }
 
   for (const filePath of files) {
     const relPath = toPosixPath(path.relative(srcRoot, filePath));

@@ -1,4 +1,5 @@
 import { Check, ExternalLink, Reply, RotateCcw, X } from "lucide-react";
+import type { CSSProperties } from "react";
 import type { EmailDetail, EmailItem, EmailTray } from "./types";
 import { EMAIL_TRAY_LABELS } from "./types";
 import { buildGmailThreadUrl, formatUtcTimestamp } from "./utils";
@@ -9,6 +10,7 @@ interface EmailReaderPaneProps {
   isLoadingDetail: boolean;
   detailError: string | null;
   isMutating: boolean;
+  width?: number;
   onRetryDetail: () => void;
   onCorrectTray: (emailId: string, tray: EmailTray) => void;
   onToggleHandled: (emailId: string, handled: boolean) => void;
@@ -45,27 +47,33 @@ export function EmailReaderPane({
   isLoadingDetail,
   detailError,
   isMutating,
+  width = 480,
   onRetryDetail,
   onCorrectTray,
   onToggleHandled,
   onClose,
 }: EmailReaderPaneProps) {
-  const paneVisibility = email ? "flex" : "hidden lg:flex";
   const active = detail ?? email;
-  const topProbs = active ? getTopTwoTrayProbs(active.tray_probs) : [];
-  const isUrgent = active !== null && active.urgency !== null && active.urgency >= 4;
+  if (active === null) {
+    return null;
+  }
+
+  const topProbs = getTopTwoTrayProbs(active.tray_probs);
+  const isUrgent = active.urgency !== null && active.urgency >= 4;
+  const readerStyle: CSSProperties & Record<"--reader-width", string> = {
+    backgroundColor: "var(--bg-surface)",
+    borderColor: "var(--border-hairline)",
+    "--reader-width": `${width}px`,
+  };
 
   return (
     <aside
       aria-label="Email Reader"
-      className={`${paneVisibility} flex-col border-t lg:border-t-0 lg:border-l p-6 overflow-y-auto`}
-      style={{
-        backgroundColor: "var(--bg-surface)",
-        borderColor: "var(--border-hairline)",
-      }}
+      className="fixed inset-0 z-40 flex flex-col min-h-0 overflow-hidden lg:static lg:z-auto lg:h-full lg:shrink-0 lg:w-[var(--reader-width)] lg:border-l"
+      style={readerStyle}
     >
       <div
-        className="flex items-center justify-between pb-4 border-b"
+        className="shrink-0 flex items-center justify-between px-6 py-4 border-b"
         style={{ borderColor: "var(--border-hairline)" }}
       >
         <p
@@ -74,30 +82,19 @@ export function EmailReaderPane({
         >
           Email Reader
         </p>
-        {email && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close email reader"
-            className="ob-btn ob-btn-secondary lg:hidden min-h-[36px] px-2.5 text-[13px]"
-          >
-            <X size={14} aria-hidden="true" />
-            <span>Close</span>
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close email reader"
+          className="ob-btn ob-btn-secondary min-h-[34px] px-2.5 text-[13px]"
+        >
+          <X size={14} aria-hidden="true" />
+          <span>Close</span>
+        </button>
       </div>
 
-      {active === null ? (
-        <div className="flex-1 flex items-center justify-center">
-          <div className="max-w-[42ch] space-y-2">
-            <h2 className="font-editorial text-[19px] font-medium m-0">Nothing selected</h2>
-            <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-              Select an email or press j / ↓ to inspect its sanitized plain-text email body.
-            </p>
-          </div>
-        </div>
-      ) : (
-        <article className="py-5 space-y-5 max-w-[65ch]">
+      <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5">
+        <article className="space-y-5 max-w-[65ch]">
           <div className="space-y-2">
             <div
               className="flex flex-wrap items-center gap-2 font-mono-tech text-[13px]"
@@ -350,7 +347,7 @@ export function EmailReaderPane({
             )}
           </div>
         </article>
-      )}
+      </div>
     </aside>
   );
 }

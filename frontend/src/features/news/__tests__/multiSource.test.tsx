@@ -215,8 +215,9 @@ describe("Ticket 06: Multi-Source Filtering & Signal Metadata", () => {
     await user.click(within(filterGroup).getByRole("button", { name: "HF Papers" }));
     expect(await screen.findByText("Sparse Routing Transformers")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Sparse Routing Transformers/i }));
-    expect(within(reader).getByText("94 upvotes")).toBeInTheDocument();
-    expect(within(reader).getByRole("link", { name: /view on arxiv/i })).toHaveAttribute(
+    const hfReader = screen.getByLabelText("Article Reader");
+    expect(within(hfReader).getByText("94 upvotes")).toBeInTheDocument();
+    expect(within(hfReader).getByRole("link", { name: /view on arxiv/i })).toHaveAttribute(
       "href",
       "https://arxiv.org/abs/2612.04242",
     );
@@ -225,9 +226,10 @@ describe("Ticket 06: Multi-Source Filtering & Signal Metadata", () => {
     await user.click(within(filterGroup).getByRole("button", { name: "GitHub Trending" }));
     expect(await screen.findByText("acme-ai/kv-engine")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /acme-ai\/kv-engine/i }));
-    expect(within(reader).getByText("8,420 stars")).toBeInTheDocument();
-    expect(within(reader).getByText("+510 today")).toBeInTheDocument();
-    expect(within(reader).getByText("Python")).toBeInTheDocument();
+    const ghReader = screen.getByLabelText("Article Reader");
+    expect(within(ghReader).getByText("8,420 stars")).toBeInTheDocument();
+    expect(within(ghReader).getByText("+510 today")).toBeInTheDocument();
+    expect(within(ghReader).getByText("Python")).toBeInTheDocument();
 
     // Switch to AI Labs & Blogs
     await user.click(within(filterGroup).getByRole("button", { name: "AI Labs & Blogs" }));

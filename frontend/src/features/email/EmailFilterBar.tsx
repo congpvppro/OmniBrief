@@ -115,7 +115,7 @@ export function EmailFilterBar({
               >
                 <span>{tab.label}</span>
                 <span
-                  className="font-mono-tech text-[12px] px-1.5 py-0.2 rounded"
+                  className="font-mono-tech text-[12px] px-1.5 py-0.5 rounded"
                   style={{
                     backgroundColor: isSelected ? "var(--bg-surface)" : "var(--bg-elevated)",
                     color: isSelected ? "var(--accent)" : "var(--ink-muted)",

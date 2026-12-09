@@ -147,7 +147,7 @@ export function BriefFilterBar({
               >
                 <span>{bucket.date}</span>
                 <span
-                  className="px-1.5 py-0.2 rounded text-[13px]"
+                  className="px-1.5 py-0.5 rounded text-[13px]"
                   style={{
                     backgroundColor: isSelected ? "var(--bg-surface)" : "var(--bg-elevated)",
                     color: isSelected ? "var(--accent)" : "var(--ink-muted)",

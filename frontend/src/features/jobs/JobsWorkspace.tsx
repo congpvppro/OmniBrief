@@ -119,10 +119,13 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
   const boardSummaries = latestRun ? parseBoardResultEntries(latestRun.board_results) : [];
 
   return (
-    <>
-      <main id="main-content" className="flex flex-col min-w-0">
+    <div className="flex-1 min-w-0 min-h-0 flex flex-col lg:h-full lg:overflow-hidden">
+      <main
+        id="main-content"
+        className="flex-1 min-w-0 min-h-0 flex flex-col lg:h-full lg:overflow-hidden"
+      >
         <header
-          className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
           style={{ borderColor: "var(--border-hairline)" }}
         >
           <div>
@@ -217,26 +220,27 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
           )}
         </header>
 
-        {watches.length > 0 && (
-          <JobFilterBar
-            filters={filters}
-            facets={facets}
-            boards={boardsMeta?.boards ?? []}
-            hasActiveFilters={hasActiveFilters}
-            onSelectStatus={setStatusFilter}
-            onSelectRoleCategory={setRoleCategory}
-            onSelectWorkMode={setWorkMode}
-            onSelectSeniority={setSeniority}
-            onSelectBoard={setBoard}
-            onSelectLabel={setLabel}
-            onSelectSkill={setSkill}
-            onToggleSalaryDisclosed={setSalaryDisclosed}
-            onToggleIncludeExpired={setIncludeExpired}
-            onChangeQuery={setSearchQuery}
-            onChangeSort={setSort}
-            onResetFilters={resetFilters}
-          />
-        )}
+        <div data-testid="jobs-scroll-pane" className="flex-1 min-h-0 flex flex-col overflow-y-auto">
+          {watches.length > 0 && (
+            <JobFilterBar
+              filters={filters}
+              facets={facets}
+              boards={boardsMeta?.boards ?? []}
+              hasActiveFilters={hasActiveFilters}
+              onSelectStatus={setStatusFilter}
+              onSelectRoleCategory={setRoleCategory}
+              onSelectWorkMode={setWorkMode}
+              onSelectSeniority={setSeniority}
+              onSelectBoard={setBoard}
+              onSelectLabel={setLabel}
+              onSelectSkill={setSkill}
+              onToggleSalaryDisclosed={setSalaryDisclosed}
+              onToggleIncludeExpired={setIncludeExpired}
+              onChangeQuery={setSearchQuery}
+              onChangeSort={setSort}
+              onResetFilters={resetFilters}
+            />
+          )}
 
         {syncNotice && (
           <div className="px-6 pt-4">
@@ -339,7 +343,7 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
             </div>
           </section>
         ) : (
-          <section aria-label="Job postings feed" className="flex-1 p-6 overflow-y-auto space-y-5">
+          <section aria-label="Job postings feed" className="flex-1 p-6 space-y-5">
             <JobCardGrid
               postings={postings}
               mutatingPostingId={mutatingPostingId}
@@ -378,6 +382,7 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
             )}
           </section>
         )}
+        </div>
       </main>
 
       <JobDetailDrawer
@@ -414,6 +419,6 @@ export function JobsWorkspace({ errorMessage = null }: JobsWorkspaceProps) {
         onDeleteWatch={deleteWatch}
         onClose={handleCloseWatches}
       />
-    </>
+    </div>
   );
 }

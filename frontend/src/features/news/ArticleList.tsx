@@ -6,21 +6,35 @@ import type { ArticleSummary } from "./types";
 interface ArticleListProps {
   articles: ArticleSummary[];
   selectedArticleId: string | null;
+  timezone?: string;
   onSelectArticle: (articleId: string) => void;
+  onDeselectArticle?: () => void;
 }
 
-function formatPublishedClock(isoString: string): string {
+function formatPublishedClock(isoString: string, timezone: string): string {
   const parsed = new Date(isoString);
   if (Number.isNaN(parsed.getTime())) {
     return isoString;
   }
-  return parsed.toISOString().slice(11, 16) + " UTC";
+  try {
+    const formatted = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(parsed);
+    return timezone === "UTC" ? `${formatted} UTC` : formatted;
+  } catch {
+    return parsed.toISOString().slice(11, 16) + " UTC";
+  }
 }
 
 export function ArticleList({
   articles,
   selectedArticleId,
+  timezone = "UTC",
   onSelectArticle,
+  onDeselectArticle,
 }: ArticleListProps) {
   function handleKeyNavigation(event: KeyboardEvent<HTMLButtonElement>, index: number): void {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
@@ -53,7 +67,13 @@ export function ArticleList({
               type="button"
               data-article-card="true"
               aria-pressed={isSelected}
-              onClick={() => onSelectArticle(article.id)}
+              onClick={() => {
+                if (isSelected && onDeselectArticle) {
+                  onDeselectArticle();
+                } else {
+                  onSelectArticle(article.id);
+                }
+              }}
               onKeyDown={(event) => handleKeyNavigation(event, index)}
               className="ob-card-interactive w-full text-left p-4 rounded-xl border cursor-pointer"
               style={{
@@ -66,7 +86,7 @@ export function ArticleList({
                   className="font-mono-tech text-[13px] truncate"
                   style={{ color: "var(--ink-muted)" }}
                 >
-                  {article.source_name} · {formatPublishedClock(article.published_at)}
+                  {article.source_name} · {formatPublishedClock(article.published_at, timezone)}
                 </span>
 
                 <div className="flex items-center gap-2 shrink-0">

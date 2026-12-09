@@ -50,24 +50,22 @@ test.describe("Ticket 01 Regression: Owner Auth, Persistence & Dark Mode Shell",
     expect(darkCanvas.toLowerCase()).toBe("#121210");
     expect(darkAccent.toLowerCase()).toBe("#2cb5be");
 
-    // Clicking Jobs switches to full-canvas layout and syncs ?tab=jobs URL.
+    // Clicking Jobs switches to Jobs workspace and syncs ?tab=jobs URL inside viewport-locked shell.
     await page.getByRole("button", { name: /jobs/i }).click();
     await expect(page).toHaveURL(/\?tab=jobs/);
     await expect(page.getByRole("heading", { name: /jobs/i })).toBeVisible();
-    await expect(page.getByTestId("workspace-shell-grid")).toHaveClass(
-      /lg:grid-cols-\[232px_minmax\(0,1fr\)\]/,
-    );
+    await expect(page.getByTestId("workspace-shell-grid")).toHaveClass(/lg:h-screen/);
 
-    // Reload preserves ?tab=jobs and switching back to Daily Brief restores 3-column layout.
+    // Reload preserves ?tab=jobs and switching back to Daily Brief keeps Reader closed on demand.
     await page.reload();
     await expect(page).toHaveURL(/\?tab=jobs/);
     await expect(page.getByRole("heading", { name: /jobs/i })).toBeVisible();
     await page.getByRole("button", { name: /daily brief/i }).click();
     await expect(page).not.toHaveURL(/tab=/);
     await expect(page.getByRole("heading", { name: "Daily Brief" })).toBeVisible();
-    await expect(page.getByTestId("workspace-shell-grid")).toHaveClass(
-      /lg:grid-cols-\[232px_minmax\(0,1fr\)_minmax\(360px,42%\)\]/,
-    );
+    await expect(page.getByTestId("workspace-shell-grid")).toHaveClass(/lg:h-screen/);
+    await expect(page.getByTestId("rail-resize-handle")).toBeVisible();
+    await expect(page.getByLabel("Article Reader")).toHaveCount(0);
 
     // Session & Light/Dark preference survive a real browser reload.
     await page.getByRole("button", { name: "Switch to light theme" }).click();

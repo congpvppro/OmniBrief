@@ -294,10 +294,11 @@ describe("Phase 2 Ticket 05: Keyboard Triage Shortcuts & Focus Guards", () => {
     expect(hints).toHaveTextContent(/gmail/i);
     expect(hints).toHaveTextContent(/esc/i);
 
-    const reader = screen.getByRole("complementary", { name: /email reader/i });
+    expect(screen.queryByRole("complementary", { name: /email reader/i })).not.toBeInTheDocument();
 
-    // ArrowDown from body (no row focused yet) selects first email and marks read.
+    // ArrowDown from body (no row focused yet) selects first email, opens Reader, and marks read.
     await user.keyboard("{ArrowDown}");
+    const reader = await screen.findByRole("complementary", { name: /email reader/i });
     await waitFor(() => {
       expect(within(reader).getByText("Plain text body for Staff Engineer Interview Loop.")).toBeInTheDocument();
     });
@@ -334,16 +335,17 @@ describe("Phase 2 Ticket 05: Keyboard Triage Shortcuts & Focus Guards", () => {
       "noopener,noreferrer",
     );
 
-    // Escape closes Reader Pane.
+    // Escape closes Reader Pane completely.
     await user.keyboard("{Escape}");
     await waitFor(() => {
-      expect(within(reader).getByText("Nothing selected")).toBeInTheDocument();
+      expect(screen.queryByRole("complementary", { name: /email reader/i })).not.toBeInTheDocument();
     });
 
-    // Select first email with j and press e to mark Done.
+    // Select first email with j (re-opening Reader) and press e to mark Done.
     await user.keyboard("j");
+    const reopenedReader = await screen.findByRole("complementary", { name: /email reader/i });
     await waitFor(() => {
-      expect(within(reader).getByText("Plain text body for Staff Engineer Interview Loop.")).toBeInTheDocument();
+      expect(within(reopenedReader).getByText("Plain text body for Staff Engineer Interview Loop.")).toBeInTheDocument();
     });
     await user.keyboard("e");
     await waitFor(() => {
@@ -359,8 +361,9 @@ describe("Phase 2 Ticket 05: Keyboard Triage Shortcuts & Focus Guards", () => {
     await user.click(within(trayNav).getByRole("tab", { name: /done/i }));
     await screen.findByText("Staff Engineer Interview Loop");
     await user.keyboard("j");
+    const doneReader = await screen.findByRole("complementary", { name: /email reader/i });
     await waitFor(() => {
-      expect(within(reader).getByRole("button", { name: /^undo$/i })).toBeInTheDocument();
+      expect(within(doneReader).getByRole("button", { name: /^undo$/i })).toBeInTheDocument();
     });
     await user.keyboard("e");
     await waitFor(() => {
@@ -381,10 +384,10 @@ describe("Phase 2 Ticket 05: Keyboard Triage Shortcuts & Focus Guards", () => {
     const user = userEvent.setup();
 
     await screen.findByText("Staff Engineer Interview Loop");
-    const reader = screen.getByRole("complementary", { name: /email reader/i });
 
     // Select email 1 first so `e` and `o` would fire if unguarded.
     await user.keyboard("j");
+    const reader = await screen.findByRole("complementary", { name: /email reader/i });
     await waitFor(() => {
       expect(within(reader).getByText("Plain text body for Staff Engineer Interview Loop.")).toBeInTheDocument();
     });

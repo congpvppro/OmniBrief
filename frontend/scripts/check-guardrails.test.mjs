@@ -64,3 +64,46 @@ test("scanFrontendGuardrails catches dangerouslySetInnerHTML and unsafe API cast
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("scanFrontendGuardrails catches unlayered .ob-* CSS classes with Tailwind v4", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "omnibrief-css-guardrails-"));
+  try {
+    const cssFile = path.join(root, "index.css");
+    fs.writeFileSync(
+      cssFile,
+      [
+        '@import "tailwindcss";',
+        ".ob-btn { min-height: 40px; }",
+        "@layer components {",
+        "  .ob-card-interactive { transition: opacity 150ms; }",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const redViolations = scanFrontendGuardrails(root);
+    assert.deepEqual(
+      redViolations.map((v) => v.rule),
+      ["UI-06/CSS-LAYER"],
+    );
+
+    fs.writeFileSync(
+      cssFile,
+      [
+        '@import "tailwindcss";',
+        "@layer components {",
+        "  .ob-btn { min-height: 40px; }",
+        "  @media (hover: hover) {",
+        "    .ob-btn:hover { opacity: 0.9; }",
+        "  }",
+        "  .ob-card-interactive { transition: opacity 150ms; }",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    assert.deepEqual(scanFrontendGuardrails(root), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1815,6 +1815,110 @@ def build_e2e_app() -> object:
             "yesterday": yesterday_local.isoformat(),
         }
 
+    @test_router.post("/seed-layout-overflow")
+    async def seed_layout_overflow() -> dict[str, int]:
+        if app.state.container.email_drainer is not None:
+            await app.state.container.email_drainer.shutdown()
+        repo.articles.clear()
+        repo.embeddings.clear()
+        repo.runs.clear()
+        repo.sources.clear()
+        await repo.seed_default_sources(DEFAULT_AI_RSS_SOURCES)
+
+        by_name = {src.name: src for src in repo.sources.values()}
+        openai_src = by_name["OpenAI News"]
+        now = datetime.now(UTC)
+
+        article_count = 25
+        for idx in range(article_count):
+            url = f"https://openai.com/news/layout-overflow-{idx + 1}"
+            ts = now - timedelta(minutes=idx + 1)
+            article = ArticleRecord(
+                id=uuid4(),
+                source_id=openai_src.id,
+                source_type=openai_src.source_type,
+                source_name=openai_src.name,
+                canonical_url=url,
+                url_hash=compute_url_hash(url),
+                simhash=compute_simhash(f"Overflow Brief Article {idx + 1}"),
+                title=f"Overflow Brief Article {idx + 1}: Long-Horizon Systems Benchmark",
+                raw_content=f"Detailed benchmark notes for overflow article {idx + 1}.",
+                summary=f"Tóm tắt bài viết số {idx + 1} về tối ưu hệ thống AI.",
+                long_summary=f"- Điểm nhấn 1 cho bài {idx + 1}.\n- Điểm nhấn 2 cho bài {idx + 1}.",
+                tags=("systems", "benchmark"),
+                importance_score=8,
+                signal_heat_count=1,
+                related_sources_json=(),
+                metadata_json={},
+                published_at=ts,
+                fetched_at=ts,
+            )
+            repo.articles[article.id] = article
+
+        email_repo.emails.clear()
+        email_repo.classifications.clear()
+        email_repo.corrected_trays.clear()
+        email_repo.feedback_events.clear()
+        email_repo.triage_states.clear()
+        email_repo.connections[DEFAULT_TEST_OWNER_ID] = EmailConnectionRecord(
+            id=uuid4(),
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            gmail_address="owner.inbox@gmail.com",
+            status="connected",
+            encrypted_tokens="e2e-encrypted",
+            scopes=GMAIL_READONLY_SCOPE,
+            last_history_id="3000",
+            last_synced_at=now,
+            last_error=None,
+            created_at=now,
+            updated_at=now,
+        )
+
+        email_count = 25
+        upsert_rows: list[UpsertEmailData] = []
+        for idx in range(email_count):
+            ts = now - timedelta(minutes=idx + 1)
+            upsert_rows.append(
+                UpsertEmailData(
+                    gmail_message_id=f"e2e-ovf-{idx + 1}",
+                    thread_id=f"e2e-ovf-th-{idx + 1}",
+                    from_name=f"Sender {idx + 1}",
+                    from_email=f"sender{idx + 1}@example.com",
+                    from_domain="example.com",
+                    subject=f"Overflow Email Subject {idx + 1}",
+                    snippet=f"Preview snippet for overflow email number {idx + 1}.",
+                    body_clean=f"Sanitized plain-text body for overflow email number {idx + 1}.",
+                    received_at=ts,
+                    has_unsubscribe=idx % 3 == 0,
+                    is_reply_to_me=idx % 4 == 0,
+                    gmail_is_unread=idx < 10,
+                    synced_at=now,
+                )
+            )
+        await email_repo.upsert_emails(owner_id=DEFAULT_TEST_OWNER_ID, emails=upsert_rows)
+        for idx, rec in enumerate(email_repo.emails.values()):
+            tray: TrayName = "needs_reply" if idx % 2 == 0 else "updates"
+            topic: TopicName = "career" if idx % 2 == 0 else "finance"
+            await email_repo.save_email_classification(
+                owner_id=DEFAULT_TEST_OWNER_ID,
+                email_id=rec.id,
+                result=TriageResult(
+                    tray=tray,
+                    tray_probs={tray: 0.85, "promotional": 0.1, "updates": 0.05},
+                    topic=topic,
+                    urgency=4 if idx < 3 else 2,
+                    is_personal=0.8,
+                    low_confidence=False,
+                    is_calibrated=True,
+                    model="typesafe-ai/jev",
+                    provider="jev",
+                    input_tokens=200,
+                ),
+                classified_at=now,
+            )
+
+        return {"articles": article_count, "emails": email_count}
+
     @test_router.post("/jobs/prepare-followup-prune")
     async def prepare_jobs_followup_prune() -> dict[str, object]:
         state["jobs_scenario"] = "followup"

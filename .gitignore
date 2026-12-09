@@ -229,9 +229,15 @@ playwright-report/
 test-results/
 
 # Agent-generated docs, specs, worktrees, and scratch files
+.agents/skills/
 .scratch/
 .worktrees/
 docs/
 GLOSSARY.md
 AGENTS.md
 CODING_STANDARDS.md
+
+# Local test directories (files already tracked by Git remain tracked)
+backend/tests/
+frontend/e2e/
+**/__tests__/

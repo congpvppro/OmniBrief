@@ -9,7 +9,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { type CSSProperties, useEffect, useRef } from "react";
+import { ResizeHandle } from "../../shared/layout/ResizeHandle";
+import { useResizableWidth } from "../../shared/layout/useResizableWidth";
 import type { JobPosting, JobPostingStatus } from "./types";
 import {
   formatBoardName,
@@ -58,6 +60,14 @@ export function JobDetailDrawer({
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
+  const drawerResize = useResizableWidth({
+    storageKey: "omnibrief_pane_job_drawer_width",
+    defaultWidth: 672,
+    minWidth: 420,
+    maxWidth: () =>
+      typeof window === "undefined" ? 1152 : Math.max(420, Math.floor(window.innerWidth * 0.9)),
+    direction: "left",
+  });
 
   const isOpen = posting !== null;
 
@@ -111,6 +121,13 @@ export function JobDetailDrawer({
         .filter((chunk) => chunk.length > 0)
     : [];
 
+  const drawerStyle: CSSProperties & Record<"--drawer-width", string> = {
+    backgroundColor: "var(--bg-surface)",
+    borderColor: "var(--border-hairline)",
+    color: "var(--ink-primary)",
+    "--drawer-width": `${drawerResize.width}px`,
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end"
@@ -125,13 +142,21 @@ export function JobDetailDrawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby="job-detail-drawer-title"
-        className="w-full max-w-2xl h-full flex flex-col border-l overflow-hidden"
-        style={{
-          backgroundColor: "var(--bg-surface)",
-          borderColor: "var(--border-hairline)",
-          color: "var(--ink-primary)",
-        }}
+        className="w-full lg:w-[var(--drawer-width)] max-w-full h-full flex border-l overflow-hidden"
+        style={drawerStyle}
       >
+        <ResizeHandle
+          label="Resize job detail drawer"
+          value={drawerResize.width}
+          min={drawerResize.clampedMin}
+          max={drawerResize.clampedMax}
+          isDragging={drawerResize.isDragging}
+          onPointerDown={drawerResize.handlePointerDown}
+          onKeyDown={drawerResize.handleKeyDown}
+          onReset={drawerResize.resetWidth}
+          testId="job-drawer-resize-handle"
+        />
+        <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         {/* Drawer Header */}
         <div
           className="flex items-start justify-between gap-4 px-6 py-4 border-b"
@@ -604,6 +629,7 @@ export function JobDetailDrawer({
               </ul>
             </section>
           )}
+        </div>
         </div>
       </div>
     </div>

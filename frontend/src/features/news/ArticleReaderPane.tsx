@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp, ExternalLink, Flame, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { ApiProblemError } from "../../shared/api/client";
 import { fetchArticleDetail } from "./api";
 import { SourceSignalBadges } from "./SourceSignalBadges";
@@ -8,6 +8,7 @@ import type { ArticleDetail, ArticleSummary } from "./types";
 interface ArticleReaderPaneProps {
   article: ArticleSummary | null;
   timezone?: string;
+  width?: number;
   onClose?: () => void;
   onSelectTag?: (tag: string) => void;
 }
@@ -48,10 +49,10 @@ function formatPublishedDateTime(isoString: string, timezone: string): string {
 export function ArticleReaderPane({
   article,
   timezone = "UTC",
+  width = 480,
   onClose,
   onSelectTag,
 }: ArticleReaderPaneProps) {
-  const paneVisibility = article ? "flex" : "hidden lg:flex";
   const [isExpanded, setIsExpanded] = useState(false);
   const [detail, setDetail] = useState<ArticleDetail | null>(null);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
@@ -116,33 +117,36 @@ export function ArticleReaderPane({
     }
   }
 
-  const safePrimaryUrl = article ? safeExternalUrl(article.canonical_url) : null;
+  if (article === null) {
+    return null;
+  }
+
+  const safePrimaryUrl = safeExternalUrl(article.canonical_url);
   const safeDiscussionUrl =
-    article?.source_type === "hacker_news" && article.metadata?.discussion_url
+    article.source_type === "hacker_news" && article.metadata?.discussion_url
       ? safeExternalUrl(article.metadata.discussion_url)
       : null;
   const safeArxivUrl =
-    article?.source_type === "hf_papers" && article.metadata?.arxiv_url
+    article.source_type === "hf_papers" && article.metadata?.arxiv_url
       ? safeExternalUrl(article.metadata.arxiv_url)
       : null;
   const effectiveRelatedSources =
-    article === null
-      ? []
-      : detail && detail.related_sources.length > 0
-        ? detail.related_sources
-        : article.related_sources;
+    detail && detail.related_sources.length > 0 ? detail.related_sources : article.related_sources;
+
+  const readerStyle: CSSProperties & Record<"--reader-width", string> = {
+    backgroundColor: "var(--bg-surface)",
+    borderColor: "var(--border-hairline)",
+    "--reader-width": `${width}px`,
+  };
 
   return (
     <aside
       aria-label="Article Reader"
-      className={`${paneVisibility} flex-col border-t lg:border-t-0 lg:border-l p-6 overflow-y-auto`}
-      style={{
-        backgroundColor: "var(--bg-surface)",
-        borderColor: "var(--border-hairline)",
-      }}
+      className="fixed inset-0 z-40 flex flex-col min-h-0 overflow-hidden lg:static lg:z-auto lg:h-full lg:shrink-0 lg:w-[var(--reader-width)] lg:border-l"
+      style={readerStyle}
     >
       <div
-        className="flex items-center justify-between pb-4 border-b"
+        className="shrink-0 flex items-center justify-between px-6 py-4 border-b"
         style={{ borderColor: "var(--border-hairline)" }}
       >
         <p
@@ -151,12 +155,12 @@ export function ArticleReaderPane({
         >
           Article Reader
         </p>
-        {article && onClose && (
+        {onClose && (
           <button
             type="button"
             onClick={onClose}
             aria-label="Close reader"
-            className="ob-btn ob-btn-secondary lg:hidden min-h-[36px] px-2.5 text-[13px]"
+            className="ob-btn ob-btn-secondary min-h-[34px] px-2.5 text-[13px]"
           >
             <X size={14} aria-hidden="true" />
             <span>Close</span>
@@ -164,18 +168,8 @@ export function ArticleReaderPane({
         )}
       </div>
 
-      {article === null ? (
-        <div className="flex-1 flex items-center justify-center">
-          <div className="max-w-[42ch] space-y-2">
-            <h2 className="font-editorial text-[19px] font-medium m-0">Nothing selected</h2>
-            <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-muted)" }}>
-              Select an article from your Daily Brief to inspect source provenance and Vietnamese
-              takeaways.
-            </p>
-          </div>
-        </div>
-      ) : (
-        <article className="py-5 space-y-5 max-w-[65ch]">
+      <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5">
+        <article className="space-y-5 max-w-[65ch]">
           <div className="space-y-2">
             <div
               className="flex flex-wrap items-center gap-2 font-mono-tech text-[13px]"
@@ -430,7 +424,7 @@ export function ArticleReaderPane({
             </div>
           )}
         </article>
-      )}
+      </div>
     </aside>
   );
 }

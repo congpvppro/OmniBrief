@@ -13,6 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ResizeHandle } from "../../shared/layout/ResizeHandle";
+import { useElementWidth, useResizableWidth } from "../../shared/layout/useResizableWidth";
 import { EmailDisconnectModal } from "./EmailDisconnectModal";
 import { EmailFilterBar } from "./EmailFilterBar";
 import { EmailList } from "./EmailList";
@@ -165,6 +167,15 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
 
   const [isDisconnectOpen, setDisconnectOpen] = useState(false);
   const disconnectTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const stageWidth = useElementWidth(stageRef, 1040);
+  const readerResize = useResizableWidth({
+    storageKey: "omnibrief_pane_email_reader_width",
+    defaultWidth: Math.round(stageWidth * 0.44),
+    minWidth: 320,
+    maxWidth: () => Math.max(320, Math.min(Math.floor(stageWidth * 0.65), Math.floor(stageWidth - 320))),
+    direction: "left",
+  });
 
   const handleCloseDisconnect = useCallback(() => {
     setDisconnectOpen(false);
@@ -253,6 +264,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
   ]);
 
   const badge = getStatusBadge(connection);
+  const isReaderOpen = (selectedDetail ?? selectedEmail) !== null;
   const combinedError = connectionError ?? listError ?? errorMessage;
   const oauthConfigured = connection?.oauth_configured ?? true;
   const isConnected = connection?.status === "connected";
@@ -268,10 +280,16 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
   const hasNextPage = offset + emails.length < total;
 
   return (
-    <>
-      <main id="main-content" className="flex flex-col min-w-0">
+    <div
+      ref={stageRef}
+      className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row lg:h-full lg:overflow-hidden"
+    >
+      <main
+        id="main-content"
+        className="flex-1 min-w-0 lg:min-w-[320px] min-h-0 flex flex-col lg:h-full lg:overflow-hidden"
+      >
         <header
-          className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b"
           style={{ borderColor: "var(--border-hairline)" }}
         >
           <div>
@@ -362,20 +380,21 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
           </div>
         </header>
 
-        {showFilterBar && (
-          <EmailFilterBar
-            activeTab={activeTab}
-            activeTopic={activeTopic}
-            searchQuery={searchQuery}
-            stats={stats}
-            activeCountInView={total}
-            isMutating={isMutating}
-            onSelectTab={setActiveTab}
-            onSelectTopic={setActiveTopic}
-            onChangeQuery={setSearchQuery}
-            onMarkAllDone={(tray) => void markAllTrayDone(tray)}
-          />
-        )}
+        <div data-testid="email-scroll-pane" className="flex-1 min-h-0 flex flex-col overflow-y-auto">
+          {showFilterBar && (
+            <EmailFilterBar
+              activeTab={activeTab}
+              activeTopic={activeTopic}
+              searchQuery={searchQuery}
+              stats={stats}
+              activeCountInView={total}
+              isMutating={isMutating}
+              onSelectTab={setActiveTab}
+              onSelectTopic={setActiveTopic}
+              onChangeQuery={setSearchQuery}
+              onMarkAllDone={(tray) => void markAllTrayDone(tray)}
+            />
+          )}
 
         {undoToast && (
           <div className="px-6 pt-4">
@@ -644,7 +663,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
           aria-label="Gmail connection and triage workspace"
           className={
             emails.length > 0
-              ? "flex-1 p-6 overflow-y-auto space-y-4"
+              ? "flex-1 p-6 space-y-4"
               : "flex-1 flex items-center justify-center p-6"
           }
         >
@@ -662,6 +681,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
                 emails={emails}
                 selectedEmailId={selectedEmailId}
                 onSelectEmail={(id) => selectEmail(id)}
+                onDeselectEmail={() => selectEmail(null)}
               />
               {(hasPrevPage || hasNextPage) && (
                 <div
@@ -771,7 +791,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             >
               <div className="flex items-center gap-2.5">
                 <Mail size={18} aria-hidden="true" style={{ color: "var(--accent)" }} />
-                <h2 className="font-editorial text-[21px] font-medium m-0">Local email history preserved</h2>
+                <h2 className="font-editorial text-[21px] font-medium m-0">Gmail sync paused</h2>
               </div>
               <p className="text-[14px] leading-relaxed m-0" style={{ color: "var(--ink-secondary)" }}>
                 Background Gmail sync is paused until you re-authorize read-only access for{" "}
@@ -820,20 +840,21 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
             </div>
           )}
         </section>
+        </div>
 
         {(isConnected || isNeedsReauth) &&
           stats !== null &&
           (stats.classified > 0 || stats.pending > 0 || total > 0) && (
             <footer
               data-testid="email-triage-footer"
-              className="flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-t font-mono-tech text-[12px]"
+              className="shrink-0 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-6 py-2 border-t font-mono-tech text-[11px]"
               style={{
                 borderColor: "var(--border-hairline)",
                 backgroundColor: "var(--bg-surface)",
                 color: "var(--ink-muted)",
               }}
             >
-              <div className="flex flex-wrap items-center gap-4">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>Classified: {stats.classified}</span>
                 {stats.pending > 0 && <span>Pending: {stats.pending}</span>}
                 <span>
@@ -841,8 +862,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
                   {stats.agreement !== null ? `${Math.round(stats.agreement * 100)}%` : "—"}
                 </span>
                 <span>Est. cost: ${stats.estimated_usd.toFixed(4)}</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-3">
+                <span aria-hidden="true">·</span>
                 <span>needs_reply: {stats.needs_reply}</span>
                 <span>updates: {stats.updates}</span>
                 <span>promotional: {stats.promotional}</span>
@@ -851,8 +871,8 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
               </div>
               <div
                 data-testid="email-keyboard-hints"
-                className="w-full flex flex-wrap items-center gap-x-3 gap-y-1 pt-2 border-t text-[11px]"
-                style={{ borderColor: "var(--border-hairline)", color: "var(--ink-muted)" }}
+                className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]"
+                style={{ color: "var(--ink-muted)" }}
               >
                 <span>j/k or ↑/↓ navigate</span>
                 <span aria-hidden="true">·</span>
@@ -866,17 +886,34 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
           )}
       </main>
 
-      <EmailReaderPane
-        email={selectedEmail}
-        detail={selectedDetail}
-        isLoadingDetail={isLoadingDetail}
-        detailError={detailError}
-        isMutating={isMutating}
-        onRetryDetail={retryDetail}
-        onCorrectTray={(emailId, tray) => void correctTray(emailId, tray)}
-        onToggleHandled={(emailId, handled) => void toggleHandled(emailId, handled)}
-        onClose={() => selectEmail(null)}
-      />
+      {isReaderOpen && (
+        <>
+          <ResizeHandle
+            label="Resize email split pane"
+            value={readerResize.width}
+            min={readerResize.clampedMin}
+            max={readerResize.clampedMax}
+            isDragging={readerResize.isDragging}
+            onPointerDown={readerResize.handlePointerDown}
+            onKeyDown={readerResize.handleKeyDown}
+            onReset={readerResize.resetWidth}
+            testId="email-reader-resize-handle"
+          />
+
+          <EmailReaderPane
+            email={selectedEmail}
+            detail={selectedDetail}
+            isLoadingDetail={isLoadingDetail}
+            detailError={detailError}
+            isMutating={isMutating}
+            width={readerResize.width}
+            onRetryDetail={retryDetail}
+            onCorrectTray={(emailId, tray) => void correctTray(emailId, tray)}
+            onToggleHandled={(emailId, handled) => void toggleHandled(emailId, handled)}
+            onClose={() => selectEmail(null)}
+          />
+        </>
+      )}
 
       <EmailDisconnectModal
         isOpen={isDisconnectOpen}
@@ -885,6 +922,6 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
         onConfirm={handleConfirmDisconnect}
         onClose={handleCloseDisconnect}
       />
-    </>
+    </div>
   );
 }

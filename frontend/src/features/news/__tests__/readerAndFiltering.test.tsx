@@ -345,5 +345,26 @@ describe("Ticket 03: Article Reader Progressive Disclosure & Daily Brief Filteri
       name: /show full extracted content/i,
     });
     expect(secondExpand).toHaveAttribute("aria-expanded", "false");
+
+    // Clicking the active article again toggles the reader closed; Escape and Close also close it
+    await user.click(screen.getByRole("button", { name: /deterministic evals for tool calling/i }));
+    expect(screen.queryByLabelText("Article Reader")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /adaptive compute reasoning update/i }));
+    expect(screen.getByLabelText("Article Reader")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByLabelText("Article Reader")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /adaptive compute reasoning update/i }));
+    const reopenedReader = screen.getByLabelText("Article Reader");
+    const railHandle = screen.getByTestId("rail-resize-handle");
+    railHandle.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(window.localStorage.getItem("omnibrief_pane_rail_width")).toBe("248");
+    await user.keyboard("{Home}");
+    expect(window.localStorage.getItem("omnibrief_pane_rail_width")).toBeNull();
+
+    await user.click(within(reopenedReader).getByRole("button", { name: /close reader/i }));
+    expect(screen.queryByLabelText("Article Reader")).not.toBeInTheDocument();
   });
 });

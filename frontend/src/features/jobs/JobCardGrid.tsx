@@ -26,7 +26,7 @@ export function JobCardGrid({
   onDeletePosting,
 }: JobCardGridProps) {
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4">
       {postings.map((posting) => {
         const isMutating = mutatingPostingId === posting.id;
         const isSaved = posting.status === "saved";
@@ -51,22 +51,22 @@ export function JobCardGrid({
           <article
             key={posting.id}
             onClick={() => onOpenDetail(posting.id)}
-            className="ob-card-interactive flex flex-col justify-between p-5 rounded-xl border gap-4 cursor-pointer"
+            className="ob-card-interactive min-w-0 overflow-hidden flex flex-col justify-between p-5 rounded-xl border gap-4 cursor-pointer"
             style={{
               backgroundColor: "var(--bg-surface)",
               borderColor: isSaved || isApplied ? "var(--accent)" : "var(--border-hairline)",
             }}
           >
-            <div className="space-y-3">
+            <div className="min-w-0 space-y-3">
               {/* Top provenance row */}
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span
-                  className="text-[13px] font-medium truncate"
+                  className="text-[13px] font-medium truncate min-w-0"
                   style={{ color: "var(--ink-secondary)" }}
                 >
                   {posting.company}
                 </span>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   {posting.is_expired && (
                     <span
                       className="font-mono-tech text-[11px] px-1.5 py-0.5 rounded border"
@@ -250,10 +250,10 @@ export function JobCardGrid({
 
             {/* Card Footer Actions */}
             <div
-              className="flex items-center justify-between gap-2 pt-3 border-t"
+              className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t"
               style={{ borderColor: "var(--border-hairline)" }}
             >
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                 <button
                   type="button"
                   disabled={isMutating}
@@ -334,7 +334,7 @@ export function JobCardGrid({
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={(event) => event.stopPropagation()}
-                  className="ob-btn ob-btn-primary min-h-[32px] px-3 text-[12px] no-underline"
+                  className="ob-btn ob-btn-primary min-h-[32px] px-3 text-[12px] no-underline shrink-0"
                 >
                   <span>Apply</span>
                   <ExternalLink size={12} aria-hidden="true" />

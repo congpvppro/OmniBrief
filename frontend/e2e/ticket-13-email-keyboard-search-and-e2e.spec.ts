@@ -116,7 +116,7 @@ test.describe("Ticket 13 E2E: Keyboard Triage Shortcuts, Focus Guards, Active-Tr
 
     // 5. Escape outside inputs/modals closes Reader Pane.
     await page.keyboard.press("Escape");
-    await expect(reader).toContainText("Nothing selected");
+    await expect(reader).toHaveCount(0);
 
     // 6. Select with j, press e to mark Done -> switch to Done tab -> j + e to Undo.
     await page.keyboard.press("j");

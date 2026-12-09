@@ -188,7 +188,10 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
     expect(screen.getByText("Phase 3")).toBeInTheDocument();
 
     const shellGrid = screen.getByTestId("workspace-shell-grid");
-    expect(shellGrid.className).toContain("lg:grid-cols-[232px_minmax(0,1fr)_minmax(360px,42%)]");
+    expect(shellGrid.className).toContain("lg:h-screen");
+    expect(shellGrid.className).toContain("lg:overflow-hidden");
+    expect(screen.getByTestId("rail-resize-handle")).toHaveAttribute("role", "separator");
+    expect(screen.queryByLabelText("Article Reader")).not.toBeInTheDocument();
 
     const assistantNav = screen.getByRole("button", { name: /assistant/i });
     expect(assistantNav).toBeDisabled();
@@ -200,18 +203,18 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
     const emailsNav = screen.getByRole("button", { name: /emails/i });
     expect(emailsNav).toBeEnabled();
 
-    // Switch to Jobs tab: full-canvas grid & ?tab=jobs URL sync.
+    // Switch to Jobs tab: viewport-locked shell & ?tab=jobs URL sync.
     await user.click(jobsNav);
     expect(jobsNav).toHaveAttribute("aria-current", "page");
     expect(window.location.search).toBe("?tab=jobs");
-    expect(shellGrid.className).toContain("lg:grid-cols-[232px_minmax(0,1fr)]");
-    expect(shellGrid.className).not.toContain("minmax(360px,42%)");
+    expect(shellGrid.className).toContain("lg:h-screen");
     expect(await screen.findByRole("heading", { name: /jobs/i })).toBeInTheDocument();
 
-    // Switch back to Daily Brief: clears tab query param & restores 3-column grid.
+    // Switch back to Daily Brief: clears tab query param & keeps Reader closed until item selected.
     await user.click(activeNav);
     expect(window.location.search).toBe("");
-    expect(shellGrid.className).toContain("lg:grid-cols-[232px_minmax(0,1fr)_minmax(360px,42%)]");
+    expect(shellGrid.className).toContain("lg:h-screen");
+    expect(screen.queryByLabelText("Article Reader")).not.toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: /daily brief/i })).toBeInTheDocument();
 
     const themeToggle = screen.getByRole("button", { name: /switch to light theme/i });
@@ -315,9 +318,7 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
 
     expect(await screen.findByRole("heading", { name: /jobs/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /jobs/i })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByTestId("workspace-shell-grid").className).toContain(
-      "lg:grid-cols-[232px_minmax(0,1fr)]",
-    );
+    expect(screen.getByTestId("workspace-shell-grid").className).toContain("lg:h-screen");
     expect(screen.getByRole("button", { name: /assistant/i })).toBeDisabled();
   });
 });
