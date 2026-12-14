@@ -54,7 +54,7 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         Write-Host "==> [4/5] Mypy strict typecheck"
-        & $Python -m mypy backend
+        & $Python -m mypy backend agent
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         Write-Host "==> [5/5] Frontend guardrails + TypeScript check"
@@ -80,7 +80,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "==> [4/7] Mypy strict typecheck"
-    & $Python -m mypy backend
+    & $Python -m mypy backend agent
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "==> [5/7] Pytest backend suite"
