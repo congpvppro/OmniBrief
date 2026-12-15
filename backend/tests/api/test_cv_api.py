@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from app.core.actor import ActorContext
 from app.main import create_app
 from app.modules.cv.domain import TailoredCvDiffItem
 from app.modules.cv.repository import InMemoryCvRepository
@@ -155,11 +156,7 @@ async def test_cv_master_crud_pdf_upload_and_tailored_endpoints() -> None:
             # Persist Tailored CV via service & inspect HTTP endpoints
             job_id = uuid4()
             tailored = await app.state.container.cv_service.save_tailored_cv(
-                actor=app.state.container.owner_auth._build_actor(  # noqa: SLF001
-                    auth_mode="cookie",
-                )
-                if hasattr(app.state.container.owner_auth, "_build_actor")
-                else _owner_actor(app),
+                actor=_owner_actor(app),
                 job_posting_id=job_id,
                 job_title="Senior AI Engineer",
                 company="Acme AI",
@@ -194,9 +191,7 @@ async def test_cv_master_crud_pdf_upload_and_tailored_endpoints() -> None:
             assert del_master.status_code == 204
 
 
-def _owner_actor(app: FastAPI):  # type: ignore[no-untyped-def]
-    from app.core.actor import ActorContext
-
+def _owner_actor(app: FastAPI) -> ActorContext:
     return ActorContext(
         user_id=DEFAULT_TEST_OWNER_ID,
         email=app.state.container.settings.owner_email,

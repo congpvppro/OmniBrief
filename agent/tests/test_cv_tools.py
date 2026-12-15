@@ -17,7 +17,8 @@ from agent.contracts.tools import (
     TailoredCvItem,
 )
 from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
-from agent.rag.index import InMemoryChunkStore
+from agent.rag.index import InMemoryChunkStore, RagIndexer
+from agent.rag.ingestion import build_master_cv_document
 from agent.rag.query_engine import OmniBriefQueryEngine
 from agent.rag.retriever import HybridRagRetriever
 from agent.tests.test_assistant_graph import _ScriptedChatModel
@@ -29,6 +30,7 @@ from agent.tests.test_wave1_tools_and_crag import (
     _FakeWebSearchPort,
 )
 from agent.tools.cv import build_cv_tools
+from agent.tools.rag.llamaindex_tool import build_rag_search_tool
 from agent.workflows.graph import AssistantRuntime
 
 
@@ -264,3 +266,146 @@ async def test_graph_enforces_cloud_cv_gate_and_blocks_tavily_for_cv() -> None:
     assert "analyze_cv_match" in ok_res.tool_calls
     assert "tavily_web_search" not in allowed_model.calls[0]["tool_names"]
     assert web_port.calls == []
+
+
+async def test_cv_rag_split_flags_and_anti_fabrication_guard() -> None:
+    actor = _make_actor()
+    master = _sample_master()
+    cv_port = _FakeCvPort(master)
+    job_id = uuid4()
+    web_port = _FakeWebSearchPort()
+    sink = InMemoryTraceSink()
+    tracer = LangSmithTracer(sink=sink)
+
+    # 1) rag_search_knowledge supports `domains=["cv"]` directly
+    cv_store = InMemoryChunkStore()
+    await RagIndexer(
+        chunk_store=cv_store,
+        embedding_port=FakeSemanticEmbeddingPort(),
+    ).upsert_document(
+        build_master_cv_document(
+            owner_id=actor.user_id,
+            master_cv_id=master.id,
+            title=master.title,
+            content_markdown=master.content_markdown,
+        )
+    )
+    cv_engine = OmniBriefQueryEngine(
+        retriever=HybridRagRetriever(
+            chunk_store=cv_store,
+            embedding_port=FakeSemanticEmbeddingPort(),
+        ),
+        tracer=tracer,
+    )
+    rag_tool = build_rag_search_tool(query_engine=cv_engine, actor=actor, tracer=tracer)
+    cv_rag_out = json.loads(await rag_tool.ainvoke({"query": "LangGraph", "domains": ["cv"]}))
+    assert cv_rag_out["status"] == "ok"
+    assert cv_rag_out["evidence"][0]["domain"] == "cv"
+
+    # 2) tools_node preserves `"cv"` when allow_cloud_for_email=False and allow_cloud_for_cv=True
+    split_model = _ScriptedChatModel(
+        [
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="c-rag-cv",
+                        name="rag_search_knowledge",
+                        arguments={"query": "LangGraph"},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content="Tìm thấy thông tin LangGraph từ Master CV [1].",
+                model="fake-groq",
+            ),
+        ]
+    )
+    split_runtime = AssistantRuntime(
+        settings=AgentSettings(
+            _env_file=None,
+            llm_base_url="https://api.groq.com/openai/v1",
+            allow_cloud_for_email=False,
+            allow_cloud_for_cv=True,
+        ),
+        chat_model=split_model,
+        query_engine=cv_engine,
+        news_port=_FakeNewsPort(uuid4()),
+        email_port=_FakeEmailReadPort(uuid4()),
+        jobs_port=_FakeJobsPort(job_id),
+        web_search_port=web_port,
+        cv_port=cv_port,
+        tracer=tracer,
+        checkpointer=MemorySaver(),
+    )
+    split_res = await split_runtime.invoke_turn(
+        actor=actor,
+        session_id="cv-split-flags",
+        user_message="Kiểm tra kinh nghiệm LangGraph trong CV của tôi",
+    )
+    assert any(ev.get("domain") == "cv" for ev in split_res.evidence)
+
+    # 3) Anti-fabrication guard rejects LLM output that hallucinates missing gap skill (Kubernetes)
+    fabricating_llm = _ScriptedChatModel(
+        [
+            ChatModelResponse(
+                content=json.dumps(
+                    {
+                        "overall_score": 70,
+                        "matched_requirements": [
+                            {
+                                "requirement": "Python",
+                                "cv_evidence": "Built production Python systems.",
+                                "match_strength": "strong",
+                            }
+                        ],
+                        "gaps": [
+                            {
+                                "requirement": "Kubernetes",
+                                "reason": "Not in Master CV.",
+                                "suggestion": "Confirm if used.",
+                            }
+                        ],
+                    }
+                ),
+                model="fake-groq",
+            ),
+            ChatModelResponse(
+                content=json.dumps(
+                    {
+                        "tailored_markdown": (
+                            "# Tailored\n- Managed production Kubernetes clusters."
+                        ),
+                        "diffs": [
+                            {
+                                "section": "Experience",
+                                "change_type": "reworded",
+                                "before": "Python",
+                                "after": "Kubernetes",
+                                "rationale": "Match JD",
+                                "grounded_in": "master_cv",
+                            }
+                        ],
+                    }
+                ),
+                model="fake-groq",
+            ),
+        ]
+    )
+    guarded_tools = {
+        t.name: t
+        for t in build_cv_tools(
+            cv_port=cv_port,
+            jobs_port=_FakeJobsPort(job_id),
+            actor=actor,
+            cv_llm=fabricating_llm,
+            tracer=tracer,
+        )
+    }
+    guarded_out = json.loads(
+        await guarded_tools["tailor_cv_for_job"].ainvoke({"posting_id": str(job_id)})
+    )
+    assert guarded_out["generation_mode"] == "deterministic_fallback"
+    assert guarded_out["degraded_reason"] == "ungrounded_llm_claim"
+    assert "Kubernetes" not in guarded_out["tailored_cv"]["tailored_markdown"]

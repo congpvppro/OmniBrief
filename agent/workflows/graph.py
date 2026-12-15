@@ -197,7 +197,7 @@ def _dict_to_rag_filters(raw: Mapping[str, Any]) -> RagFilters:
             elif val == "cv":
                 domains.append("cv")
     return RagFilters(
-        domains=tuple(domains or ["news", "jobs", "email"]),
+        domains=tuple(domains or ["news", "jobs", "email", "cv"]),
         date_from=_parse_iso_dt(raw.get("date_from")),
         date_to=_parse_iso_dt(raw.get("date_to")),
         work_mode=str(raw["work_mode"]) if isinstance(raw.get("work_mode"), str) else None,
@@ -533,39 +533,6 @@ class AssistantRuntime:
                     )
                     continue
 
-                if (
-                    name == "rag_search_knowledge"
-                    and self._settings.is_cloud_llm
-                    and not self._settings.allow_cloud_for_email
-                ):
-                    raw_doms = args.get("domains")
-                    if isinstance(raw_doms, list):
-                        filtered_doms = [d for d in raw_doms if str(d).lower() != "email"]
-                        if not filtered_doms:
-                            raw_out = json.dumps(
-                                {
-                                    "status": "blocked_private",
-                                    "error_message": (
-                                        "Email RAG blocked when cloud email access is disabled."
-                                    ),
-                                    "evidence": [],
-                                },
-                                ensure_ascii=False,
-                            )
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "name": name,
-                                    "content": wrap_untrusted_tool_output(
-                                        tool_name=name, payload_json=raw_out
-                                    ),
-                                }
-                            )
-                            continue
-                        args["domains"] = filtered_doms
-                    else:
-                        args["domains"] = ["news", "jobs"]
                 if name == "rag_search_knowledge" and self._settings.is_cloud_llm:
                     disallowed: set[str] = set()
                     if not self._settings.allow_cloud_for_email:
@@ -1111,6 +1078,15 @@ class AssistantRuntime:
 
             if final_answer:
                 yield AssistantStreamEvent(kind="token", data={"delta": final_answer})
+
+            if any(t in {"search_emails", "get_email_thread"} for t in tool_calls_used) or any(
+                str(ev.get("domain", "")).lower() == "email" for ev in final_evidence
+            ):
+                span.set_domain_hint("email")
+            elif any(
+                t in {"analyze_cv_match", "tailor_cv_for_job"} for t in tool_calls_used
+            ) or any(str(ev.get("domain", "")).lower() == "cv" for ev in final_evidence):
+                span.set_domain_hint("cv")
 
             done_payload = {
                 "session_id": session_id,

@@ -544,7 +544,7 @@ export function upsertMasterCv(payload: {
   );
 }
 
-export async function uploadMasterCvPdf(options: {
+export function uploadMasterCvPdf(options: {
   file: File;
   title?: string;
 }): Promise<MasterCv> {
@@ -553,47 +553,11 @@ export async function uploadMasterCvPdf(options: {
   if (options.title && options.title.trim()) {
     form.append("title", options.title.trim());
   }
-  const response = await fetch("/api/v1/cv/master/upload-pdf", {
-    method: "POST",
-    credentials: "include",
-    headers: { Accept: "application/json" },
-    body: form,
-  });
-  const text = await response.text();
-  let parsed: unknown = null;
-  if (text.length > 0) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
-  }
-  if (!response.ok) {
-    if (
-      isRecord(parsed) &&
-      typeof parsed.detail === "string" &&
-      typeof parsed.code === "string" &&
-      typeof parsed.status === "number"
-    ) {
-      throw new ApiProblemError({
-        type: readString(parsed, "type", "about:blank"),
-        title: readString(parsed, "title", "Upload failed"),
-        status: parsed.status,
-        detail: parsed.detail,
-        code: parsed.code,
-        trace_id: readString(parsed, "trace_id"),
-      });
-    }
-    throw new ApiProblemError({
-      type: "about:blank",
-      title: "Upload failed",
-      status: response.status,
-      detail: `PDF upload failed with status ${response.status}.`,
-      code: `HTTP_${response.status}`,
-      trace_id: "",
-    });
-  }
-  return parseMasterCv(parsed);
+  return apiRequest<MasterCv>(
+    "/api/v1/cv/master/upload-pdf",
+    { method: "POST", body: form },
+    parseMasterCv,
+  );
 }
 
 export function deleteMasterCv(): Promise<void> {
