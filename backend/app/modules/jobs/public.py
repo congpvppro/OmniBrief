@@ -11,12 +11,16 @@ from app.core.actor import ActorContext
 from app.modules.jobs.domain import (
     EmploymentType,
     JobPostingStatus,
-    RoleCategory,
     SalaryInterval,
     SeniorityLevel,
-    WorkMode,
 )
-from app.modules.jobs.errors import JobPostingNotFoundError
+from app.modules.jobs.domain import (
+    RoleCategory as RoleCategory,
+)
+from app.modules.jobs.domain import (
+    WorkMode as WorkMode,
+)
+from app.modules.jobs.errors import JobPostingNotFoundError as JobPostingNotFoundError
 from app.modules.jobs.ports import JobPostingFilters, JobPostingRecord
 from app.modules.jobs.service import JobsService
 

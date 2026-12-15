@@ -4,26 +4,52 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import math
-from collections.abc import Sequence
+import sys
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
-from uuid import uuid4
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
 import uvicorn
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from pydantic import SecretStr
 
-from app.core.crypto import SecretBox
-from app.infrastructure.browser.playwright_runner import BrowserFetchResult
-from app.infrastructure.http_safety import validate_outbound_url
-from app.main import create_app
-from app.modules.email.domain import GMAIL_READONLY_SCOPE, TopicName, TrayName
-from app.modules.email.errors import ClassifierRateLimitError
-from app.modules.email.ports import (
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from agent.config import AgentSettings  # noqa: E402
+from agent.contracts.rag import ChatModelResponse, ToolCallRequest  # noqa: E402
+from agent.contracts.tools import WebSearchHit  # noqa: E402
+from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer  # noqa: E402
+from agent.rag.index import InMemoryChunkStore  # noqa: E402
+from agent.rag.query_engine import OmniBriefQueryEngine  # noqa: E402
+from agent.rag.retriever import HybridRagRetriever  # noqa: E402
+from agent.workflows.graph import AssistantRuntime  # noqa: E402
+
+from app.core.actor import ActorContext  # noqa: E402
+from app.core.crypto import SecretBox  # noqa: E402
+from app.infrastructure.browser.playwright_runner import BrowserFetchResult  # noqa: E402
+from app.infrastructure.http_safety import validate_outbound_url  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.modules.chat.adapters import (  # noqa: E402
+    FacadeEmailReadPort,
+    FacadeJobsPort,
+    FacadeNewsPort,
+    InProcessChatAgentRunner,
+)
+from app.modules.chat.domain import ChatStreamEvent  # noqa: E402
+from app.modules.chat.repository import InMemoryFallbackChatRepository  # noqa: E402
+from app.modules.email.domain import GMAIL_READONLY_SCOPE, TopicName, TrayName  # noqa: E402
+from app.modules.email.errors import ClassifierRateLimitError  # noqa: E402
+from app.modules.email.ports import (  # noqa: E402
     EmailConnectionRecord,
     EmailSummaryRecord,
     EmailTriageInput,
@@ -32,8 +58,8 @@ from app.modules.email.ports import (
     TriageResult,
     UpsertEmailData,
 )
-from app.modules.jobs.ports import BoardFetchResult, JobWatchRecord, RawJobCandidate
-from app.modules.news.domain import (
+from app.modules.jobs.ports import BoardFetchResult, JobWatchRecord, RawJobCandidate  # noqa: E402
+from app.modules.news.domain import (  # noqa: E402
     DEFAULT_AI_RSS_SOURCES,
     DEFAULT_MULTI_SOURCE_SEEDS,
     DEFAULT_NEWS_SOURCES,
@@ -41,13 +67,13 @@ from app.modules.news.domain import (
     compute_simhash,
     compute_url_hash,
 )
-from app.modules.news.fetchers.github_trending import GithubTrendingSourceFetcher
-from app.modules.news.fetchers.hacker_news import HackerNewsSourceFetcher
-from app.modules.news.fetchers.hf_papers import HfPapersSourceFetcher
-from app.modules.news.fetchers.reddit import RedditSourceFetcher
-from app.modules.news.fetchers.x_kol import XKolSourceFetcher
-from app.modules.news.fetchers.youtube import TranscriptResult, YoutubeSourceFetcher
-from app.modules.news.ports import (
+from app.modules.news.fetchers.github_trending import GithubTrendingSourceFetcher  # noqa: E402
+from app.modules.news.fetchers.hacker_news import HackerNewsSourceFetcher  # noqa: E402
+from app.modules.news.fetchers.hf_papers import HfPapersSourceFetcher  # noqa: E402
+from app.modules.news.fetchers.reddit import RedditSourceFetcher  # noqa: E402
+from app.modules.news.fetchers.x_kol import XKolSourceFetcher  # noqa: E402
+from app.modules.news.fetchers.youtube import TranscriptResult, YoutubeSourceFetcher  # noqa: E402
+from app.modules.news.ports import (  # noqa: E402
     ArticleRecord,
     CurationInput,
     CurationResult,
@@ -55,8 +81,11 @@ from app.modules.news.ports import (
     IngestionRunRecord,
     SourceRecord,
 )
-from app.modules.news.service import OutboundSourceUrlValidator, OwnerScraperCredentialStore
-from tests.conftest import (
+from app.modules.news.service import (  # noqa: E402
+    OutboundSourceUrlValidator,
+    OwnerScraperCredentialStore,
+)
+from tests.conftest import (  # noqa: E402
     DEFAULT_TEST_OWNER_ID,
     FakeDatabaseHealthChecker,
     FakeGmailClient,
@@ -951,11 +980,352 @@ class _ScenarioJobBoardAdapter:
         return BoardFetchResult(board=self._board_name, candidates=())
 
 
+def _extract_untrusted_json(content: str) -> dict[str, Any]:
+    lines = content.splitlines()
+    if len(lines) >= 3 and lines[0].startswith("<untrusted_source_data"):
+        raw = "\n".join(lines[1:-1])
+    else:
+        raw = content
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+class _E2ESemanticEmbeddingPort:
+    """Deterministic 768-dim embedding stub for E2E in-memory RAG retrieval."""
+
+    @property
+    def is_configured(self) -> bool:
+        return True
+
+    @property
+    def version(self) -> str:
+        return "e2e-768"
+
+    async def embed_text(self, text: str) -> list[float] | None:
+        angle = float(sum(ord(ch) for ch in text) % 360)
+        return _e2e_unit_vec(angle)
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for item in texts:
+            vec = await self.embed_text(item)
+            assert vec is not None
+            vectors.append(vec)
+        return vectors
+
+
+class _E2EWebSearchPort:
+    """Deterministic Tavily web search stub for public CRAG fallback in E2E."""
+
+    @property
+    def is_configured(self) -> bool:
+        return True
+
+    async def search(self, *, query: str, max_results: int = 5) -> list[WebSearchHit]:
+        del max_results
+        return [
+            WebSearchHit(
+                title="Anthropic Model Context Protocol (MCP) Overview",
+                url="https://modelcontextprotocol.io/introduction",
+                content=(
+                    f"Public web documentation for `{query}`: Model Context Protocol "
+                    "standardizes how AI assistants connect to tools and data sources."
+                ),
+                score=0.92,
+                published_date="2026-12-10",
+            )
+        ]
+
+
+class _E2EAssistantChatModel:
+    """Deterministic tool-calling LLM driving real Wave 1 tools inside `AssistantRuntime`."""
+
+    @property
+    def is_configured(self) -> bool:
+        return True
+
+    async def complete(
+        self,
+        *,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] | None = None,
+        temperature: float = 0.1,
+    ) -> ChatModelResponse:
+        del tools, temperature
+        user_idx = -1
+        for idx, msg in enumerate(messages):
+            content_str = str(msg.get("content", ""))
+            if (
+                msg.get("role") == "user"
+                and not content_str.startswith("<untrusted_source_data")
+                and not content_str.startswith("Query rewrite ")
+            ):
+                user_idx = idx
+        turn_msgs = list(messages[user_idx:]) if user_idx >= 0 else list(messages)
+        user_text = str(turn_msgs[0].get("content", "")) if turn_msgs else ""
+        lower = user_text.lower()
+
+        tool_outputs: dict[str, dict[str, Any]] = {}
+        has_tavily_fallback = False
+        for msg in turn_msgs[1:]:
+            if msg.get("role") == "tool":
+                tname = str(msg.get("name", ""))
+                tool_outputs[tname] = _extract_untrusted_json(str(msg.get("content", "")))
+            elif msg.get("role") in {"user", "system"} and 'tool="tavily_web_search"' in str(
+                msg.get("content", "")
+            ):
+                has_tavily_fallback = True
+                tool_outputs["tavily_fallback"] = _extract_untrusted_json(
+                    str(msg.get("content", ""))
+                )
+
+        if any(k in lower for k in ("bookmark", "lưu job", "lưu việc")):
+            if "search_jobs" not in tool_outputs:
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-search-jobs",
+                            name="search_jobs",
+                            arguments={"query": "AI", "limit": 5},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            if "bookmark_job" not in tool_outputs:
+                jobs = tool_outputs["search_jobs"].get("jobs", [])
+                if not isinstance(jobs, list) or not jobs:
+                    return ChatModelResponse(
+                        content="Thiếu dữ liệu: chưa tìm thấy job để bookmark.",
+                        model="e2e-groq-sim",
+                    )
+                first_id = str(jobs[0].get("id", ""))
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-bookmark-job",
+                            name="bookmark_job",
+                            arguments={"posting_id": first_id},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            job_data = tool_outputs["bookmark_job"].get("job", {})
+            title = (
+                job_data.get("title", "Selected Job")
+                if isinstance(job_data, dict)
+                else "Selected Job"
+            )
+            company = (
+                job_data.get("company", "Company") if isinstance(job_data, dict) else "Company"
+            )
+            return ChatModelResponse(
+                content=(
+                    f"Đã bookmark job **{title}** tại **{company}** sang trạng thái Saved [1]."
+                ),
+                model="e2e-groq-sim",
+            )
+
+        if any(k in lower for k in ("job", "việc", "tuyển")):
+            if "search_jobs" not in tool_outputs:
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-jobs",
+                            name="search_jobs",
+                            arguments={"query": "AI", "limit": 5},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            jobs = tool_outputs["search_jobs"].get("jobs", [])
+            if not isinstance(jobs, list) or not jobs:
+                return ChatModelResponse(
+                    content="Thiếu dữ liệu: chưa có job phù hợp trong hệ thống.",
+                    model="e2e-groq-sim",
+                )
+            first = jobs[0]
+            first_title = first.get("title", "AI Role")
+            first_company = first.get("company", "Tech")
+            return ChatModelResponse(
+                content=(
+                    f"Tìm thấy {len(jobs)} cơ hội việc làm, nổi bật là "
+                    f"**{first_title}** tại **{first_company}** [1]."
+                ),
+                model="e2e-groq-sim",
+            )
+
+        if any(k in lower for k in ("email", "mail", "thư", "interview", "hóa đơn", "invoice")):
+            if "search_emails" not in tool_outputs:
+                if "interview" in lower:
+                    q = "interview"
+                elif any(x in lower for x in ("hóa đơn", "invoice")):
+                    q = "invoice_not_found_xyz"
+                else:
+                    q = ""
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-emails",
+                            name="search_emails",
+                            arguments={"query": q, "limit": 5},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            emails = tool_outputs["search_emails"].get("emails", [])
+            if not isinstance(emails, list) or not emails:
+                return ChatModelResponse(
+                    content=(
+                        "Thiếu dữ liệu: không tìm thấy email phù hợp trong hộp thư Gmail "
+                        "(tìm kiếm web công khai bị chặn cho dữ liệu riêng tư)."
+                    ),
+                    model="e2e-groq-sim",
+                )
+            first = emails[0]
+            return ChatModelResponse(
+                content=(
+                    f"Trong hộp thư có email **{first.get('subject', 'Inbox item')}** "
+                    f"từ `{first.get('from_email', 'sender')}` [1]."
+                ),
+                model="e2e-groq-sim",
+            )
+
+        if any(k in lower for k in ("anthropic", "mcp", "langgraph")):
+            if "rag_search_knowledge" not in tool_outputs and not has_tavily_fallback:
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-rag-public",
+                            name="rag_search_knowledge",
+                            arguments={"query": user_text, "domains": ["news"]},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            hits = (
+                tool_outputs.get("tavily_fallback", {}).get("evidence", [])
+                if has_tavily_fallback
+                else []
+            )
+            if isinstance(hits, list) and hits:
+                top_title = str(hits[0].get("title", "Web Result"))
+                return ChatModelResponse(
+                    content=(
+                        f"Theo tìm kiếm web công khai (Tavily fallback), **{top_title}** "
+                        "chuẩn hóa cách AI Assistant kết nối với công cụ và nguồn dữ liệu [1]."
+                    ),
+                    model="e2e-groq-sim",
+                )
+            return ChatModelResponse(
+                content="Thiếu dữ liệu: không tìm thấy thông tin trong RAG hay web.",
+                model="e2e-groq-sim",
+            )
+
+        if "search_ai_news" not in tool_outputs:
+            return ChatModelResponse(
+                content="",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="e2e-call-news",
+                        name="search_ai_news",
+                        arguments={"query": "OpenAI", "limit": 5},
+                    ),
+                ),
+                model="e2e-groq-sim",
+            )
+        articles = tool_outputs["search_ai_news"].get("articles", [])
+        if not isinstance(articles, list) or not articles:
+            return ChatModelResponse(
+                content="Thiếu dữ liệu: chưa có bài viết AI News nào được đồng bộ.",
+                model="e2e-groq-sim",
+            )
+        top_art = articles[0]
+        return ChatModelResponse(
+            content=(
+                f"Tổng hợp tin AI mới nhất gồm **{top_art.get('title', 'AI Update')}** "
+                f"({top_art.get('source_name', 'Source')}) [1]."
+            ),
+            model="e2e-groq-sim",
+        )
+
+
+class _E2EAssistantRunner:
+    """Runs the real LangGraph `AssistantRuntime` wired to E2E facades."""
+
+    def __init__(self, *, owner_email: str) -> None:
+        self._owner_email = owner_email
+        self._app: FastAPI | None = None
+        self._runtime: AssistantRuntime | None = None
+
+    def bind_app(self, app: FastAPI) -> None:
+        self._app = app
+
+    def reset(self) -> None:
+        self._runtime = None
+
+    def _get_runtime(self) -> AssistantRuntime:
+        if self._runtime is not None:
+            return self._runtime
+        assert self._app is not None
+        container = self._app.state.container
+        agent_settings = AgentSettings(
+            llm_base_url="http://localhost:11434/v1",
+            tavily_api_key=None,
+            langsmith_tracing=False,
+            langsmith_api_key=None,
+        )
+        tracer = LangSmithTracer(sink=InMemoryTraceSink())
+        query_engine = OmniBriefQueryEngine(
+            retriever=HybridRagRetriever(
+                chunk_store=InMemoryChunkStore(),
+                embedding_port=_E2ESemanticEmbeddingPort(),
+            ),
+            tracer=tracer,
+            max_top_k=agent_settings.max_rag_top_k,
+        )
+        self._runtime = AssistantRuntime(
+            settings=agent_settings,
+            chat_model=_E2EAssistantChatModel(),
+            query_engine=query_engine,
+            news_port=FacadeNewsPort(container.news_facade, owner_email=self._owner_email),
+            email_port=FacadeEmailReadPort(container.email_facade, owner_email=self._owner_email),
+            jobs_port=FacadeJobsPort(container.jobs_facade, owner_email=self._owner_email),
+            web_search_port=_E2EWebSearchPort(),
+            tracer=tracer,
+            enable_llm_subnodes=False,
+        )
+        return self._runtime
+
+    async def stream_turn(
+        self,
+        *,
+        actor: ActorContext,
+        session_id: UUID,
+        user_message: str,
+    ) -> AsyncIterator[ChatStreamEvent]:
+        delegate = InProcessChatAgentRunner(runtime=self._get_runtime())
+        async for ev in delegate.stream_turn(
+            actor=actor,
+            session_id=session_id,
+            user_message=user_message,
+        ):
+            yield ev
+
+
 def build_e2e_app() -> object:
     """Construct the E2E app with an isolated in-memory repository and test reset route."""
     repo = InMemoryNewsRepository()
     email_repo = InMemoryEmailRepository()
     job_repo = InMemoryJobRepository()
+    chat_repo = InMemoryFallbackChatRepository()
     email_oauth_client = FakeGmailOAuthClient()
     email_gmail_client = FakeGmailClient()
     e2e_classifier = _DeterministicE2EClassifier()
@@ -990,6 +1360,7 @@ def build_e2e_app() -> object:
         owner_id=settings.owner_id,
     )
     phase15_browser = _E2EPhase15BrowserFetcher()
+    e2e_chat_runner = _E2EAssistantRunner(owner_email=settings.owner_email)
 
     app = create_app(
         settings=settings,
@@ -1000,6 +1371,8 @@ def build_e2e_app() -> object:
         news_repository=repo,
         email_repository=email_repo,
         job_repository=job_repo,
+        chat_repository=chat_repo,
+        chat_agent_runner=e2e_chat_runner,
         job_adapters={
             "linkedin": _ScenarioJobBoardAdapter("linkedin", state),
             "indeed": _ScenarioJobBoardAdapter("indeed", state),
@@ -1073,6 +1446,7 @@ def build_e2e_app() -> object:
         source_url_validator=url_validator,
         interactive_x_login=_E2EInteractiveXLogin(),
     )
+    e2e_chat_runner.bind_app(app)
 
     test_router = APIRouter(prefix="/api/v1/test")
 
@@ -1098,6 +1472,9 @@ def build_e2e_app() -> object:
         job_repo.watches.clear()
         job_repo.postings.clear()
         job_repo.sync_runs.clear()
+        chat_repo.sessions.clear()
+        chat_repo.messages.clear()
+        e2e_chat_runner.reset()
         e2e_classifier.fail_429_remaining = 0
         _seed_fake_gmail_client(email_gmail_client)
         email_oauth_client.exchanged_codes.clear()
