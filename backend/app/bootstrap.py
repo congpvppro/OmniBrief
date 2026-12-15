@@ -26,6 +26,10 @@ from app.infrastructure.browser.x_interactive_login import (
 )
 from app.infrastructure.database.session import DatabaseHealthChecker, DatabaseManager
 from app.infrastructure.llm.client import OpenAICompatibleLlmClient
+from app.modules.chat.adapters import build_inprocess_chat_runner
+from app.modules.chat.ports import ChatAgentRunner, ChatRepository
+from app.modules.chat.repository import InMemoryFallbackChatRepository, SqlChatRepository
+from app.modules.chat.service import ChatService
 from app.modules.email.classifier import build_email_classifier
 from app.modules.email.drainer import EmailTriageDrainer
 from app.modules.email.gmail_client import HttpGmailClient
@@ -67,6 +71,7 @@ from app.modules.news.ports import (
     SourceFetcher,
     SourceUrlValidator,
 )
+from app.modules.news.public import NewsFacade, NewsPublicFacade
 from app.modules.news.repository import SqlNewsRepository
 from app.modules.news.service import (
     NewsService,
@@ -91,6 +96,8 @@ class AppContainer:
     news_service: NewsService
     email_service: EmailService
     jobs_service: JobsService
+    chat_service: ChatService
+    news_facade: NewsFacade | None = None
     email_facade: EmailFacade | None = None
     jobs_facade: JobsFacade | None = None
     email_drainer: EmailTriageDrainer | None = None
@@ -129,6 +136,8 @@ def build_container(
     job_enricher: JobEnricher | None = None,
     job_url_validator: UrlValidator | None = None,
     jobs_scheduler: JobsSyncScheduler | None = None,
+    chat_repository: ChatRepository | None = None,
+    chat_agent_runner: ChatAgentRunner | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -451,6 +460,32 @@ def build_container(
         url_validator=job_url_validator,
     )
     jobs_facade = JobsPublicFacade(jobs_service)
+    news_facade = NewsPublicFacade(news_service)
+
+    resolved_chat_repo: ChatRepository
+    if chat_repository is not None:
+        resolved_chat_repo = chat_repository
+    elif db_manager is not None:
+        resolved_chat_repo = SqlChatRepository(db_manager.session_factory)
+    else:
+        resolved_chat_repo = InMemoryFallbackChatRepository()
+
+    resolved_chat_runner: ChatAgentRunner
+    if chat_agent_runner is not None:
+        resolved_chat_runner = chat_agent_runner
+    else:
+        resolved_chat_runner = build_inprocess_chat_runner(
+            owner_email=settings.owner_email,
+            news_facade=news_facade,
+            email_facade=email_facade,
+            jobs_facade=jobs_facade,
+            async_engine=db_manager.engine if db_manager is not None else None,
+        )
+
+    chat_service = ChatService(
+        repository=resolved_chat_repo,
+        agent_runner=resolved_chat_runner,
+    )
 
     resolved_jobs_scheduler: JobsSyncScheduler | None = None
     if settings.jobs_scheduler_enabled:
@@ -476,6 +511,8 @@ def build_container(
         news_service=news_service,
         email_service=email_service,
         jobs_service=jobs_service,
+        chat_service=chat_service,
+        news_facade=news_facade,
         email_facade=email_facade,
         jobs_facade=jobs_facade,
         email_drainer=email_drainer,
@@ -537,3 +574,8 @@ def get_jobs_facade(request: Request) -> JobsFacade:
     if container.jobs_facade is not None:
         return container.jobs_facade
     return JobsPublicFacade(container.jobs_service)
+
+
+def get_chat_service(request: Request) -> ChatService:
+    """Resolve ChatService from the process container."""
+    return cast(AppContainer, request.app.state.container).chat_service

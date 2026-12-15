@@ -151,3 +151,13 @@ class AgentSettings(BaseSettings):
     def is_langsmith_enabled(self) -> bool:
         """Return True when LangSmith cloud export is enabled and an API key is configured."""
         return self.langsmith_tracing and self.langsmith_api_key is not None
+
+    @property
+    def is_cloud_llm(self) -> bool:
+        """Return True when the configured LLM endpoint is non-local (cloud API)."""
+        lowered = self.llm_base_url.strip().lower()
+        return not (
+            lowered.startswith("http://localhost")
+            or lowered.startswith("http://127.0.0.1")
+            or lowered.startswith("https://localhost")
+        )

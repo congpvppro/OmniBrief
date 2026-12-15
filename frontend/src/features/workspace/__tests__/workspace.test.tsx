@@ -185,7 +185,7 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
 
     const activeNav = screen.getByRole("button", { name: /daily brief/i });
     expect(activeNav).toHaveAttribute("aria-current", "page");
-    expect(screen.getByText("Phase 3")).toBeInTheDocument();
+    expect(screen.getByText("Phase 4")).toBeInTheDocument();
 
     const shellGrid = screen.getByTestId("workspace-shell-grid");
     expect(shellGrid.className).toContain("lg:h-screen");
@@ -194,8 +194,7 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
     expect(screen.queryByLabelText("Article Reader")).not.toBeInTheDocument();
 
     const assistantNav = screen.getByRole("button", { name: /assistant/i });
-    expect(assistantNav).toBeDisabled();
-    expect(assistantNav).toHaveAttribute("aria-disabled", "true");
+    expect(assistantNav).toBeEnabled();
 
     const jobsNav = screen.getByRole("button", { name: /jobs/i });
     expect(jobsNav).toBeEnabled();
@@ -287,7 +286,7 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
     );
   });
 
-  it("deep-links to ?tab=jobs with full-canvas layout while keeping Assistant disabled", async () => {
+  it("deep-links to ?tab=jobs with full-canvas layout while enabling Assistant", async () => {
     window.history.replaceState({}, "", "/?tab=jobs");
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -319,6 +318,6 @@ describe("OmniBrief Owner Login & Dark Mode Shell", () => {
     expect(await screen.findByRole("heading", { name: /jobs/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /jobs/i })).toHaveAttribute("aria-current", "page");
     expect(screen.getByTestId("workspace-shell-grid").className).toContain("lg:h-screen");
-    expect(screen.getByRole("button", { name: /assistant/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /assistant/i })).toBeEnabled();
   });
 });
