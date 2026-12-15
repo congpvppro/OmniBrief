@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 
@@ -184,3 +184,74 @@ class WebSearchPort(Protocol):
     def is_configured(self) -> bool: ...
 
     async def search(self, *, query: str, max_results: int = 5) -> list[WebSearchHit]: ...
+
+
+@dataclass(frozen=True)
+class MasterCvItem:
+    """Read-only Master CV DTO exposed to Assistant CV tools."""
+
+    id: UUID
+    title: str
+    content_markdown: str
+    source_format: str
+    source_filename: str | None
+    content_hash: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class TailoredCvDiffItem:
+    """Structured explanation of a single Tailored CV modification."""
+
+    section: str
+    change_type: Literal["reworded", "reordered", "emphasized", "condensed", "added_confirmed"]
+    before: str
+    after: str
+    rationale: str
+    grounded_in: Literal["master_cv", "owner_confirmed"] = "master_cv"
+
+
+@dataclass(frozen=True)
+class TailoredCvItem:
+    """Persisted Job-specific Tailored CV DTO."""
+
+    id: UUID
+    job_posting_id: UUID
+    master_cv_id: UUID
+    master_cv_hash: str
+    job_title: str
+    company: str
+    tailored_markdown: str
+    diffs: tuple[TailoredCvDiffItem, ...] = ()
+    match_summary: dict[str, object] = field(default_factory=dict)
+    confirmed_facts: tuple[str, ...] = ()
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class CvPort(Protocol):
+    """Port enforcing read-only Master CV access and Tailored CV creation (`ARC-04`)."""
+
+    async def get_master_cv(self, *, owner_id: UUID) -> MasterCvItem | None: ...
+
+    async def save_tailored_cv(
+        self,
+        *,
+        owner_id: UUID,
+        job_posting_id: UUID,
+        job_title: str,
+        company: str,
+        tailored_markdown: str,
+        diffs: list[TailoredCvDiffItem],
+        match_summary: dict[str, object],
+        confirmed_facts: list[str] | None = None,
+    ) -> TailoredCvItem: ...
+
+    async def list_tailored_cvs(
+        self,
+        *,
+        owner_id: UUID,
+        job_posting_id: UUID | None = None,
+        limit: int = 20,
+    ) -> list[TailoredCvItem]: ...

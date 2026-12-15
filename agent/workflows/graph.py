@@ -23,7 +23,7 @@ from agent.contracts.rag import (
     RagFilters,
     compute_content_hash,
 )
-from agent.contracts.tools import EmailReadPort, JobsPort, NewsPort, WebSearchPort
+from agent.contracts.tools import CvPort, EmailReadPort, JobsPort, NewsPort, WebSearchPort
 from agent.memory.summarizer import build_memory_window
 from agent.observability.tracing import LangSmithTracer
 from agent.prompts.assistant import (
@@ -38,6 +38,7 @@ from agent.rag.query_engine import OmniBriefQueryEngine
 from agent.rag.query_rewriter import QueryRewriter
 from agent.rag.reranker import EvidenceReranker
 from agent.tools.common import to_evidence_dict
+from agent.tools.cv import build_cv_tools
 from agent.tools.email import build_email_read_tools
 from agent.tools.jobs import build_jobs_tools
 from agent.tools.news import build_news_tools
@@ -193,6 +194,8 @@ def _dict_to_rag_filters(raw: Mapping[str, Any]) -> RagFilters:
                 domains.append("jobs")
             elif val == "email":
                 domains.append("email")
+            elif val == "cv":
+                domains.append("cv")
     return RagFilters(
         domains=tuple(domains or ["news", "jobs", "email"]),
         date_from=_parse_iso_dt(raw.get("date_from")),
@@ -234,6 +237,8 @@ class AssistantRuntime:
         email_port: EmailReadPort,
         jobs_port: JobsPort,
         web_search_port: WebSearchPort,
+        cv_port: CvPort | None = None,
+        cv_llm: ChatModelPort | None = None,
         tracer: LangSmithTracer | None = None,
         checkpointer: Any = None,
         enable_llm_subnodes: bool = False,
@@ -245,6 +250,8 @@ class AssistantRuntime:
         self._email_port = email_port
         self._jobs_port = jobs_port
         self._web_search_port = web_search_port
+        self._cv_port = cv_port
+        self._cv_llm = cv_llm
         self._tracer = tracer or LangSmithTracer(settings=settings)
         self._checkpointer = checkpointer if checkpointer is not None else MemorySaver()
         sub_model = chat_model if enable_llm_subnodes else None
@@ -260,6 +267,7 @@ class AssistantRuntime:
         allow_email_tools = (
             not self._settings.is_cloud_llm
         ) or self._settings.allow_cloud_for_email
+        allow_cv_tools = (not self._settings.is_cloud_llm) or self._settings.allow_cloud_for_cv
         tools: list[StructuredTool] = [
             build_rag_search_tool(
                 query_engine=self._query_engine,
@@ -274,6 +282,16 @@ class AssistantRuntime:
             tools.extend(
                 build_email_read_tools(
                     email_port=self._email_port, actor=actor, tracer=self._tracer
+                )
+            )
+        if allow_cv_tools and self._cv_port is not None:
+            tools.extend(
+                build_cv_tools(
+                    cv_port=self._cv_port,
+                    jobs_port=self._jobs_port,
+                    actor=actor,
+                    cv_llm=self._cv_llm,
+                    tracer=self._tracer,
                 )
             )
         if allow_tavily and not is_private and self._web_search_port.is_configured:
@@ -548,6 +566,48 @@ class AssistantRuntime:
                         args["domains"] = filtered_doms
                     else:
                         args["domains"] = ["news", "jobs"]
+                if name == "rag_search_knowledge" and self._settings.is_cloud_llm:
+                    disallowed: set[str] = set()
+                    if not self._settings.allow_cloud_for_email:
+                        disallowed.add("email")
+                    if not self._settings.allow_cloud_for_cv:
+                        disallowed.add("cv")
+                    if disallowed:
+                        raw_doms = args.get("domains")
+                        if isinstance(raw_doms, list):
+                            filtered_doms = [
+                                d for d in raw_doms if str(d).lower() not in disallowed
+                            ]
+                            if not filtered_doms:
+                                raw_out = json.dumps(
+                                    {
+                                        "status": "blocked_private",
+                                        "error_message": (
+                                            "Private Email/CV RAG blocked when cloud access "
+                                            "is disabled."
+                                        ),
+                                        "evidence": [],
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": call_id,
+                                        "name": name,
+                                        "content": wrap_untrusted_tool_output(
+                                            tool_name=name, payload_json=raw_out
+                                        ),
+                                    }
+                                )
+                                continue
+                            args["domains"] = filtered_doms
+                        else:
+                            args["domains"] = [
+                                dom
+                                for dom in ("news", "jobs", "email", "cv")
+                                if dom not in disallowed
+                            ]
 
                 tool_obj = toolset.get(name)
                 if tool_obj is None:
