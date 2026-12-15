@@ -35,6 +35,15 @@ _ALWAYS_PRIVATE_KEYS = frozenset(
         "master_cv",
         "tailored_cv",
         "cv_content",
+        "content_markdown",
+        "tailored_markdown",
+        "before",
+        "after",
+        "cv_evidence",
+        "confirmed_facts",
+        "master_cv_text",
+        "raw_cv",
+        "focus_notes",
         "raw_body",
         "draft_body",
     }
@@ -75,6 +84,15 @@ _SAFE_STRUCTURAL_KEYS = frozenset(
         "hit_count",
         "top_k",
         "rag_empty",
+        "master_cv_hash",
+        "job_posting_id",
+        "matched_count",
+        "gap_count",
+        "diff_count",
+        "overall_score",
+        "confirmed_fact_count",
+        "route_trace",
+        "tool_calls",
     }
 )
 _PRIVATE_DOMAINS = frozenset({"email", "cv"})

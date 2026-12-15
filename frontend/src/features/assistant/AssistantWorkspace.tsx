@@ -2,16 +2,20 @@ import {
   AlertTriangle,
   ArrowUpRight,
   ExternalLink,
+  FileText,
   Loader2,
+  MessageSquare,
   MessageSquarePlus,
   SendHorizontal,
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
+import { CvStudioPanel } from "./CvStudioPanel";
 import type { EvidenceReference } from "./types";
 import { useAssistantChat } from "./useAssistantChat";
+import { useCvStudio } from "./useCvStudio";
 
 export type WorkspaceTabTarget = "news" | "emails" | "jobs" | "assistant";
 
@@ -23,7 +27,7 @@ interface AssistantWorkspaceProps {
 const STARTER_PROMPTS = [
   "Tóm tắt tin AI nổi bật hôm nay",
   "Tìm job AI Engineering và bookmark job phù hợp nhất",
-  "Tìm email phỏng vấn trong hộp thư của tôi",
+  "Đánh giá CV Match của tôi với job Senior AI Engineer",
   "Anthropic Model Context Protocol (MCP) là gì?",
 ] as const;
 
@@ -92,8 +96,22 @@ export function AssistantWorkspace({
     inspectMessageEvidence,
   } = useAssistantChat();
 
+  const [viewMode, setViewMode] = useState<"chat" | "cv">("chat");
+  const cvStudio = useCvStudio(viewMode === "cv");
   const [draft, setDraft] = useState("");
   const combinedError = errorMessage ?? chatError;
+
+  const lastMessage = messages[messages.length - 1];
+  const { refreshTailoredCvs } = cvStudio;
+  useEffect(() => {
+    if (
+      lastMessage &&
+      lastMessage.role === "assistant" &&
+      lastMessage.metadata.tool_calls.includes("tailor_cv_for_job")
+    ) {
+      void refreshTailoredCvs();
+    }
+  }, [lastMessage, refreshTailoredCvs]);
 
   const submitPrompt = (text: string) => {
     const trimmed = text.trim();
@@ -138,19 +156,64 @@ export function AssistantWorkspace({
             </h1>
           </div>
           <p className="text-[13px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
-            Grounded across AI News, Gmail, Job Scout &amp; public web fallback
+            Grounded across AI News, Gmail, Job Scout, Master CV &amp; public web fallback
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void startNewSession("New conversation")}
-          disabled={isStreaming}
-          className="ob-btn ob-btn-primary text-[13px] px-3.5 py-2"
-        >
-          <MessageSquarePlus size={15} aria-hidden="true" />
-          <span>New chat</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="Assistant view"
+            className="inline-flex rounded-md border p-0.5"
+            style={{
+              backgroundColor: "var(--bg-rail)",
+              borderColor: "var(--border-hairline)",
+            }}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "chat"}
+              onClick={() => setViewMode("chat")}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[12px] font-medium cursor-pointer"
+              style={
+                viewMode === "chat"
+                  ? { backgroundColor: "var(--bg-surface)", color: "var(--ink-primary)" }
+                  : { backgroundColor: "transparent", color: "var(--ink-muted)" }
+              }
+            >
+              <MessageSquare size={14} aria-hidden="true" />
+              <span>Chat</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "cv"}
+              onClick={() => setViewMode("cv")}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-[12px] font-medium cursor-pointer"
+              style={
+                viewMode === "cv"
+                  ? { backgroundColor: "var(--bg-surface)", color: "var(--ink-primary)" }
+                  : { backgroundColor: "transparent", color: "var(--ink-muted)" }
+              }
+            >
+              <FileText size={14} aria-hidden="true" />
+              <span>CV Studio</span>
+            </button>
+          </div>
+
+          {viewMode === "chat" && (
+            <button
+              type="button"
+              onClick={() => void startNewSession("New conversation")}
+              disabled={isStreaming}
+              className="ob-btn ob-btn-primary text-[13px] px-3.5 py-2"
+            >
+              <MessageSquarePlus size={15} aria-hidden="true" />
+              <span>New chat</span>
+            </button>
+          )}
+        </div>
       </header>
 
       {combinedError && (
@@ -168,8 +231,29 @@ export function AssistantWorkspace({
         </div>
       )}
 
-      {/* Main 3-Column Body */}
-      <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+      {/* Main Body: Chat 3-Column or CV Studio */}
+      {viewMode === "cv" ? (
+        <CvStudioPanel
+          masterCv={cvStudio.masterCv}
+          tailoredCvs={cvStudio.tailoredCvs}
+          selectedTailored={cvStudio.selectedTailored}
+          isLoading={cvStudio.isLoading}
+          isSaving={cvStudio.isSaving}
+          isUploadingPdf={cvStudio.isUploadingPdf}
+          statusMessage={cvStudio.statusMessage}
+          errorMessage={cvStudio.errorMessage}
+          onSelectTailored={cvStudio.setSelectedTailoredId}
+          onSaveMasterCv={cvStudio.saveMasterCvText}
+          onUploadPdf={cvStudio.uploadPdf}
+          onDeleteMasterCv={cvStudio.removeMasterCv}
+          onDeleteTailoredCv={cvStudio.removeTailoredCv}
+          onAskMatchInChat={() => {
+            setViewMode("chat");
+            setDraft("Đánh giá CV Match của tôi với job Senior AI Engineer");
+          }}
+        />
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
         {/* Session History Column */}
         <section
           aria-label="Chat sessions"
@@ -512,6 +596,17 @@ export function AssistantWorkspace({
                     )}
 
                     <div className="pt-1 flex flex-wrap items-center gap-2">
+                      {item.domain.toLowerCase() === "cv" && (
+                        <button
+                          type="button"
+                          onClick={() => setViewMode("cv")}
+                          className="inline-flex items-center gap-1 text-[12px] font-medium cursor-pointer"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          <span>Open CV Studio</span>
+                          <ArrowUpRight size={13} aria-hidden="true" />
+                        </button>
+                      )}
                       {targetTab && (
                         <button
                           type="button"
@@ -542,7 +637,8 @@ export function AssistantWorkspace({
             </ul>
           )}
         </aside>
-      </div>
+        </div>
+      )}
     </main>
   );
 }

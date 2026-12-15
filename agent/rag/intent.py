@@ -54,7 +54,17 @@ _EMAIL_KEYWORDS = (
     "nguoi gui",
     "trả lời",
 )
-_CV_KEYWORDS = ("cv", "resume", "hồ sơ", "ho so", "tailor", "match")
+_CV_KEYWORDS = (
+    "cv",
+    "resume",
+    "hồ sơ",
+    "ho so",
+    "tailor",
+    "cv match",
+    "chỉnh sửa cv",
+    "sửa cv",
+    "so khớp",
+)
 _JOBS_KEYWORDS = (
     "job",
     "việc",
@@ -155,7 +165,14 @@ def _heuristic_classify(query: str) -> IntentClassification:
     task_type: TaskType = (
         "comparison"
         if any(kw in lowered for kw in ("so sánh", "compare", "vs", "khác nhau"))
-        else ("action" if any(kw in lowered for kw in ("bookmark", "lưu", "save")) else "search")
+        else (
+            "action"
+            if any(
+                kw in lowered
+                for kw in ("bookmark", "lưu", "save", "tailor", "chỉnh sửa cv", "sửa cv")
+            )
+            else "search"
+        )
     )
     return IntentClassification(
         task_type=task_type,

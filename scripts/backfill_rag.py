@@ -27,12 +27,13 @@ from agent.rag.index import PostgresPgVectorChunkStore, RagIndexer  # noqa: E402
 from agent.rag.ingestion import (  # noqa: E402
     build_email_document,
     build_job_document,
+    build_master_cv_document,
     build_news_document,
 )
 
 from app.core.config import Settings, normalize_asyncpg_database_url  # noqa: E402
 
-BackfillDomain = Literal["news", "jobs", "email", "all"]
+BackfillDomain = Literal["news", "jobs", "email", "cv", "all"]
 
 _FETCH_NEWS_SQL = sa.text(
     """
@@ -81,12 +82,20 @@ _FETCH_EMAILS_SQL = sa.text(
     """
 )
 
+_FETCH_CV_SQL = sa.text(
+    """
+    SELECT id, title, content_markdown, source_format, source_filename, updated_at
+    FROM master_cvs
+    WHERE owner_id = :owner_id
+    """
+)
+
 
 async def _load_domain_documents(
     *,
     engine: AsyncEngine,
     owner_id: UUID,
-    domain: Literal["news", "jobs", "email"],
+    domain: Literal["news", "jobs", "email", "cv"],
 ) -> list[SourceDocument]:
     docs: list[SourceDocument] = []
     async with engine.connect() as conn:
@@ -144,6 +153,20 @@ async def _load_domain_documents(
                 )
                 if doc is not None:
                     docs.append(doc)
+        elif domain == "cv":
+            rows = (await conn.execute(_FETCH_CV_SQL, {"owner_id": owner_id})).mappings().all()
+            for row in rows:
+                docs.append(
+                    build_master_cv_document(
+                        owner_id=owner_id,
+                        master_cv_id=row["id"],
+                        title=row["title"],
+                        content_markdown=row["content_markdown"],
+                        source_format=row["source_format"],
+                        source_filename=row["source_filename"],
+                        updated_at=row["updated_at"],
+                    )
+                )
     return docs
 
 
@@ -171,8 +194,8 @@ async def run_backfill(
             chunk_overlap=agent_settings.chunk_overlap,
         )
 
-        selected: tuple[Literal["news", "jobs", "email"], ...] = (
-            ("news", "jobs", "email") if domain == "all" else (domain,)
+        selected: tuple[Literal["news", "jobs", "email", "cv"], ...] = (
+            ("news", "jobs", "email", "cv") if domain == "all" else (domain,)
         )
         report: dict[str, dict[str, int]] = {}
         for dom in selected:
@@ -212,7 +235,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Backfill OmniBrief Phase 4 LlamaIndex RAG store.")
     parser.add_argument(
         "--domain",
-        choices=("news", "jobs", "email", "all"),
+        choices=("news", "jobs", "email", "cv", "all"),
         default="all",
         help="Corpus domain to backfill.",
     )
