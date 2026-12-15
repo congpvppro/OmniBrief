@@ -65,8 +65,8 @@ _VALID_CHANGE_TYPES = frozenset(
 )
 
 
-class AnalyzeCvMatchInput(BaseModel):
-    """Input schema for grounded CV Match against a specific Job Posting."""
+class _JobIdentifierInput(BaseModel):
+    """Shared Job Posting lookup contract (`posting_id` or `apply_url`)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -74,7 +74,7 @@ class AnalyzeCvMatchInput(BaseModel):
     apply_url: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
-    def _require_job_identifier(self) -> AnalyzeCvMatchInput:
+    def _require_job_identifier(self) -> _JobIdentifierInput:
         if not (self.posting_id and self.posting_id.strip()) and not (
             self.apply_url and self.apply_url.strip()
         ):
@@ -82,13 +82,13 @@ class AnalyzeCvMatchInput(BaseModel):
         return self
 
 
-class TailorCvForJobInput(BaseModel):
+class AnalyzeCvMatchInput(_JobIdentifierInput):
+    """Input schema for grounded CV Match against a specific Job Posting."""
+
+
+class TailorCvForJobInput(_JobIdentifierInput):
     """Input schema for generating a grounded Tailored CV Markdown + diff snapshot."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    posting_id: str | None = Field(default=None, max_length=64)
-    apply_url: str | None = Field(default=None, max_length=500)
     confirmed_facts: list[str] | None = Field(
         default=None,
         max_length=20,
@@ -99,14 +99,6 @@ class TailorCvForJobInput(BaseModel):
         max_length=600,
         description="Optional emphasis preferences (e.g., highlight backend RAG experience).",
     )
-
-    @model_validator(mode="after")
-    def _require_job_identifier(self) -> TailorCvForJobInput:
-        if not (self.posting_id and self.posting_id.strip()) and not (
-            self.apply_url and self.apply_url.strip()
-        ):
-            raise ValueError("Provide either `posting_id` or `apply_url`.")
-        return self
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -207,9 +199,9 @@ async def _refine_match_with_llm(
     master: MasterCvItem,
     job: JobDetailItem,
     baseline: dict[str, Any],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str, str | None]:
     if llm is None or not llm.is_configured:
-        return baseline
+        return baseline, "deterministic", None
     prompt_payload = json.dumps(
         {
             "job": {
@@ -238,16 +230,18 @@ async def _refine_match_with_llm(
         )
         parsed = json.loads(_strip_json_fences(resp.content))
     except Exception as exc:
-        logger.debug("cv_match_llm_fallback", extra={"error_type": type(exc).__name__})
-        return baseline
+        logger.warning("cv_match_llm_fallback", extra={"error_type": type(exc).__name__})
+        return baseline, "deterministic_fallback", type(exc).__name__
 
     if not isinstance(parsed, dict):
-        return baseline
+        logger.warning("cv_match_invalid_json_shape")
+        return baseline, "deterministic_fallback", "invalid_json_shape"
     raw_matched = parsed.get("matched_requirements")
     raw_gaps = parsed.get("gaps")
     raw_score = parsed.get("overall_score")
     if not isinstance(raw_matched, list) or not isinstance(raw_gaps, list):
-        return baseline
+        logger.warning("cv_match_missing_fields")
+        return baseline, "deterministic_fallback", "missing_fields"
 
     matched: list[dict[str, str]] = []
     for item in raw_matched:
@@ -273,17 +267,21 @@ async def _refine_match_with_llm(
                 }
             )
     if not matched and not gaps:
-        return baseline
+        return baseline, "deterministic_fallback", "empty_match_output"
     score = (
         max(0, min(100, int(raw_score)))
         if isinstance(raw_score, (int, float))
         else int(baseline["overall_score"])
     )
-    return {
-        "overall_score": score,
-        "matched_requirements": matched,
-        "gaps": gaps,
-    }
+    return (
+        {
+            "overall_score": score,
+            "matched_requirements": matched,
+            "gaps": gaps,
+        },
+        "llm",
+        None,
+    )
 
 
 def _build_deterministic_tailored_cv(
@@ -379,6 +377,25 @@ def _build_deterministic_tailored_cv(
     return "\n".join(lines).strip(), diffs
 
 
+def _has_ungrounded_gap_fabrication(
+    *,
+    tailored_markdown: str,
+    master_markdown: str,
+    confirmed_facts: Sequence[str],
+    gaps: Sequence[dict[str, Any]],
+) -> str | None:
+    """Return any missing gap keyword introduced in Tailored CV without Master/Owner grounding."""
+    grounded_corpus = "\n".join([master_markdown, *confirmed_facts])
+    for item in gaps:
+        req = str(item.get("requirement") or "").strip()
+        if not req or len(req) > 40:
+            continue
+        pattern = re.compile(rf"(?i)(?<![A-Za-z0-9]){re.escape(req)}(?![A-Za-z0-9])")
+        if pattern.search(tailored_markdown) and not pattern.search(grounded_corpus):
+            return req
+    return None
+
+
 async def _tailor_with_llm(
     *,
     llm: ChatModelPort | None,
@@ -387,7 +404,7 @@ async def _tailor_with_llm(
     match_summary: dict[str, Any],
     confirmed_facts: Sequence[str],
     focus_notes: str,
-) -> tuple[str, list[TailoredCvDiffItem]]:
+) -> tuple[str, list[TailoredCvDiffItem], str, str | None]:
     det_md, det_diffs = _build_deterministic_tailored_cv(
         master=master,
         job=job,
@@ -396,7 +413,7 @@ async def _tailor_with_llm(
         focus_notes=focus_notes,
     )
     if llm is None or not llm.is_configured:
-        return det_md, det_diffs
+        return det_md, det_diffs, "deterministic", None
 
     prompt_payload = json.dumps(
         {
@@ -429,15 +446,30 @@ async def _tailor_with_llm(
         )
         parsed = json.loads(_strip_json_fences(resp.content))
     except Exception as exc:
-        logger.debug("tailor_cv_llm_fallback", extra={"error_type": type(exc).__name__})
-        return det_md, det_diffs
+        logger.warning("tailor_cv_llm_fallback", extra={"error_type": type(exc).__name__})
+        return det_md, det_diffs, "deterministic_fallback", type(exc).__name__
 
     if not isinstance(parsed, dict):
-        return det_md, det_diffs
+        logger.warning("tailor_cv_invalid_json_shape")
+        return det_md, det_diffs, "deterministic_fallback", "invalid_json_shape"
     md = parsed.get("tailored_markdown")
     raw_diffs = parsed.get("diffs")
     if not isinstance(md, str) or not md.strip() or not isinstance(raw_diffs, list):
-        return det_md, det_diffs
+        logger.warning("tailor_cv_missing_fields")
+        return det_md, det_diffs, "deterministic_fallback", "missing_fields"
+
+    fabricated_skill = _has_ungrounded_gap_fabrication(
+        tailored_markdown=md,
+        master_markdown=master.content_markdown,
+        confirmed_facts=confirmed_facts,
+        gaps=match_summary.get("gaps", []),
+    )
+    if fabricated_skill is not None:
+        logger.warning(
+            "tailor_cv_ungrounded_llm_rejected",
+            extra={"fabricated_requirement": fabricated_skill},
+        )
+        return det_md, det_diffs, "deterministic_fallback", "ungrounded_llm_claim"
 
     diffs: list[TailoredCvDiffItem] = []
     for item in raw_diffs:
@@ -462,7 +494,7 @@ async def _tailor_with_llm(
                 grounded_in=grounded_in,
             )
         )
-    return md.strip(), diffs or det_diffs
+    return md.strip(), diffs or det_diffs, "llm", None
 
 
 async def _resolve_job(
@@ -482,6 +514,59 @@ async def _resolve_job(
             owner_id=actor.user_id, apply_url=(apply_url or "").strip()
         )
     return job, None
+
+
+async def _load_master_and_job(
+    *,
+    cv_port: CvPort,
+    jobs_port: JobsPort,
+    actor: AgentActor,
+    posting_id: str | None,
+    apply_url: str | None,
+    span: Any,
+    empty_payload: dict[str, Any],
+) -> tuple[MasterCvItem | None, JobDetailItem | None, str | None]:
+    try:
+        master = await cv_port.get_master_cv(owner_id=actor.user_id)
+    except Exception as exc:
+        span.set_error(type(exc).__name__)
+        return None, None, error_tool_json("Failed to load Master CV.")
+
+    if master is None:
+        span.set_outputs({"status": "missing_master_cv"})
+        return (
+            None,
+            None,
+            json.dumps(
+                {
+                    "status": "missing_master_cv",
+                    "error_message": (
+                        "Chưa có Master CV. Hãy tải PDF hoặc lưu Markdown Master CV trong "
+                        "tab CV Studio trước."
+                    ),
+                    "evidence": [],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    try:
+        job, id_err = await _resolve_job(
+            jobs_port=jobs_port,
+            actor=actor,
+            posting_id=posting_id,
+            apply_url=apply_url,
+        )
+    except Exception as exc:
+        span.set_error(type(exc).__name__)
+        return None, None, error_tool_json("Failed to load target Job Posting.")
+
+    if id_err is not None:
+        return None, None, error_tool_json(id_err)
+    if job is None:
+        span.set_outputs({"status": "empty"})
+        return None, None, json.dumps(empty_payload, ensure_ascii=False)
+    return master, job, None
 
 
 def build_cv_tools(
@@ -515,45 +600,20 @@ def build_cv_tools(
             },
             domain_hint="cv",
         ) as span:
-            try:
-                master = await cv_port.get_master_cv(owner_id=actor.user_id)
-            except Exception as exc:
-                span.set_error(type(exc).__name__)
-                return error_tool_json("Failed to load Master CV.")
-
-            if master is None:
-                span.set_outputs({"status": "missing_master_cv"})
-                return json.dumps(
-                    {
-                        "status": "missing_master_cv",
-                        "error_message": (
-                            "Chưa có Master CV. Hãy tải PDF hoặc dán Markdown Master CV trong "
-                            "tab CV Studio trước."
-                        ),
-                        "evidence": [],
-                    },
-                    ensure_ascii=False,
-                )
-
-            try:
-                job, id_err = await _resolve_job(
-                    jobs_port=jobs_port,
-                    actor=actor,
-                    posting_id=posting_id,
-                    apply_url=apply_url,
-                )
-            except Exception as exc:
-                span.set_error(type(exc).__name__)
-                return error_tool_json("Failed to load target Job Posting.")
-
-            if id_err is not None:
-                return error_tool_json(id_err)
-            if job is None:
-                span.set_outputs({"status": "empty"})
-                return json.dumps({"status": "empty", "match": None, "evidence": []})
+            master, job, early_err = await _load_master_and_job(
+                cv_port=cv_port,
+                jobs_port=jobs_port,
+                actor=actor,
+                posting_id=posting_id,
+                apply_url=apply_url,
+                span=span,
+                empty_payload={"status": "empty", "match": None, "evidence": []},
+            )
+            if early_err is not None or master is None or job is None:
+                return early_err or error_tool_json("Missing CV or Job context.")
 
             baseline = _compute_deterministic_match(master=master, job=job)
-            match_summary = await _refine_match_with_llm(
+            match_summary, generation_mode, degraded_reason = await _refine_match_with_llm(
                 llm=cv_llm, master=master, job=job, baseline=baseline
             )
 
@@ -589,6 +649,8 @@ def build_cv_tools(
             ]
             payload = {
                 "status": "ok",
+                "generation_mode": generation_mode,
+                "degraded_reason": degraded_reason,
                 "job": {
                     "id": str(job.id),
                     "title": job.title,
@@ -637,48 +699,23 @@ def build_cv_tools(
             },
             domain_hint="cv",
         ) as span:
-            try:
-                master = await cv_port.get_master_cv(owner_id=actor.user_id)
-            except Exception as exc:
-                span.set_error(type(exc).__name__)
-                return error_tool_json("Failed to load Master CV.")
-
-            if master is None:
-                span.set_outputs({"status": "missing_master_cv"})
-                return json.dumps(
-                    {
-                        "status": "missing_master_cv",
-                        "error_message": (
-                            "Chưa có Master CV. Hãy tải PDF hoặc lưu Markdown Master CV trong "
-                            "tab CV Studio trước."
-                        ),
-                        "evidence": [],
-                    },
-                    ensure_ascii=False,
-                )
-
-            try:
-                job, id_err = await _resolve_job(
-                    jobs_port=jobs_port,
-                    actor=actor,
-                    posting_id=posting_id,
-                    apply_url=apply_url,
-                )
-            except Exception as exc:
-                span.set_error(type(exc).__name__)
-                return error_tool_json("Failed to load target Job Posting.")
-
-            if id_err is not None:
-                return error_tool_json(id_err)
-            if job is None:
-                span.set_outputs({"status": "empty"})
-                return json.dumps({"status": "empty", "tailored_cv": None, "evidence": []})
+            master, job, early_err = await _load_master_and_job(
+                cv_port=cv_port,
+                jobs_port=jobs_port,
+                actor=actor,
+                posting_id=posting_id,
+                apply_url=apply_url,
+                span=span,
+                empty_payload={"status": "empty", "tailored_cv": None, "evidence": []},
+            )
+            if early_err is not None or master is None or job is None:
+                return early_err or error_tool_json("Missing CV or Job context.")
 
             baseline = _compute_deterministic_match(master=master, job=job)
-            match_summary = await _refine_match_with_llm(
+            match_summary, _, match_degraded = await _refine_match_with_llm(
                 llm=cv_llm, master=master, job=job, baseline=baseline
             )
-            tailored_markdown, diffs = await _tailor_with_llm(
+            tailored_markdown, diffs, generation_mode, tailor_degraded = await _tailor_with_llm(
                 llm=cv_llm,
                 master=master,
                 job=job,
@@ -686,6 +723,7 @@ def build_cv_tools(
                 confirmed_facts=clean_facts,
                 focus_notes=focus_notes or "",
             )
+            degraded_reason = tailor_degraded or match_degraded
 
             try:
                 saved = await cv_port.save_tailored_cv(
@@ -730,6 +768,8 @@ def build_cv_tools(
             ]
             payload = {
                 "status": "ok",
+                "generation_mode": generation_mode,
+                "degraded_reason": degraded_reason,
                 "master_cv_readonly": True,
                 "tailored_cv": {
                     "id": str(saved.id),

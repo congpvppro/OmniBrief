@@ -14,8 +14,8 @@ from agent.observability.tracing import LangSmithTracer
 from agent.rag.query_engine import OmniBriefQueryEngine
 
 
-def _default_domains() -> list[Literal["news", "jobs", "email"]]:
-    return ["news", "jobs", "email"]
+def _default_domains() -> list[Literal["news", "jobs", "email", "cv"]]:
+    return ["news", "jobs", "email", "cv"]
 
 
 class RagSearchInput(BaseModel):
@@ -28,10 +28,10 @@ class RagSearchInput(BaseModel):
         max_length=500,
         description="Natural-language search query in Vietnamese or English.",
     )
-    domains: list[Literal["news", "jobs", "email"]] = Field(
+    domains: list[Literal["news", "jobs", "email", "cv"]] = Field(
         default_factory=_default_domains,
-        max_length=3,
-        description="Target corpora to search (news, jobs, email).",
+        max_length=4,
+        description="Target corpora to search (news, jobs, email, cv).",
     )
     date_from: str | None = Field(
         default=None,
@@ -117,9 +117,11 @@ def _to_output_item(ref: EvidenceReference) -> EvidenceItemOutput:
     )
 
 
-def _resolve_domain_hint(domains: list[Literal["news", "jobs", "email"]]) -> str | None:
+def _resolve_domain_hint(domains: list[Literal["news", "jobs", "email", "cv"]]) -> str | None:
     if "email" in domains:
         return "email"
+    if "cv" in domains:
+        return "cv"
     return None
 
 
@@ -135,7 +137,7 @@ def build_rag_search_tool(
 
     async def _run_rag_search(
         query: str,
-        domains: list[Literal["news", "jobs", "email"]] | None = None,
+        domains: list[Literal["news", "jobs", "email", "cv"]] | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
         work_mode: Literal["remote", "hybrid", "onsite", "unknown"] | None = None,
@@ -144,8 +146,8 @@ def build_rag_search_tool(
         sender: str | None = None,
         top_k: int = 5,
     ) -> str:
-        target_domains: list[Literal["news", "jobs", "email"]] = list(
-            domains if domains else ["news", "jobs", "email"]
+        target_domains: list[Literal["news", "jobs", "email", "cv"]] = list(
+            domains if domains else ["news", "jobs", "email", "cv"]
         )
         domain_hint = _resolve_domain_hint(target_domains)
         bounded_top_k = max(1, min(top_k, max_top_k))

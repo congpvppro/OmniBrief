@@ -8,6 +8,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.modules.cv.domain import (
@@ -117,35 +118,37 @@ class SqlCvRepository:
         content_hash: str,
         now: datetime,
     ) -> MasterCvRecord:
-        stmt = select(MasterCvModel).where(MasterCvModel.owner_id == owner_id)
+        stmt = (
+            insert(MasterCvModel)
+            .values(
+                id=uuid4(),
+                owner_id=owner_id,
+                title=title,
+                content_markdown=content_markdown,
+                source_format=source_format,
+                source_filename=source_filename,
+                content_hash=content_hash,
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=[MasterCvModel.owner_id],
+                set_={
+                    "title": title,
+                    "content_markdown": content_markdown,
+                    "source_format": source_format,
+                    "source_filename": source_filename,
+                    "content_hash": content_hash,
+                    "updated_at": now,
+                },
+            )
+            .returning(MasterCvModel)
+        )
         async with self._session_factory() as db:
-            existing = await db.scalar(stmt)
-            if existing is None:
-                model = MasterCvModel(
-                    id=uuid4(),
-                    owner_id=owner_id,
-                    title=title,
-                    content_markdown=content_markdown,
-                    source_format=source_format,
-                    source_filename=source_filename,
-                    content_hash=content_hash,
-                    created_at=now,
-                    updated_at=now,
-                )
-                db.add(model)
-                await db.commit()
-                await db.refresh(model)
-                return _to_master_record(model)
-
-            existing.title = title
-            existing.content_markdown = content_markdown
-            existing.source_format = source_format
-            existing.source_filename = source_filename
-            existing.content_hash = content_hash
-            existing.updated_at = now
+            row = await db.scalar(stmt)
             await db.commit()
-            await db.refresh(existing)
-            return _to_master_record(existing)
+            assert row is not None
+            return _to_master_record(row)
 
     async def delete_master_cv(self, *, owner_id: UUID) -> bool:
         stmt = (

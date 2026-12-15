@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 const SCREENSHOT_DIR =
-  "C:/Users/Dell/.gemini/antigravity/brain/d8d964b9-38af-4cb7-9424-e4e2c1ee3249/scratch/screenshots";
+  process.env.OMNIBRIEF_E2E_SCREENSHOT_DIR ?? "test-results/screenshots";
 
 function buildMinimalPdfBuffer(text: string): Buffer {
   const escaped = text.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");

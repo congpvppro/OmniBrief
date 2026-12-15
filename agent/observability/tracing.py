@@ -215,6 +215,10 @@ class _ActiveSpan:
         self.metadata: dict[str, Any] = {}
         self.error: str | None = None
 
+    def set_domain_hint(self, domain_hint: str | None) -> None:
+        if domain_hint in _PRIVATE_DOMAINS:
+            self._domain_hint = domain_hint
+
     def set_outputs(self, outputs: Mapping[str, Any]) -> None:
         redacted = redact_trace_payload(dict(outputs), domain_hint=self._domain_hint)
         if isinstance(redacted, dict):

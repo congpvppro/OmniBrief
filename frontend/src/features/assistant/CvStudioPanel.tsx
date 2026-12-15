@@ -230,7 +230,7 @@ export function CvStudioPanel({
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               disabled={isSaving || isLoading}
-              className="w-full rounded-md border px-3 py-2 text-[13px] focus:outline-none"
+              className="w-full rounded-md border px-3 py-2 text-[13px]"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-strong)",
@@ -255,7 +255,7 @@ export function CvStudioPanel({
               value={content}
               onChange={(e) => setContent(e.target.value)}
               disabled={isSaving || isLoading}
-              className="w-full rounded-md border px-3 py-2.5 text-[13px] font-mono-tech leading-relaxed focus:outline-none"
+              className="w-full rounded-md border px-3 py-2.5 text-[13px] font-mono-tech leading-relaxed"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-strong)",
