@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
@@ -93,6 +94,23 @@ _SAFE_STRUCTURAL_KEYS = frozenset(
         "confirmed_fact_count",
         "route_trace",
         "tool_calls",
+        "latency_ms",
+        "step",
+        "message_count",
+        "tool_count",
+        "prompt_tokens",
+        "completion_tokens",
+        "token_count",
+        "window_messages",
+        "has_summary",
+        "route_next",
+        "task_type",
+        "is_private",
+        "needs_clarification",
+        "rewrite_count",
+        "web_search_count",
+        "reflection_count",
+        "tool_names",
     }
 )
 _PRIVATE_DOMAINS = frozenset({"email", "cv"})
@@ -169,6 +187,19 @@ def redact_trace_payload(payload: Any, *, domain_hint: str | None = None) -> Any
 
 
 @dataclass(frozen=True)
+class _SpanContext:
+    """Async contextvar record linking child LangSmith spans to their parent turn."""
+
+    run_id: UUID
+    trace_id: UUID
+    dotted_order: str
+    domain_hint: str | None = None
+
+
+_CURRENT_SPAN: ContextVar[_SpanContext | None] = ContextVar("_omnibrief_current_span", default=None)
+
+
+@dataclass(frozen=True)
 class TraceEvent:
     """Redacted observability record captured during graph, RAG, or tool execution."""
 
@@ -182,6 +213,10 @@ class TraceEvent:
     error: str | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     ended_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    trace_id: UUID | None = None
+    parent_run_id: UUID | None = None
+    dotted_order: str | None = None
+    latency_ms: int = 0
 
 
 class TraceSink(Protocol):
@@ -231,6 +266,18 @@ class _ActiveSpan:
 
     def set_error(self, error_type: str) -> None:
         self.error = error_type
+
+
+def _sanitize_error_text(exc: BaseException, *, domain_hint: str | None) -> str:
+    err_type = type(exc).__name__
+    if domain_hint in _PRIVATE_DOMAINS:
+        return err_type
+    detail = re.sub(r"\s+", " ", str(exc)).strip()[:240]
+    if not detail:
+        return err_type
+    if _contains_secret_pattern(detail):
+        return f"{err_type}: [REDACTED_SECRET]"
+    return f"{err_type}: {detail}"
 
 
 class LangSmithTracer:
@@ -283,12 +330,28 @@ class LangSmithTracer:
         metadata: Mapping[str, Any] | None = None,
         domain_hint: str | None = None,
     ) -> AsyncIterator[_ActiveSpan]:
-        """Trace an async operation and emit redacted telemetry to Sink and LangSmith."""
+        """Trace an async operation and emit nested redacted telemetry to Sink and LangSmith."""
+        parent = _CURRENT_SPAN.get()
+        effective_domain = (
+            domain_hint
+            if domain_hint is not None
+            else (parent.domain_hint if parent is not None else None)
+        )
         run_id = uuid4()
         started_at = datetime.now(UTC)
-        redacted_inputs_raw = redact_trace_payload(dict(inputs or {}), domain_hint=domain_hint)
+        segment = started_at.strftime("%Y%m%dT%H%M%S%fZ") + str(run_id)
+        if parent is not None:
+            trace_id = parent.trace_id
+            parent_run_id: UUID | None = parent.run_id
+            dotted_order = f"{parent.dotted_order}.{segment}"
+        else:
+            trace_id = run_id
+            parent_run_id = None
+            dotted_order = segment
+
+        redacted_inputs_raw = redact_trace_payload(dict(inputs or {}), domain_hint=effective_domain)
         redacted_inputs = redacted_inputs_raw if isinstance(redacted_inputs_raw, dict) else {}
-        redacted_meta_raw = redact_trace_payload(dict(metadata or {}), domain_hint=domain_hint)
+        redacted_meta_raw = redact_trace_payload(dict(metadata or {}), domain_hint=effective_domain)
         redacted_meta = redacted_meta_raw if isinstance(redacted_meta_raw, dict) else {}
 
         client = self._get_client()
@@ -297,6 +360,9 @@ class LangSmithTracer:
                 await asyncio.to_thread(
                     client.create_run,
                     id=run_id,
+                    trace_id=trace_id,
+                    parent_run_id=parent_run_id,
+                    dotted_order=dotted_order,
                     name=name,
                     run_type=run_type,
                     project_name=self._settings.langsmith_project,
@@ -310,15 +376,27 @@ class LangSmithTracer:
                     extra={"run_name": name, "error_type": type(exc).__name__},
                 )
 
-        span = _ActiveSpan(domain_hint=domain_hint)
-        span.metadata = redacted_meta
+        span = _ActiveSpan(domain_hint=effective_domain)
+        span.metadata = dict(redacted_meta)
+        token = _CURRENT_SPAN.set(
+            _SpanContext(
+                run_id=run_id,
+                trace_id=trace_id,
+                dotted_order=dotted_order,
+                domain_hint=effective_domain,
+            )
+        )
         try:
             yield span
         except Exception as exc:
-            span.set_error(type(exc).__name__)
+            if span.error is None:
+                span.set_error(_sanitize_error_text(exc, domain_hint=span._domain_hint))
             raise
         finally:
+            _CURRENT_SPAN.reset(token)
             ended_at = datetime.now(UTC)
+            latency_ms = max(0, int((ended_at - started_at).total_seconds() * 1000))
+            span.metadata["latency_ms"] = latency_ms
             if self._sink is not None:
                 self._sink.emit(
                     TraceEvent(
@@ -332,6 +410,10 @@ class LangSmithTracer:
                         error=span.error,
                         started_at=started_at,
                         ended_at=ended_at,
+                        trace_id=trace_id,
+                        parent_run_id=parent_run_id,
+                        dotted_order=dotted_order,
+                        latency_ms=latency_ms,
                     )
                 )
             if client is not None:
@@ -339,6 +421,9 @@ class LangSmithTracer:
                     await asyncio.to_thread(
                         client.update_run,
                         run_id,
+                        trace_id=trace_id,
+                        parent_run_id=parent_run_id,
+                        dotted_order=dotted_order,
                         outputs=span.outputs,
                         end_time=ended_at,
                         error=span.error,

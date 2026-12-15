@@ -305,9 +305,38 @@ class AssistantRuntime:
     def _compile_graph(self, *, actor: AgentActor) -> Any:
         builder: StateGraph[AssistantState] = StateGraph(AssistantState)
 
+        def _node_domain_hint(state: AssistantState) -> str | None:
+            raw_domains = state.get("intent", {}).get("domains")
+            if isinstance(raw_domains, list):
+                normalized = {str(d).lower() for d in raw_domains}
+                if "email" in normalized:
+                    return "email"
+                if "cv" in normalized:
+                    return "cv"
+            return None
+
         async def intent_router_node(state: AssistantState) -> dict[str, Any]:
             question = str(state.get("current_question", "")).strip()
-            classified = await self._intent_router.classify(question)
+            async with self._tracer.trace_span(
+                name="node.intent_router",
+                run_type="chain",
+                inputs={"query": question},
+            ) as span:
+                classified = await self._intent_router.classify(question)
+                route_next = "clarify" if classified.needs_clarification else "memory"
+                if "email" in classified.domains:
+                    span.set_domain_hint("email")
+                elif "cv" in classified.domains:
+                    span.set_domain_hint("cv")
+                span.set_outputs(
+                    {
+                        "task_type": classified.task_type,
+                        "domains": list(classified.domains),
+                        "is_private": classified.is_private,
+                        "needs_clarification": classified.needs_clarification,
+                        "route_next": route_next,
+                    }
+                )
             route_trace = [*state.get("route_trace", []), "intent_router"]
             return {
                 "intent": {
@@ -318,16 +347,22 @@ class AssistantRuntime:
                     "clarification_question": classified.clarification_question,
                 },
                 "route_trace": route_trace,
-                "route_next": "clarify" if classified.needs_clarification else "memory",
+                "route_next": route_next,
             }
 
         async def clarification_node(state: AssistantState) -> dict[str, Any]:
-            intent = state.get("intent", {})
-            clarification = str(intent.get("clarification_question") or CLARIFICATION_PROMPT)
-            messages = [
-                *state.get("messages", []),
-                {"role": "assistant", "content": clarification},
-            ]
+            async with self._tracer.trace_span(
+                name="node.clarification_node",
+                run_type="chain",
+                domain_hint=_node_domain_hint(state),
+            ) as span:
+                intent = state.get("intent", {})
+                clarification = str(intent.get("clarification_question") or CLARIFICATION_PROMPT)
+                messages = [
+                    *state.get("messages", []),
+                    {"role": "assistant", "content": clarification},
+                ]
+                span.set_outputs({"route_next": "end"})
             return {
                 "messages": messages,
                 "final_answer": clarification,
@@ -336,11 +371,23 @@ class AssistantRuntime:
             }
 
         async def memory_node(state: AssistantState) -> dict[str, Any]:
-            bounded, summary = _build_conversation_window_messages(
-                existing_messages=state.get("messages", []),
-                current_question=str(state.get("current_question", "")),
-                existing_summary=str(state.get("summary", "")),
-            )
+            async with self._tracer.trace_span(
+                name="node.memory_node",
+                run_type="chain",
+                domain_hint=_node_domain_hint(state),
+            ) as span:
+                bounded, summary = _build_conversation_window_messages(
+                    existing_messages=state.get("messages", []),
+                    current_question=str(state.get("current_question", "")),
+                    existing_summary=str(state.get("summary", "")),
+                )
+                span.set_outputs(
+                    {
+                        "window_messages": len(bounded),
+                        "has_summary": bool(summary),
+                        "route_next": "agent",
+                    }
+                )
             return {
                 "messages": bounded,
                 "summary": summary,
@@ -358,135 +405,181 @@ class AssistantRuntime:
                 {str(d).lower() for d in raw_domains} if isinstance(raw_domains, list) else set()
             )
             route_trace = [*state.get("route_trace", []), "agent_node"]
+            node_domain = _node_domain_hint(state)
 
-            if step_count > _MAX_STEPS or token_count >= _MAX_TURN_TOKENS:
-                budget_reason = (
-                    "Đạt giới hạn ngân sách token của lượt hỏi."
-                    if token_count >= _MAX_TURN_TOKENS
-                    else "Đạt giới hạn số bước xử lý."
-                )
-                missing = [*state.get("missing_info", []), budget_reason]
-                fallback_ans = (
-                    state.get("final_answer")
-                    or "Thiếu dữ liệu: đã đạt giới hạn ngân sách xử lý cho lượt hỏi này."
-                )
-                return {
-                    "step_count": step_count,
-                    "token_count": token_count,
-                    "final_answer": fallback_ans,
-                    "missing_info": missing,
-                    "route_trace": route_trace,
-                    "route_next": "end",
-                }
-
-            # Privacy gate for cloud LLMs on Email / CV context
-            if is_private and self._settings.is_cloud_llm:
-                touches_cv = "cv" in domains
-                touches_email = "email" in domains or not touches_cv
-                if touches_cv and not self._settings.allow_cloud_for_cv:
-                    blocked_cv = (
-                        "Không thể gửi dữ liệu Master CV lên model cloud vì "
-                        "`AGENT_ALLOW_CLOUD_FOR_CV=false`. Hãy bật quyền trong `.env` "
-                        "hoặc cấu hình model cục bộ."
+            async with self._tracer.trace_span(
+                name="node.agent_node",
+                run_type="chain",
+                inputs={"step": step_count, "is_private": is_private},
+                domain_hint=node_domain,
+            ) as span:
+                if step_count > _MAX_STEPS or token_count >= _MAX_TURN_TOKENS:
+                    budget_reason = (
+                        "Đạt giới hạn ngân sách token của lượt hỏi."
+                        if token_count >= _MAX_TURN_TOKENS
+                        else "Đạt giới hạn số bước xử lý."
                     )
+                    missing = [*state.get("missing_info", []), budget_reason]
+                    fallback_ans = (
+                        state.get("final_answer")
+                        or "Thiếu dữ liệu: đã đạt giới hạn ngân sách xử lý cho lượt hỏi này."
+                    )
+                    span.set_outputs({"route_next": "end", "token_count": token_count})
                     return {
                         "step_count": step_count,
-                        "final_answer": blocked_cv,
-                        "missing_info": ["AGENT_ALLOW_CLOUD_FOR_CV=false"],
-                        "messages": [
-                            *state.get("messages", []),
-                            {"role": "assistant", "content": blocked_cv},
-                        ],
-                        "route_trace": route_trace,
-                        "route_next": "end",
-                    }
-                if touches_email and not self._settings.allow_cloud_for_email:
-                    blocked_email = (
-                        "Không thể gửi dữ liệu Email riêng tư lên model cloud vì "
-                        "`AGENT_ALLOW_CLOUD_FOR_EMAIL=false`. Hãy bật quyền trong `.env` "
-                        "hoặc cấu hình model cục bộ."
-                    )
-                    return {
-                        "step_count": step_count,
-                        "final_answer": blocked_email,
-                        "missing_info": ["AGENT_ALLOW_CLOUD_FOR_EMAIL=false"],
-                        "messages": [
-                            *state.get("messages", []),
-                            {"role": "assistant", "content": blocked_email},
-                        ],
+                        "token_count": token_count,
+                        "final_answer": fallback_ans,
+                        "missing_info": missing,
                         "route_trace": route_trace,
                         "route_next": "end",
                     }
 
-            web_count = int(state.get("web_search_count", 0))
-            toolset = self._build_toolset(
-                actor=actor,
-                is_private=is_private,
-                allow_tavily=web_count < _MAX_WEB_SEARCHES,
-            )
-            tool_schemas = [to_openai_tool_schema(t) for t in toolset.values()]
-
-            system_content = build_assistant_system_prompt(allow_web=not is_private)
-            if state.get("summary"):
-                system_content += f"\n\nConversation Summary:\n{state['summary']}"
-
-            llm_messages: list[dict[str, Any]] = [
-                {"role": "system", "content": system_content},
-                *state.get("messages", []),
-            ]
-            reply = await self._chat_model.complete(
-                messages=llm_messages,
-                tools=tool_schemas
-                if int(state.get("tool_call_count", 0)) < _MAX_TOOL_CALLS
-                else None,
-                temperature=0.1,
-            )
-            token_count += (reply.prompt_tokens or 0) + (reply.completion_tokens or 0)
-
-            if reply.tool_calls and int(state.get("tool_call_count", 0)) < _MAX_TOOL_CALLS:
-                pending = [
-                    {"id": tc.id, "name": tc.name, "arguments": dict(tc.arguments)}
-                    for tc in reply.tool_calls
-                ]
-                assistant_call_msg = {
-                    "role": "assistant",
-                    "content": reply.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
-                            },
+                # Privacy gate for cloud LLMs on Email / CV context
+                if is_private and self._settings.is_cloud_llm:
+                    touches_cv = "cv" in domains
+                    touches_email = "email" in domains or not touches_cv
+                    if touches_cv and not self._settings.allow_cloud_for_cv:
+                        blocked_cv = (
+                            "Không thể gửi dữ liệu Master CV lên model cloud vì "
+                            "`AGENT_ALLOW_CLOUD_FOR_CV=false`. Hãy bật quyền trong `.env` "
+                            "hoặc cấu hình model cục bộ."
+                        )
+                        span.set_outputs({"route_next": "end", "status": "blocked_private"})
+                        return {
+                            "step_count": step_count,
+                            "final_answer": blocked_cv,
+                            "missing_info": ["AGENT_ALLOW_CLOUD_FOR_CV=false"],
+                            "messages": [
+                                *state.get("messages", []),
+                                {"role": "assistant", "content": blocked_cv},
+                            ],
+                            "route_trace": route_trace,
+                            "route_next": "end",
                         }
+                    if touches_email and not self._settings.allow_cloud_for_email:
+                        blocked_email = (
+                            "Không thể gửi dữ liệu Email riêng tư lên model cloud vì "
+                            "`AGENT_ALLOW_CLOUD_FOR_EMAIL=false`. Hãy bật quyền trong `.env` "
+                            "hoặc cấu hình model cục bộ."
+                        )
+                        span.set_outputs({"route_next": "end", "status": "blocked_private"})
+                        return {
+                            "step_count": step_count,
+                            "final_answer": blocked_email,
+                            "missing_info": ["AGENT_ALLOW_CLOUD_FOR_EMAIL=false"],
+                            "messages": [
+                                *state.get("messages", []),
+                                {"role": "assistant", "content": blocked_email},
+                            ],
+                            "route_trace": route_trace,
+                            "route_next": "end",
+                        }
+
+                web_count = int(state.get("web_search_count", 0))
+                toolset = self._build_toolset(
+                    actor=actor,
+                    is_private=is_private,
+                    allow_tavily=web_count < _MAX_WEB_SEARCHES,
+                )
+                tool_schemas = [to_openai_tool_schema(t) for t in toolset.values()]
+
+                system_content = build_assistant_system_prompt(allow_web=not is_private)
+                if state.get("summary"):
+                    system_content += f"\n\nConversation Summary:\n{state['summary']}"
+
+                llm_messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": system_content},
+                    *state.get("messages", []),
+                ]
+                active_tools = (
+                    tool_schemas if int(state.get("tool_call_count", 0)) < _MAX_TOOL_CALLS else None
+                )
+                async with self._tracer.trace_span(
+                    name="llm.chat",
+                    run_type="llm",
+                    inputs={
+                        "model": self._settings.llm_model,
+                        "step": step_count,
+                        "message_count": len(llm_messages),
+                        "tool_count": len(active_tools or ()),
+                    },
+                    domain_hint=node_domain,
+                ) as llm_span:
+                    reply = await self._chat_model.complete(
+                        messages=llm_messages,
+                        tools=active_tools,
+                        temperature=0.1,
+                    )
+                    llm_span.set_outputs(
+                        {
+                            "model": reply.model,
+                            "latency_ms": reply.latency_ms,
+                            "prompt_tokens": reply.prompt_tokens,
+                            "completion_tokens": reply.completion_tokens,
+                            "tool_calls": [tc.name for tc in reply.tool_calls],
+                        }
+                    )
+
+                token_count += (reply.prompt_tokens or 0) + (reply.completion_tokens or 0)
+
+                if reply.tool_calls and int(state.get("tool_call_count", 0)) < _MAX_TOOL_CALLS:
+                    pending = [
+                        {"id": tc.id, "name": tc.name, "arguments": dict(tc.arguments)}
                         for tc in reply.tool_calls
-                    ],
-                }
+                    ]
+                    assistant_call_msg = {
+                        "role": "assistant",
+                        "content": reply.content or "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                                },
+                            }
+                            for tc in reply.tool_calls
+                        ],
+                    }
+                    span.set_outputs(
+                        {
+                            "route_next": "tools",
+                            "tool_calls": [tc.name for tc in reply.tool_calls],
+                            "token_count": token_count,
+                        }
+                    )
+                    return {
+                        "step_count": step_count,
+                        "token_count": token_count,
+                        "messages": [*state.get("messages", []), assistant_call_msg],
+                        "pending_tool_calls": pending,
+                        "route_trace": route_trace,
+                        "route_next": "tools",
+                    }
+
+                answer_text = reply.content.strip() or (
+                    "Thiếu dữ liệu: chưa tìm thấy bằng chứng đủ rõ để trả lời yêu cầu này."
+                )
+                span.set_outputs(
+                    {
+                        "route_next": "reflect",
+                        "tool_calls": [],
+                        "token_count": token_count,
+                    }
+                )
                 return {
                     "step_count": step_count,
                     "token_count": token_count,
-                    "messages": [*state.get("messages", []), assistant_call_msg],
-                    "pending_tool_calls": pending,
+                    "final_answer": answer_text,
+                    "messages": [
+                        *state.get("messages", []),
+                        {"role": "assistant", "content": answer_text},
+                    ],
+                    "pending_tool_calls": [],
                     "route_trace": route_trace,
-                    "route_next": "tools",
+                    "route_next": "reflect",
                 }
-
-            answer_text = reply.content.strip() or (
-                "Thiếu dữ liệu: chưa tìm thấy bằng chứng đủ rõ để trả lời yêu cầu này."
-            )
-            return {
-                "step_count": step_count,
-                "token_count": token_count,
-                "final_answer": answer_text,
-                "messages": [
-                    *state.get("messages", []),
-                    {"role": "assistant", "content": answer_text},
-                ],
-                "pending_tool_calls": [],
-                "route_trace": route_trace,
-                "route_next": "reflect",
-            }
 
         async def tools_node(state: AssistantState) -> dict[str, Any]:
             intent = state.get("intent", {})
@@ -505,19 +598,180 @@ class AssistantRuntime:
             last_rag_query = str(state.get("last_rag_query", ""))
             last_rag_filters = dict(state.get("last_rag_filters", {}))
 
-            for call in tool_calls:
-                if tool_call_count >= _MAX_TOOL_CALLS:
-                    missing_info.append("Đạt giới hạn số lần gọi công cụ.")
-                    break
-                name = str(call.get("name", ""))
-                call_id = str(call.get("id", f"call_{tool_call_count}"))
-                args = dict(call.get("arguments") or {})
-                tool_call_count += 1
+            async with self._tracer.trace_span(
+                name="node.tools_node",
+                run_type="chain",
+                inputs={"tool_names": [str(c.get("name", "")) for c in tool_calls]},
+                domain_hint=_node_domain_hint(state),
+            ) as span:
+                for call in tool_calls:
+                    if tool_call_count >= _MAX_TOOL_CALLS:
+                        missing_info.append("Đạt giới hạn số lần gọi công cụ.")
+                        break
+                    name = str(call.get("name", ""))
+                    call_id = str(call.get("id", f"call_{tool_call_count}"))
+                    args = dict(call.get("arguments") or {})
+                    tool_call_count += 1
 
-                if name == "tavily_web_search" and (is_private or web_count >= _MAX_WEB_SEARCHES):
-                    raw_out = json.dumps(
-                        {"status": "blocked_private", "evidence": []}, ensure_ascii=False
-                    )
+                    if name == "tavily_web_search" and (
+                        is_private or web_count >= _MAX_WEB_SEARCHES
+                    ):
+                        raw_out = json.dumps(
+                            {"status": "blocked_private", "evidence": []}, ensure_ascii=False
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": name,
+                                "content": wrap_untrusted_tool_output(
+                                    tool_name=name, payload_json=raw_out
+                                ),
+                            }
+                        )
+                        continue
+
+                    if name == "rag_search_knowledge" and self._settings.is_cloud_llm:
+                        disallowed: set[str] = set()
+                        if not self._settings.allow_cloud_for_email:
+                            disallowed.add("email")
+                        if not self._settings.allow_cloud_for_cv:
+                            disallowed.add("cv")
+                        if disallowed:
+                            raw_doms = args.get("domains")
+                            if isinstance(raw_doms, list):
+                                filtered_doms = [
+                                    d for d in raw_doms if str(d).lower() not in disallowed
+                                ]
+                                if not filtered_doms:
+                                    raw_out = json.dumps(
+                                        {
+                                            "status": "blocked_private",
+                                            "error_message": (
+                                                "Private Email/CV RAG blocked when cloud access "
+                                                "is disabled."
+                                            ),
+                                            "evidence": [],
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": call_id,
+                                            "name": name,
+                                            "content": wrap_untrusted_tool_output(
+                                                tool_name=name, payload_json=raw_out
+                                            ),
+                                        }
+                                    )
+                                    continue
+                                args["domains"] = filtered_doms
+                            else:
+                                args["domains"] = [
+                                    dom
+                                    for dom in ("news", "jobs", "email", "cv")
+                                    if dom not in disallowed
+                                ]
+
+                    tool_obj = toolset.get(name)
+                    if tool_obj is None:
+                        raw_out = json.dumps(
+                            {"status": "error", "error_message": f"Unknown tool `{name}`"},
+                            ensure_ascii=False,
+                        )
+                    else:
+                        raw_out = str(await tool_obj.ainvoke(args))
+
+                    if name == "tavily_web_search":
+                        web_count += 1
+
+                    try:
+                        parsed = json.loads(raw_out)
+                    except ValueError:
+                        parsed = {}
+
+                    if isinstance(parsed, dict):
+                        raw_ev = parsed.get("evidence")
+                        if isinstance(raw_ev, list):
+                            if name == "rag_search_knowledge":
+                                rag_triggered = True
+                                q_str = str(args.get("query") or state.get("current_question", ""))
+                                last_rag_query = q_str
+                                last_rag_filters = dict(args)
+                                if q_str and q_str not in attempted_queries:
+                                    attempted_queries.append(q_str)
+
+                                from agent.contracts.rag import EvidenceReference
+
+                                ref_objs: list[EvidenceReference] = []
+                                for ev_item in raw_ev:
+                                    if not isinstance(ev_item, Mapping):
+                                        continue
+                                    dom_raw = str(ev_item.get("domain", "news")).lower()
+                                    dom: CorpusDomain = (
+                                        dom_raw  # type: ignore[assignment]
+                                        if dom_raw in {"news", "jobs", "email", "cv"}
+                                        else "news"
+                                    )
+                                    try:
+                                        from uuid import UUID
+
+                                        src_uuid = UUID(str(ev_item.get("source_id")))
+                                    except ValueError:
+                                        continue
+                                    ref_objs.append(
+                                        EvidenceReference(
+                                            domain=dom,
+                                            source_id=src_uuid,
+                                            title=str(ev_item.get("title", "")),
+                                            locator=str(ev_item.get("locator", "chunk:0")),
+                                            content_hash=str(ev_item.get("content_hash", "")),
+                                            canonical_url=(
+                                                str(ev_item["canonical_url"])
+                                                if isinstance(ev_item.get("canonical_url"), str)
+                                                else None
+                                            ),
+                                            score=float(ev_item.get("score", 0.5)),
+                                            excerpt=str(ev_item.get("excerpt", "")),
+                                            published_at=_parse_iso_dt(ev_item.get("published_at")),
+                                        )
+                                    )
+                                graded = await self._grader.grade(query=q_str, candidates=ref_objs)
+                                reranked = self._reranker.rerank(
+                                    query=q_str, candidates=graded, top_k=5
+                                )
+                                rag_empty = len(reranked) == 0
+                                filtered_dicts = [
+                                    to_evidence_dict(
+                                        domain=r.domain,
+                                        source_id=str(r.source_id),
+                                        title=r.title,
+                                        locator=r.locator,
+                                        content_hash=r.content_hash,
+                                        canonical_url=r.canonical_url,
+                                        score=r.score,
+                                        excerpt=r.excerpt,
+                                        published_at=(
+                                            r.published_at.astimezone(UTC).isoformat()
+                                            if r.published_at
+                                            else None
+                                        ),
+                                    )
+                                    for r in reranked
+                                ]
+                                evidence = _merge_evidence(evidence, filtered_dicts)
+                                parsed["evidence"] = filtered_dicts
+                                parsed["rag_empty"] = rag_empty
+                                raw_out = json.dumps(parsed, ensure_ascii=False)
+                            else:
+                                ev_dicts = [
+                                    _to_evidence_from_dict(ev_item)
+                                    for ev_item in raw_ev
+                                    if isinstance(ev_item, Mapping)
+                                ]
+                                evidence = _merge_evidence(evidence, ev_dicts)
+
                     messages.append(
                         {
                             "role": "tool",
@@ -528,165 +782,21 @@ class AssistantRuntime:
                             ),
                         }
                     )
-                    continue
 
-                if name == "rag_search_knowledge" and self._settings.is_cloud_llm:
-                    disallowed: set[str] = set()
-                    if not self._settings.allow_cloud_for_email:
-                        disallowed.add("email")
-                    if not self._settings.allow_cloud_for_cv:
-                        disallowed.add("cv")
-                    if disallowed:
-                        raw_doms = args.get("domains")
-                        if isinstance(raw_doms, list):
-                            filtered_doms = [
-                                d for d in raw_doms if str(d).lower() not in disallowed
-                            ]
-                            if not filtered_doms:
-                                raw_out = json.dumps(
-                                    {
-                                        "status": "blocked_private",
-                                        "error_message": (
-                                            "Private Email/CV RAG blocked when cloud access "
-                                            "is disabled."
-                                        ),
-                                        "evidence": [],
-                                    },
-                                    ensure_ascii=False,
-                                )
-                                messages.append(
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": call_id,
-                                        "name": name,
-                                        "content": wrap_untrusted_tool_output(
-                                            tool_name=name, payload_json=raw_out
-                                        ),
-                                    }
-                                )
-                                continue
-                            args["domains"] = filtered_doms
-                        else:
-                            args["domains"] = [
-                                dom
-                                for dom in ("news", "jobs", "email", "cv")
-                                if dom not in disallowed
-                            ]
-
-                tool_obj = toolset.get(name)
-                if tool_obj is None:
-                    raw_out = json.dumps(
-                        {"status": "error", "error_message": f"Unknown tool `{name}`"},
-                        ensure_ascii=False,
-                    )
-                else:
-                    raw_out = str(await tool_obj.ainvoke(args))
-
-                if name == "tavily_web_search":
-                    web_count += 1
-
-                try:
-                    parsed = json.loads(raw_out)
-                except ValueError:
-                    parsed = {}
-
-                if isinstance(parsed, dict):
-                    raw_ev = parsed.get("evidence")
-                    if isinstance(raw_ev, list):
-                        if name == "rag_search_knowledge":
-                            rag_triggered = True
-                            q_str = str(args.get("query") or state.get("current_question", ""))
-                            last_rag_query = q_str
-                            last_rag_filters = dict(args)
-                            if q_str and q_str not in attempted_queries:
-                                attempted_queries.append(q_str)
-
-                            from agent.contracts.rag import EvidenceReference
-
-                            ref_objs: list[EvidenceReference] = []
-                            for ev_item in raw_ev:
-                                if not isinstance(ev_item, Mapping):
-                                    continue
-                                dom_raw = str(ev_item.get("domain", "news")).lower()
-                                dom: CorpusDomain = (
-                                    dom_raw  # type: ignore[assignment]
-                                    if dom_raw in {"news", "jobs", "email", "cv"}
-                                    else "news"
-                                )
-                                try:
-                                    from uuid import UUID
-
-                                    src_uuid = UUID(str(ev_item.get("source_id")))
-                                except ValueError:
-                                    continue
-                                ref_objs.append(
-                                    EvidenceReference(
-                                        domain=dom,
-                                        source_id=src_uuid,
-                                        title=str(ev_item.get("title", "")),
-                                        locator=str(ev_item.get("locator", "chunk:0")),
-                                        content_hash=str(ev_item.get("content_hash", "")),
-                                        canonical_url=(
-                                            str(ev_item["canonical_url"])
-                                            if isinstance(ev_item.get("canonical_url"), str)
-                                            else None
-                                        ),
-                                        score=float(ev_item.get("score", 0.5)),
-                                        excerpt=str(ev_item.get("excerpt", "")),
-                                        published_at=_parse_iso_dt(ev_item.get("published_at")),
-                                    )
-                                )
-                            graded = await self._grader.grade(query=q_str, candidates=ref_objs)
-                            reranked = self._reranker.rerank(
-                                query=q_str, candidates=graded, top_k=5
-                            )
-                            rag_empty = len(reranked) == 0
-                            filtered_dicts = [
-                                to_evidence_dict(
-                                    domain=r.domain,
-                                    source_id=str(r.source_id),
-                                    title=r.title,
-                                    locator=r.locator,
-                                    content_hash=r.content_hash,
-                                    canonical_url=r.canonical_url,
-                                    score=r.score,
-                                    excerpt=r.excerpt,
-                                    published_at=(
-                                        r.published_at.astimezone(UTC).isoformat()
-                                        if r.published_at
-                                        else None
-                                    ),
-                                )
-                                for r in reranked
-                            ]
-                            evidence = _merge_evidence(evidence, filtered_dicts)
-                            parsed["evidence"] = filtered_dicts
-                            parsed["rag_empty"] = rag_empty
-                            raw_out = json.dumps(parsed, ensure_ascii=False)
-                        else:
-                            ev_dicts = [
-                                _to_evidence_from_dict(ev_item)
-                                for ev_item in raw_ev
-                                if isinstance(ev_item, Mapping)
-                            ]
-                            evidence = _merge_evidence(evidence, ev_dicts)
-
-                messages.append(
+                rewrite_count = int(state.get("rewrite_count", 0))
+                next_route = "agent"
+                if rag_triggered and rag_empty:
+                    if rewrite_count < _MAX_REWRITES:
+                        next_route = "rewrite"
+                    elif not is_private and web_count < _MAX_WEB_SEARCHES:
+                        next_route = "tavily"
+                span.set_outputs(
                     {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": name,
-                        "content": wrap_untrusted_tool_output(tool_name=name, payload_json=raw_out),
+                        "route_next": next_route,
+                        "rag_empty": rag_empty,
+                        "hit_count": len(evidence),
                     }
                 )
-
-            rewrite_count = int(state.get("rewrite_count", 0))
-            next_route = "agent"
-            if rag_triggered and rag_empty:
-                if rewrite_count < _MAX_REWRITES:
-                    next_route = "rewrite"
-                elif not is_private and web_count < _MAX_WEB_SEARCHES:
-                    next_route = "tavily"
 
             return {
                 "messages": messages,
@@ -708,69 +818,85 @@ class AssistantRuntime:
             is_private = bool(intent.get("is_private", False))
             orig_query = str(state.get("last_rag_query") or state.get("current_question", ""))
             attempted = list(state.get("attempted_queries", []))
-            rewritten = await self._rewriter.rewrite(
-                original_query=orig_query,
-                attempted_queries=attempted,
-                is_private=is_private,
-            )
-            attempted.append(rewritten)
-            filters = _dict_to_rag_filters(state.get("last_rag_filters", {}))
-            rag_res = await self._query_engine.query(
-                actor=actor, query=rewritten, filters=filters, top_k=5
-            )
-            graded = await self._grader.grade(query=rewritten, candidates=rag_res.evidence)
-            reranked = self._reranker.rerank(query=rewritten, candidates=graded, top_k=5)
-            evidence = list(state.get("evidence", []))
-            rag_empty = len(reranked) == 0
-            messages = list(state.get("messages", []))
+            async with self._tracer.trace_span(
+                name="node.query_rewrite",
+                run_type="chain",
+                inputs={"rewrite_count": int(state.get("rewrite_count", 0))},
+                domain_hint=_node_domain_hint(state),
+            ) as span:
+                rewritten = await self._rewriter.rewrite(
+                    original_query=orig_query,
+                    attempted_queries=attempted,
+                    is_private=is_private,
+                )
+                attempted.append(rewritten)
+                filters = _dict_to_rag_filters(state.get("last_rag_filters", {}))
+                rag_res = await self._query_engine.query(
+                    actor=actor, query=rewritten, filters=filters, top_k=5
+                )
+                graded = await self._grader.grade(query=rewritten, candidates=rag_res.evidence)
+                reranked = self._reranker.rerank(query=rewritten, candidates=graded, top_k=5)
+                evidence = list(state.get("evidence", []))
+                rag_empty = len(reranked) == 0
+                messages = list(state.get("messages", []))
 
-            if not rag_empty:
-                ev_dicts = [
-                    to_evidence_dict(
-                        domain=r.domain,
-                        source_id=str(r.source_id),
-                        title=r.title,
-                        locator=r.locator,
-                        content_hash=r.content_hash,
-                        canonical_url=r.canonical_url,
-                        score=r.score,
-                        excerpt=r.excerpt,
-                        published_at=(
-                            r.published_at.astimezone(UTC).isoformat() if r.published_at else None
-                        ),
-                    )
-                    for r in reranked
-                ]
-                evidence = _merge_evidence(evidence, ev_dicts)
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": wrap_untrusted_tool_output(
-                            tool_name="query_rewrite",
-                            payload_json=json.dumps(
-                                {"rewritten_query": rewritten, "evidence": ev_dicts},
-                                ensure_ascii=False,
+                if not rag_empty:
+                    ev_dicts = [
+                        to_evidence_dict(
+                            domain=r.domain,
+                            source_id=str(r.source_id),
+                            title=r.title,
+                            locator=r.locator,
+                            content_hash=r.content_hash,
+                            canonical_url=r.canonical_url,
+                            score=r.score,
+                            excerpt=r.excerpt,
+                            published_at=(
+                                r.published_at.astimezone(UTC).isoformat()
+                                if r.published_at
+                                else None
                             ),
-                        ),
-                    }
-                )
-            elif is_private:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Query rewrite `{rewritten}` returned no internal Email/CV results. "
-                            "Public web search is strictly forbidden; report missing evidence."
-                        ),
-                    }
-                )
+                        )
+                        for r in reranked
+                    ]
+                    evidence = _merge_evidence(evidence, ev_dicts)
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": wrap_untrusted_tool_output(
+                                tool_name="query_rewrite",
+                                payload_json=json.dumps(
+                                    {"rewritten_query": rewritten, "evidence": ev_dicts},
+                                    ensure_ascii=False,
+                                ),
+                            ),
+                        }
+                    )
+                elif is_private:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Query rewrite `{rewritten}` returned no internal Email/CV "
+                                "results. Public web search is strictly forbidden; report missing "
+                                "evidence."
+                            ),
+                        }
+                    )
 
-            web_count = int(state.get("web_search_count", 0))
-            next_route = (
-                "tavily"
-                if (rag_empty and not is_private and web_count < _MAX_WEB_SEARCHES)
-                else "agent"
-            )
+                web_count = int(state.get("web_search_count", 0))
+                next_route = (
+                    "tavily"
+                    if (rag_empty and not is_private and web_count < _MAX_WEB_SEARCHES)
+                    else "agent"
+                )
+                span.set_outputs(
+                    {
+                        "rag_empty": rag_empty,
+                        "route_next": next_route,
+                        "hit_count": len(reranked),
+                    }
+                )
             return {
                 "rewrite_count": int(state.get("rewrite_count", 0)) + 1,
                 "attempted_queries": attempted,
@@ -790,58 +916,71 @@ class AssistantRuntime:
             missing_info = list(state.get("missing_info", []))
             evidence = list(state.get("evidence", []))
 
-            if (
-                is_private
-                or web_count >= _MAX_WEB_SEARCHES
-                or not self._web_search_port.is_configured
-            ):
-                missing_info.append("Không thể kích hoạt web search cho truy vấn hiện tại.")
-                return {
-                    "missing_info": missing_info,
-                    "route_trace": route_trace,
-                    "route_next": "agent",
-                }
+            async with self._tracer.trace_span(
+                name="node.tavily_fallback",
+                run_type="tool",
+                inputs={"web_search_count": web_count},
+                domain_hint=_node_domain_hint(state),
+            ) as span:
+                if (
+                    is_private
+                    or web_count >= _MAX_WEB_SEARCHES
+                    or not self._web_search_port.is_configured
+                ):
+                    missing_info.append("Không thể kích hoạt web search cho truy vấn hiện tại.")
+                    span.set_outputs({"status": "blocked_or_exhausted", "route_next": "agent"})
+                    return {
+                        "missing_info": missing_info,
+                        "route_trace": route_trace,
+                        "route_next": "agent",
+                    }
 
-            query = str(state.get("last_rag_query") or state.get("current_question", "")).strip()
-            try:
-                hits = await self._web_search_port.search(query=query, max_results=4)
-            except Exception as exc:
-                logger.warning("tavily_fallback_failed", extra={"error_type": type(exc).__name__})
-                missing_info.append("Tavily web search tạm thời lỗi.")
-                return {
-                    "web_search_count": web_count + 1,
-                    "missing_info": missing_info,
-                    "route_trace": route_trace,
-                    "route_next": "agent",
-                }
+                query = str(
+                    state.get("last_rag_query") or state.get("current_question", "")
+                ).strip()
+                try:
+                    hits = await self._web_search_port.search(query=query, max_results=4)
+                except Exception as exc:
+                    logger.warning(
+                        "tavily_fallback_failed", extra={"error_type": type(exc).__name__}
+                    )
+                    missing_info.append("Tavily web search tạm thời lỗi.")
+                    span.set_error(type(exc).__name__)
+                    return {
+                        "web_search_count": web_count + 1,
+                        "missing_info": missing_info,
+                        "route_trace": route_trace,
+                        "route_next": "agent",
+                    }
 
-            web_ev = [
-                to_evidence_dict(
-                    domain="news",
-                    source_id=str(actor.user_id),
-                    title=hit.title,
-                    locator=f"web:{idx + 1}",
-                    content_hash=compute_content_hash(f"{hit.url}\n{hit.content}"),
-                    canonical_url=hit.url,
-                    score=hit.score,
-                    excerpt=hit.content[:500],
-                    published_at=hit.published_date,
-                )
-                for idx, hit in enumerate(hits)
-            ]
-            evidence = _merge_evidence(evidence, web_ev)
-            messages.append(
-                {
-                    "role": "user",
-                    "content": wrap_untrusted_tool_output(
-                        tool_name="tavily_web_search",
-                        payload_json=json.dumps(
-                            {"query": query, "hits": len(web_ev), "evidence": web_ev},
-                            ensure_ascii=False,
+                web_ev = [
+                    to_evidence_dict(
+                        domain="news",
+                        source_id=str(actor.user_id),
+                        title=hit.title,
+                        locator=f"web:{idx + 1}",
+                        content_hash=compute_content_hash(f"{hit.url}\n{hit.content}"),
+                        canonical_url=hit.url,
+                        score=hit.score,
+                        excerpt=hit.content[:500],
+                        published_at=hit.published_date,
+                    )
+                    for idx, hit in enumerate(hits)
+                ]
+                evidence = _merge_evidence(evidence, web_ev)
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": wrap_untrusted_tool_output(
+                            tool_name="tavily_web_search",
+                            payload_json=json.dumps(
+                                {"query": query, "hits": len(web_ev), "evidence": web_ev},
+                                ensure_ascii=False,
+                            ),
                         ),
-                    ),
-                }
-            )
+                    }
+                )
+                span.set_outputs({"hit_count": len(web_ev), "route_next": "agent"})
             return {
                 "web_search_count": web_count + 1,
                 "evidence": evidence,
@@ -855,72 +994,101 @@ class AssistantRuntime:
             answer = str(state.get("final_answer", ""))
             evidence = list(state.get("evidence", []))
             route_trace = [*state.get("route_trace", []), "reflection_node"]
+            node_domain = _node_domain_hint(state)
 
-            if reflection_count >= _MAX_REFLECTIONS:
-                return {"route_trace": route_trace, "route_next": "end"}
+            async with self._tracer.trace_span(
+                name="node.reflection_node",
+                run_type="chain",
+                inputs={"reflection_count": reflection_count},
+                domain_hint=node_domain,
+            ) as span:
+                if reflection_count >= _MAX_REFLECTIONS:
+                    span.set_outputs({"route_next": "end"})
+                    return {"route_trace": route_trace, "route_next": "end"}
 
-            lowered = answer.lower()
-            acknowledges_missing = any(phrase in lowered for phrase in _MISSING_DATA_PHRASES)
-            has_unverified_numbers = bool(_FACTUAL_NUMBER_RE.search(answer))
+                lowered = answer.lower()
+                acknowledges_missing = any(phrase in lowered for phrase in _MISSING_DATA_PHRASES)
+                has_unverified_numbers = bool(_FACTUAL_NUMBER_RE.search(answer))
 
-            # Deterministic gate: factual figures without any EvidenceReference fail grounding
-            if not evidence and has_unverified_numbers and not acknowledges_missing:
-                critique = (
-                    "Reflection: Câu trả lời đang nêu số liệu/mốc thời gian cụ thể nhưng chưa có "
-                    "EvidenceReference hỗ trợ. Hãy gọi tool tra cứu trước hoặc nêu Thiếu dữ liệu."
-                )
-                return {
-                    "reflection_count": reflection_count + 1,
-                    "messages": [
-                        *state.get("messages", []),
-                        {"role": "system", "content": critique},
-                    ],
-                    "route_trace": route_trace,
-                    "route_next": "agent",
-                }
-
-            # Optional LLM reflection when explicitly enabled on non-private queries
-            is_private = bool(state.get("intent", {}).get("is_private", False))
-            if (
-                self._enable_llm_subnodes
-                and evidence
-                and not is_private
-                and self._chat_model.is_configured
-            ):
-                # Only run when chat_model isn't a tiny exhausted scripted sequence
-                try:
-                    ev_summary = "\n".join(
-                        f"- [{e.get('domain')}] {e.get('title')}: {str(e.get('excerpt', ''))[:200]}"
-                        for e in evidence[:6]
+                # Deterministic gate: factual figures without any EvidenceReference fail grounding
+                if not evidence and has_unverified_numbers and not acknowledges_missing:
+                    critique = (
+                        "Reflection: Câu trả lời đang nêu số liệu/mốc thời gian cụ thể nhưng "
+                        "chưa có EvidenceReference hỗ trợ. Hãy gọi tool tra cứu trước hoặc "
+                        "nêu Thiếu dữ liệu."
                     )
-                    resp = await self._chat_model.complete(
-                        messages=[
-                            {"role": "system", "content": REFLECTION_SYSTEM_PROMPT},
-                            {
-                                "role": "user",
-                                "content": f"Draft Answer:\n{answer}\n\nEvidence:\n{ev_summary}",
-                            },
+                    span.set_outputs({"route_next": "agent"})
+                    return {
+                        "reflection_count": reflection_count + 1,
+                        "messages": [
+                            *state.get("messages", []),
+                            {"role": "system", "content": critique},
                         ],
-                        temperature=0.0,
-                    )
-                    parsed = json.loads(resp.content.strip())
-                    if isinstance(parsed, dict) and parsed.get("passed") is False:
-                        feedback = str(parsed.get("feedback") or "Bám sát bằng chứng hơn.")
-                        return {
-                            "reflection_count": reflection_count + 1,
-                            "messages": [
-                                *state.get("messages", []),
-                                {"role": "system", "content": f"Reflection: {feedback}"},
-                            ],
-                            "route_trace": route_trace,
-                            "route_next": "agent",
-                        }
-                except Exception as exc:
-                    logger.debug(
-                        "reflection_llm_skipped",
-                        extra={"error_type": type(exc).__name__},
-                    )
+                        "route_trace": route_trace,
+                        "route_next": "agent",
+                    }
 
+                # Optional LLM reflection when explicitly enabled on non-private queries
+                is_private = bool(state.get("intent", {}).get("is_private", False))
+                if (
+                    self._enable_llm_subnodes
+                    and evidence
+                    and not is_private
+                    and self._chat_model.is_configured
+                ):
+                    # Only run when chat_model isn't a tiny exhausted scripted sequence
+                    try:
+                        ev_summary = "\n".join(
+                            f"- [{e.get('domain')}] {e.get('title')}: "
+                            f"{str(e.get('excerpt', ''))[:200]}"
+                            for e in evidence[:6]
+                        )
+                        async with self._tracer.trace_span(
+                            name="llm.reflection",
+                            run_type="llm",
+                            inputs={"model": self._settings.llm_model},
+                            domain_hint=node_domain,
+                        ) as llm_span:
+                            resp = await self._chat_model.complete(
+                                messages=[
+                                    {"role": "system", "content": REFLECTION_SYSTEM_PROMPT},
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            f"Draft Answer:\n{answer}\n\nEvidence:\n{ev_summary}"
+                                        ),
+                                    },
+                                ],
+                                temperature=0.0,
+                            )
+                            llm_span.set_outputs(
+                                {
+                                    "model": resp.model,
+                                    "latency_ms": resp.latency_ms,
+                                    "prompt_tokens": resp.prompt_tokens,
+                                    "completion_tokens": resp.completion_tokens,
+                                }
+                            )
+                        parsed = json.loads(resp.content.strip())
+                        if isinstance(parsed, dict) and parsed.get("passed") is False:
+                            feedback = str(parsed.get("feedback") or "Bám sát bằng chứng hơn.")
+                            span.set_outputs({"route_next": "agent"})
+                            return {
+                                "reflection_count": reflection_count + 1,
+                                "messages": [
+                                    *state.get("messages", []),
+                                    {"role": "system", "content": f"Reflection: {feedback}"},
+                                ],
+                                "route_trace": route_trace,
+                                "route_next": "agent",
+                            }
+                    except Exception as exc:
+                        logger.debug(
+                            "reflection_llm_skipped",
+                            extra={"error_type": type(exc).__name__},
+                        )
+
+                span.set_outputs({"route_next": "end"})
             return {"route_trace": route_trace, "route_next": "end"}
 
         builder.add_node("intent_router", intent_router_node)
