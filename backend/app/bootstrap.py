@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import httpx
 from fastapi import Request
@@ -145,6 +145,7 @@ def build_container(
     jobs_scheduler: JobsSyncScheduler | None = None,
     chat_repository: ChatRepository | None = None,
     chat_agent_runner: ChatAgentRunner | None = None,
+    chat_checkpointer: Any = None,
     cv_repository: CvRepository | None = None,
     cv_rag_indexer: CvRagIndexerPort | None = None,
 ) -> AppContainer:
@@ -507,7 +508,9 @@ def build_container(
             email_facade=email_facade,
             jobs_facade=jobs_facade,
             cv_facade=cv_facade,
+            chat_repository=resolved_chat_repo,
             async_engine=db_manager.engine if db_manager is not None else None,
+            checkpointer=chat_checkpointer,
         )
 
     chat_service = ChatService(

@@ -99,6 +99,10 @@ function parseEmailConnection(raw: unknown): EmailConnection {
     last_synced_at: typeof raw.last_synced_at === "string" ? raw.last_synced_at : null,
     last_error: typeof raw.last_error === "string" ? raw.last_error : null,
     oauth_configured: Boolean(raw.oauth_configured),
+    can_write: typeof raw.can_write === "boolean" ? raw.can_write : undefined,
+    can_compose: typeof raw.can_compose === "boolean" ? raw.can_compose : undefined,
+    can_modify: typeof raw.can_modify === "boolean" ? raw.can_modify : undefined,
+    write_scope_notice: typeof raw.write_scope_notice === "string" ? raw.write_scope_notice : null,
   };
 }
 
@@ -317,6 +321,14 @@ export async function fetchEmailConnection(signal?: AbortSignal): Promise<EmailC
 export async function startGmailOAuth(): Promise<OAuthStartResponse> {
   return apiRequest(
     "/api/v1/email/oauth/start",
+    { method: "POST" },
+    parseOAuthStartResponse,
+  );
+}
+
+export async function upgradeGmailOAuth(): Promise<OAuthStartResponse> {
+  return apiRequest(
+    "/api/v1/email/oauth/upgrade",
     { method: "POST" },
     parseOAuthStartResponse,
   );

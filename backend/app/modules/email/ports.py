@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,6 +11,8 @@ from uuid import UUID
 
 from app.modules.email.domain import (
     ConnectionStatus,
+    EmailActionAuditStatus,
+    EmailActionType,
     EmailSyncPhase,
     EmailSyncStatus,
     EmailSyncTriggerType,
@@ -269,8 +271,109 @@ class GmailHistoryPage:
     next_page_token: str | None = None
 
 
-class GmailClient(Protocol):
-    """Strictly read-only Gmail REST adapter using only the 5 permitted methods."""
+@dataclass(frozen=True)
+class GmailDraftRecord:
+    """Live Gmail Draft snapshot including its optimistic version token."""
+
+    draft_id: str
+    message_id: str
+    thread_id: str | None
+    to_emails: tuple[str, ...]
+    cc_emails: tuple[str, ...]
+    bcc_emails: tuple[str, ...]
+    subject: str
+    body_text: str
+    version_token: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class DraftUpdatePreviewRecord:
+    """Preview diff shown to the Owner before clicking Apply on an existing Gmail Draft."""
+
+    draft_id: str
+    thread_id: str | None
+    base_version: str
+    to_emails: tuple[str, ...]
+    cc_emails: tuple[str, ...]
+    bcc_emails: tuple[str, ...]
+    current_subject: str
+    proposed_subject: str
+    current_body: str
+    proposed_body: str
+
+
+@dataclass(frozen=True)
+class GmailSentMessageRecord:
+    """Sent Gmail message returned or reconciled after `send_draft` / `send_message`."""
+
+    gmail_message_id: str
+    thread_id: str
+    label_ids: tuple[str, ...] = ()
+    reconciled: bool = False
+
+
+@dataclass(frozen=True)
+class GmailLabelRecord:
+    """Gmail label descriptor (`id`, `name`, `label_type`)."""
+
+    id: str
+    name: str
+    label_type: str = "user"
+
+
+@dataclass(frozen=True)
+class GmailMessageLabelsRecord:
+    """Authoritative Gmail label state returned by `messages.modify`."""
+
+    gmail_message_id: str
+    thread_id: str | None
+    label_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GmailTrashedMessageRecord:
+    """Gmail message snapshot after reversible move to `TRASH` (never permanent delete)."""
+
+    gmail_message_id: str
+    thread_id: str | None
+    label_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EmailActionAuditRecord:
+    """Durable safe audit entry for Wave 2 Gmail write operations (`TOOL-11`)."""
+
+    id: UUID
+    owner_id: UUID
+    action_type: EmailActionType
+    target_email_id: UUID | None
+    gmail_message_id: str | None
+    gmail_draft_id: str | None
+    thread_id: str | None
+    approval_id: UUID | None
+    status: EmailActionAuditStatus
+    safe_summary: dict[str, object]
+    trace_id: str | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class EmailLabelActionResult:
+    """Reconciled Gmail label/archive mutation result paired with its audit record."""
+
+    email_id: UUID | None
+    gmail_message_id: str
+    thread_id: str | None
+    added_labels: tuple[str, ...]
+    removed_labels: tuple[str, ...]
+    current_labels: tuple[str, ...]
+    archived: bool
+    audit_id: UUID
+
+
+class GmailReadClient(Protocol):
+    """Read-only Gmail REST adapter supporting the 5 permitted `gmail.readonly` methods."""
 
     async def get_profile(self, *, access_token: str) -> GmailProfile: ...
 
@@ -302,6 +405,89 @@ class GmailClient(Protocol):
     ) -> GmailHistoryPage: ...
 
 
+class GmailClient(GmailReadClient, Protocol):
+    """Full Gmail REST adapter supporting read sync plus scoped Wave 2 draft/label/send/trash."""
+
+    async def create_draft(
+        self,
+        *,
+        access_token: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> GmailDraftRecord: ...
+
+    async def update_draft(
+        self,
+        *,
+        access_token: str,
+        draft_id: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> GmailDraftRecord: ...
+
+    async def get_draft(self, *, access_token: str, draft_id: str) -> GmailDraftRecord: ...
+
+    async def list_drafts(
+        self, *, access_token: str, max_results: int = 20
+    ) -> list[GmailDraftRecord]: ...
+
+    async def send_draft(
+        self,
+        *,
+        access_token: str,
+        draft_id: str,
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord: ...
+
+    async def send_message(
+        self,
+        *,
+        access_token: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord: ...
+
+    async def find_sent_message_by_marker(
+        self,
+        *,
+        access_token: str,
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord | None: ...
+
+    async def list_labels(self, *, access_token: str) -> list[GmailLabelRecord]: ...
+
+    async def create_label(self, *, access_token: str, name: str) -> GmailLabelRecord: ...
+
+    async def modify_message_labels(
+        self,
+        *,
+        access_token: str,
+        gmail_message_id: str,
+        add_label_ids: Sequence[str] = (),
+        remove_label_ids: Sequence[str] = (),
+    ) -> GmailMessageLabelsRecord: ...
+
+    async def trash_message(
+        self,
+        *,
+        access_token: str,
+        gmail_message_id: str,
+    ) -> GmailTrashedMessageRecord: ...
+
+
 class GmailOAuthClient(Protocol):
     """Outbound OAuth 2.0 client port for Google token exchange, refresh, and revocation."""
 
@@ -311,6 +497,7 @@ class GmailOAuthClient(Protocol):
         code: str,
         code_verifier: str,
         redirect_uri: str,
+        allow_write_scopes: bool = False,
     ) -> OAuthExchangeResult: ...
 
     async def refresh_access_token(self, *, refresh_token: str) -> OAuthRefreshResult: ...
@@ -499,3 +686,33 @@ class EmailRepository(Protocol):
     async def reset_triage(self, *, owner_id: UUID) -> EmailTriageResetRecord: ...
 
     async def get_email_stats(self, *, owner_id: UUID) -> EmailStatsRecord: ...
+
+    async def get_email_by_gmail_message_id(
+        self,
+        *,
+        owner_id: UUID,
+        gmail_message_id: str,
+    ) -> EmailSummaryRecord | None: ...
+
+    async def record_action_audit(
+        self,
+        *,
+        owner_id: UUID,
+        action_type: EmailActionType,
+        status: EmailActionAuditStatus,
+        target_email_id: UUID | None = None,
+        gmail_message_id: str | None = None,
+        gmail_draft_id: str | None = None,
+        thread_id: str | None = None,
+        approval_id: UUID | None = None,
+        safe_summary: Mapping[str, object] | None = None,
+        trace_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> EmailActionAuditRecord: ...
+
+    async def list_action_audits(
+        self,
+        *,
+        owner_id: UUID,
+        limit: int = 50,
+    ) -> list[EmailActionAuditRecord]: ...

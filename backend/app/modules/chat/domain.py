@@ -8,7 +8,18 @@ from typing import Literal
 from uuid import UUID
 
 ChatRole = Literal["user", "assistant"]
-ChatStreamEventKind = Literal["status", "tool_call", "evidence", "token", "done", "error"]
+ChatStreamEventKind = Literal[
+    "status",
+    "tool_call",
+    "evidence",
+    "draft_preview",
+    "approval_required",
+    "token",
+    "done",
+    "error",
+]
+ApprovalStatus = Literal["pending", "approved", "rejected", "expired", "executed", "failed"]
+ApprovalToolName = Literal["send_email", "delete_email"]
 
 
 def derive_session_title(message_text: str, *, max_length: int = 64) -> str:
@@ -52,3 +63,37 @@ class ChatStreamEvent:
 
     kind: ChatStreamEventKind
     data: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PendingApprovalRecord:
+    """Persisted HITL Approval Request scoped strictly by `owner_id`."""
+
+    id: UUID
+    owner_id: UUID
+    session_id: UUID
+    run_id: str
+    thread_id: str
+    tool_name: str
+    args: dict[str, object]
+    args_hash: str
+    preview: dict[str, object]
+    target_version: str | None
+    idempotency_key: str
+    status: ApprovalStatus
+    expires_at: datetime
+    decided_at: datetime | None = None
+    executed_at: datetime | None = None
+    execution_result: dict[str, object] | None = None
+    error_detail: str | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True)
+class ApprovalClaimOutcome:
+    """Result of atomically attempting to claim a pending approval for execution."""
+
+    approval: PendingApprovalRecord
+    should_execute: bool
+    reason: str = ""

@@ -6,12 +6,13 @@ import asyncio
 import base64
 import json
 import math
+import re
 import sys
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -42,14 +43,21 @@ from app.main import create_app  # noqa: E402
 from app.modules.chat.adapters import (  # noqa: E402
     FacadeCvPort,
     FacadeEmailReadPort,
+    FacadeEmailWritePort,
     FacadeJobsPort,
     FacadeNewsPort,
     InProcessChatAgentRunner,
+    RepositoryApprovalPort,
 )
 from app.modules.chat.domain import ChatStreamEvent  # noqa: E402
 from app.modules.chat.repository import InMemoryFallbackChatRepository  # noqa: E402
 from app.modules.cv.repository import InMemoryCvRepository  # noqa: E402
-from app.modules.email.domain import GMAIL_READONLY_SCOPE, TopicName, TrayName  # noqa: E402
+from app.modules.email.domain import (  # noqa: E402
+    GMAIL_READONLY_SCOPE,
+    GMAIL_WRITE_SCOPES,
+    TopicName,
+    TrayName,
+)
 from app.modules.email.errors import ClassifierRateLimitError  # noqa: E402
 from app.modules.email.ports import (  # noqa: E402
     EmailConnectionRecord,
@@ -1253,6 +1261,198 @@ class _E2EAssistantChatModel:
                 model="e2e-groq-sim",
             )
 
+        if any(
+            k in lower for k in ("cập nhật draft", "update draft", "preview draft", "chỉnh draft")
+        ):
+            if "create_or_update_email_draft" not in tool_outputs:
+                draft_match = re.search(r"(fake-draft-\d+|draft[-_a-zA-Z0-9]+)", user_text)
+                draft_id = draft_match.group(1) if draft_match else "draft-1"
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-preview-draft",
+                            name="create_or_update_email_draft",
+                            arguments={
+                                "draft_id": draft_id,
+                                "to_emails": ["talent@acme.ai"],
+                                "subject": "Re: Staff Engineer Interview Loop (Confirmed)",
+                                "body_text": (
+                                    "Hello Talent Team,\n\n"
+                                    "Thursday at 2pm UTC works great. "
+                                    "Looking forward to the final loop.\n\n"
+                                    "Best,\nOwner"
+                                ),
+                                "apply_immediately": False,
+                            },
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            res = tool_outputs["create_or_update_email_draft"]
+            if res.get("status") == "insufficient_scope":
+                return ChatModelResponse(
+                    content=str(res.get("message") or "Cần nâng cấp quyền OAuth Gmail."),
+                    model="e2e-groq-sim",
+                )
+            prev = res.get("draft_preview", {})
+            did = prev.get("draft_id", "draft-1") if isinstance(prev, dict) else "draft-1"
+            return ChatModelResponse(
+                content=(
+                    f"Đã tạo bản xem trước cập nhật Draft `{did}`. "
+                    "Nhấn nút **Áp dụng** bên dưới để ghi thay đổi lên Gmail Draft [1]."
+                ),
+                model="e2e-groq-sim",
+            )
+
+        if any(k in lower for k in ("tạo draft", "create draft", "soạn nháp", "viết nháp")):
+            if "create_or_update_email_draft" not in tool_outputs:
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-create-draft",
+                            name="create_or_update_email_draft",
+                            arguments={
+                                "to_emails": ["talent@acme.ai"],
+                                "subject": "Re: Staff Engineer Interview Loop",
+                                "body_text": "Hi Talent Team, thank you for reaching out!",
+                                "thread_id": "e2e-w2-th-1",
+                            },
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            res = tool_outputs["create_or_update_email_draft"]
+            if res.get("status") == "insufficient_scope":
+                return ChatModelResponse(
+                    content=str(
+                        res.get("message")
+                        or "Kết nối Gmail hiện tại chỉ có quyền đọc (`gmail.readonly`). "
+                        "Vui lòng nhấn Upgrade Gmail OAuth."
+                    ),
+                    model="e2e-groq-sim",
+                )
+            draft_obj = res.get("draft", {})
+            did = draft_obj.get("draft_id", "draft") if isinstance(draft_obj, dict) else "draft"
+            ver = draft_obj.get("version_token", "") if isinstance(draft_obj, dict) else ""
+            return ChatModelResponse(
+                content=f"Đã tạo Gmail Draft `{did}` (version `{ver[:12]}`) [1].",
+                model="e2e-groq-sim",
+            )
+
+        if any(k in lower for k in ("send_email", "gửi email", "gửi mail", "send draft")):
+            if "send_email" not in tool_outputs:
+                draft_match = re.search(r"(fake-draft-\d+|draft[-_a-zA-Z0-9]+)", user_text)
+                send_args: dict[str, Any] = {
+                    "to_emails": ["talent@acme.ai"],
+                    "subject": "Re: Staff Engineer Interview Loop (Confirmed)",
+                    "body_text": "Thursday at 2pm UTC is confirmed. See you then!",
+                    "thread_id": "e2e-w2-th-1",
+                }
+                if draft_match:
+                    send_args["draft_id"] = draft_match.group(1)
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-send-email",
+                            name="send_email",
+                            arguments=send_args,
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            res = tool_outputs["send_email"]
+            if res.get("status") == "ok":
+                return ChatModelResponse(
+                    content=(
+                        f"Đã gửi Email thành công qua Gmail "
+                        f"(message `{res.get('gmail_message_id', '')}`) [1]."
+                    ),
+                    model="e2e-groq-sim",
+                )
+            if res.get("status") == "rejected":
+                return ChatModelResponse(
+                    content="Yêu cầu gửi Email đã bị Owner từ chối; chưa có thư nào được gửi.",
+                    model="e2e-groq-sim",
+                )
+            return ChatModelResponse(
+                content=str(
+                    res.get("error_message") or res.get("message") or "Không thể gửi Email."
+                ),
+                model="e2e-groq-sim",
+            )
+
+        if any(
+            k in lower for k in ("label_or_archive", "gắn nhãn", "lưu trữ email", "archive email")
+        ):
+            if "label_or_archive_email" not in tool_outputs:
+                msg_match = re.search(r"(e2e-[a-zA-Z0-9-]+)", user_text)
+                target_id = msg_match.group(1) if msg_match else "e2e-w2-msg-1"
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-label-archive",
+                            name="label_or_archive_email",
+                            arguments={
+                                "email_id_or_gmail_id": target_id,
+                                "add_labels": ["OmniBrief/Reviewed"],
+                                "archive": True,
+                            },
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            res = tool_outputs["label_or_archive_email"]
+            if res.get("status") == "ok":
+                return ChatModelResponse(
+                    content=(
+                        f"Đã gắn nhãn Gmail và Archive `{res.get('gmail_message_id')}` "
+                        f"(audit `{res.get('audit_id')}`; Tray cục bộ giữ nguyên) [1]."
+                    ),
+                    model="e2e-groq-sim",
+                )
+            return ChatModelResponse(
+                content=str(
+                    res.get("message") or res.get("error_message") or "Không thể gắn nhãn."
+                ),
+                model="e2e-groq-sim",
+            )
+
+        if any(k in lower for k in ("delete_email", "xóa email", "thùng rác", "trash email")):
+            if "delete_email" not in tool_outputs:
+                msg_match = re.search(r"(e2e-[a-zA-Z0-9-]+)", user_text)
+                target_id = msg_match.group(1) if msg_match else "e2e-w2-msg-2"
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-delete-email",
+                            name="delete_email",
+                            arguments={
+                                "email_id_or_gmail_id": target_id,
+                                "reason": "Chuyển email quảng cáo vào Gmail Trash",
+                            },
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            res = tool_outputs["delete_email"]
+            if res.get("status") == "ok":
+                return ChatModelResponse(
+                    content=(
+                        f"Đã chuyển Email `{res.get('gmail_message_id')}` vào **Gmail Trash** "
+                        "(có thể khôi phục trong 30 ngày; không xóa vĩnh viễn) [1]."
+                    ),
+                    model="e2e-groq-sim",
+                )
+            return ChatModelResponse(
+                content="Yêu cầu chuyển vào Thùng rác đã bị từ chối hoặc chưa thể thực hiện.",
+                model="e2e-groq-sim",
+            )
+
         if any(k in lower for k in ("email", "mail", "thư", "interview", "hóa đơn", "invoice")):
             if "search_emails" not in tool_outputs:
                 if "interview" in lower:
@@ -1353,8 +1553,14 @@ class _E2EAssistantChatModel:
 class _E2EAssistantRunner:
     """Runs the real LangGraph `AssistantRuntime` wired to E2E facades."""
 
-    def __init__(self, *, owner_email: str) -> None:
+    def __init__(
+        self,
+        *,
+        owner_email: str,
+        chat_repo: InMemoryFallbackChatRepository,
+    ) -> None:
         self._owner_email = owner_email
+        self._chat_repo = chat_repo
         self._app: FastAPI | None = None
         self._runtime: AssistantRuntime | None = None
 
@@ -1390,6 +1596,10 @@ class _E2EAssistantRunner:
             query_engine=query_engine,
             news_port=FacadeNewsPort(container.news_facade, owner_email=self._owner_email),
             email_port=FacadeEmailReadPort(container.email_facade, owner_email=self._owner_email),
+            email_write_port=FacadeEmailWritePort(
+                container.email_facade, owner_email=self._owner_email
+            ),
+            approval_port=RepositoryApprovalPort(self._chat_repo),
             jobs_port=FacadeJobsPort(container.jobs_facade, owner_email=self._owner_email),
             web_search_port=_E2EWebSearchPort(),
             cv_port=FacadeCvPort(container.cv_facade, owner_email=self._owner_email),
@@ -1412,6 +1622,24 @@ class _E2EAssistantRunner:
             user_message=user_message,
         ):
             yield ev
+
+    async def resume_approval(
+        self,
+        *,
+        actor: ActorContext,
+        session_id: UUID,
+        approval_id: UUID,
+        decision: Literal["approve", "reject"],
+        reason: str = "",
+    ) -> dict[str, object]:
+        delegate = InProcessChatAgentRunner(runtime=self._get_runtime())
+        return await delegate.resume_approval(
+            actor=actor,
+            session_id=session_id,
+            approval_id=approval_id,
+            decision=decision,
+            reason=reason,
+        )
 
 
 def build_e2e_app() -> object:
@@ -1455,7 +1683,7 @@ def build_e2e_app() -> object:
         owner_id=settings.owner_id,
     )
     phase15_browser = _E2EPhase15BrowserFetcher()
-    e2e_chat_runner = _E2EAssistantRunner(owner_email=settings.owner_email)
+    e2e_chat_runner = _E2EAssistantRunner(owner_email=settings.owner_email, chat_repo=chat_repo)
 
     app = create_app(
         settings=settings,
@@ -1565,16 +1793,20 @@ def build_e2e_app() -> object:
         email_repo.triage_states.clear()
         email_repo.sync_runs.clear()
         email_repo.sync_run_ids.clear()
+        email_repo.action_audits.clear()
         job_repo.watches.clear()
         job_repo.postings.clear()
         job_repo.sync_runs.clear()
         chat_repo.sessions.clear()
         chat_repo.messages.clear()
+        chat_repo.approvals.clear()
+        chat_repo._approvals_by_idem.clear()
         cv_repo.master_cvs.clear()
         cv_repo.tailored_cvs.clear()
         e2e_chat_runner.reset()
         e2e_classifier.fail_429_remaining = 0
         _seed_fake_gmail_client(email_gmail_client)
+        email_oauth_client.granted_scope = GMAIL_READONLY_SCOPE
         email_oauth_client.exchanged_codes.clear()
         email_oauth_client.refreshed_tokens.clear()
         email_oauth_client.revoked_tokens.clear()
@@ -1598,8 +1830,11 @@ def build_e2e_app() -> object:
         prompt: str = Query(default=""),
         code_challenge_method: str = Query(default=""),
     ) -> RedirectResponse:
+        requested_scopes = set(scope.split())
+        valid_readonly = requested_scopes == {GMAIL_READONLY_SCOPE}
+        valid_write = set(GMAIL_WRITE_SCOPES).issubset(requested_scopes)
         if (
-            scope != GMAIL_READONLY_SCOPE
+            (not valid_readonly and not valid_write)
             or access_type != "offline"
             or prompt != "consent"
             or code_challenge_method != "S256"
@@ -1609,6 +1844,130 @@ def build_e2e_app() -> object:
             url=f"{redirect_uri}?code=e2e-gmail-auth-code&state={state}",
             status_code=302,
         )
+
+    @test_router.post("/email/seed-wave2")
+    async def seed_wave2_state() -> dict[str, object]:
+        now = datetime.now(UTC)
+        email_repo.emails.clear()
+        email_repo.classifications.clear()
+        email_repo.corrected_trays.clear()
+        email_repo.feedback_events.clear()
+        email_repo.action_audits.clear()
+        email_gmail_client.drafts.clear()
+        email_gmail_client.sent_messages.clear()
+        email_gmail_client.trashed_message_ids.clear()
+        email_gmail_client.message_labels.clear()
+        email_gmail_client._draft_counter = 0
+        email_gmail_client._sent_counter = 0
+
+        email_oauth_client.granted_scope = GMAIL_READONLY_SCOPE
+        email_repo.connections[DEFAULT_TEST_OWNER_ID] = EmailConnectionRecord(
+            id=uuid4(),
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            gmail_address="owner.inbox@gmail.com",
+            status="connected",
+            encrypted_tokens="e2e-encrypted-readonly",
+            scopes=GMAIL_READONLY_SCOPE,
+            last_history_id="3000",
+            last_synced_at=now,
+            last_error=None,
+            created_at=now,
+            updated_at=now,
+        )
+
+        msg1_id = uuid4()
+        msg2_id = uuid4()
+        email_repo.emails[msg1_id] = EmailSummaryRecord(
+            id=msg1_id,
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            gmail_message_id="e2e-w2-msg-1",
+            thread_id="e2e-w2-th-1",
+            from_name="Talent Team",
+            from_email="talent@acme.ai",
+            from_domain="acme.ai",
+            subject="Staff Engineer Interview Loop",
+            snippet="Are you free Thursday at 2pm UTC for the final loop?",
+            body_clean="Are you free Thursday at 2pm UTC for the final loop?",
+            received_at=now - timedelta(minutes=15),
+            is_read=False,
+            tray="needs_reply",
+            topic="career",
+            urgency=5,
+            is_handled=False,
+            has_unsubscribe=False,
+            is_reply_to_me=True,
+            gmail_is_unread=True,
+            synced_at=now,
+        )
+        email_repo.emails[msg2_id] = EmailSummaryRecord(
+            id=msg2_id,
+            owner_id=DEFAULT_TEST_OWNER_ID,
+            gmail_message_id="e2e-w2-msg-2",
+            thread_id="e2e-w2-th-2",
+            from_name="Deals Shop",
+            from_email="deals@shop.example",
+            from_domain="shop.example",
+            subject="Flash Sale 70% Off",
+            snippet="Limited weekend sale coupon inside.",
+            body_clean="Limited weekend sale coupon inside.",
+            received_at=now - timedelta(minutes=30),
+            is_read=False,
+            tray="promotional",
+            topic="general",
+            urgency=1,
+            is_handled=False,
+            has_unsubscribe=True,
+            is_reply_to_me=False,
+            gmail_is_unread=True,
+            synced_at=now,
+        )
+        email_gmail_client.messages["e2e-w2-msg-1"] = {
+            "id": "e2e-w2-msg-1",
+            "threadId": "e2e-w2-th-1",
+            "labelIds": ["INBOX", "UNREAD"],
+        }
+        email_gmail_client.messages["e2e-w2-msg-2"] = {
+            "id": "e2e-w2-msg-2",
+            "threadId": "e2e-w2-th-2",
+            "labelIds": ["INBOX", "CATEGORY_PROMOTIONS"],
+        }
+        email_gmail_client.message_labels["e2e-w2-msg-1"] = {"INBOX", "UNREAD"}
+        email_gmail_client.message_labels["e2e-w2-msg-2"] = {"INBOX", "CATEGORY_PROMOTIONS"}
+        return {
+            "msg1_id": str(msg1_id),
+            "msg2_id": str(msg2_id),
+            "gmail_msg1_id": "e2e-w2-msg-1",
+            "gmail_msg2_id": "e2e-w2-msg-2",
+        }
+
+    @test_router.get("/email/wave2-state")
+    async def get_wave2_state() -> dict[str, object]:
+        msg1 = next(
+            (
+                item
+                for item in email_repo.emails.values()
+                if item.gmail_message_id == "e2e-w2-msg-1"
+            ),
+            None,
+        )
+        return {
+            "drafts": {
+                k: {
+                    "draft_id": v.draft_id,
+                    "subject": v.subject,
+                    "body_text": v.body_text,
+                    "version_token": v.version_token,
+                }
+                for k, v in email_gmail_client.drafts.items()
+            },
+            "sent_count": len(email_gmail_client.sent_messages),
+            "sent_ids": [m.gmail_message_id for m in email_gmail_client.sent_messages],
+            "trashed_ids": list(email_gmail_client.trashed_message_ids),
+            "msg1_labels": sorted(email_gmail_client.message_labels.get("e2e-w2-msg-1", set())),
+            "msg1_local_tray": msg1.tray if msg1 else None,
+            "msg2_labels": sorted(email_gmail_client.message_labels.get("e2e-w2-msg-2", set())),
+            "audit_actions": [item.action_type for item in email_repo.action_audits],
+        }
 
     @test_router.post("/email/set-needs-reauth")
     async def set_email_needs_reauth() -> dict[str, object]:

@@ -1,5 +1,9 @@
 import { ApiProblemError, apiRequest } from "../../shared/api/client";
 import type {
+  ApprovalDecisionResponse,
+  ApprovalInterruptPayload,
+  ApprovalPreview,
+  ApprovalStatus,
   ChatMessage,
   ChatMessageMetadata,
   ChatRole,
@@ -12,8 +16,11 @@ import type {
   CvMatchGap,
   CvMatchSummary,
   CvSourceFormat,
+  DraftUpdatePreview,
   EvidenceReference,
+  GmailDraftSnapshot,
   MasterCv,
+  PendingApproval,
   TailoredCv,
   TailoredCvDiffItem,
 } from "./types";
@@ -99,14 +106,158 @@ function parseSession(raw: unknown): ChatSession {
   };
 }
 
+function parseDraftPreview(raw: unknown): DraftUpdatePreview | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const draftId = readString(raw, "draft_id").trim();
+  const baseVersion = readString(raw, "base_version").trim();
+  if (!draftId || !baseVersion) {
+    return null;
+  }
+  return {
+    draft_id: draftId,
+    thread_id: readNullableString(raw, "thread_id"),
+    base_version: baseVersion,
+    to_emails: readStringArray(raw.to_emails),
+    cc_emails: readStringArray(raw.cc_emails),
+    bcc_emails: readStringArray(raw.bcc_emails),
+    current_subject: readString(raw, "current_subject"),
+    proposed_subject: readString(raw, "proposed_subject"),
+    current_body: readString(raw, "current_body"),
+    proposed_body: readString(raw, "proposed_body"),
+  };
+}
+
+function parseDraftPreviewList(raw: unknown): DraftUpdatePreview[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const items: DraftUpdatePreview[] = [];
+  for (const entry of raw) {
+    const parsed = parseDraftPreview(entry);
+    if (parsed !== null) {
+      items.push(parsed);
+    }
+  }
+  return items;
+}
+
+function parseApprovalStatus(raw: unknown): ApprovalStatus {
+  switch (raw) {
+    case "pending":
+    case "approved":
+    case "rejected":
+    case "expired":
+    case "executed":
+    case "failed":
+      return raw;
+    default:
+      return "pending";
+  }
+}
+
+function parseApprovalPreview(raw: unknown): ApprovalPreview {
+  if (!isRecord(raw)) {
+    return {};
+  }
+  return {
+    ...raw,
+    action_label: typeof raw.action_label === "string" ? raw.action_label : undefined,
+    draft_id:
+      typeof raw.draft_id === "string" || raw.draft_id === null ? raw.draft_id : undefined,
+    draft_version:
+      typeof raw.draft_version === "string" || raw.draft_version === null
+        ? raw.draft_version
+        : undefined,
+    thread_id:
+      typeof raw.thread_id === "string" || raw.thread_id === null ? raw.thread_id : undefined,
+    to_emails: Array.isArray(raw.to_emails) ? readStringArray(raw.to_emails) : undefined,
+    cc_emails: Array.isArray(raw.cc_emails) ? readStringArray(raw.cc_emails) : undefined,
+    bcc_emails: Array.isArray(raw.bcc_emails) ? readStringArray(raw.bcc_emails) : undefined,
+    subject: typeof raw.subject === "string" ? raw.subject : undefined,
+    body_preview: typeof raw.body_preview === "string" ? raw.body_preview : undefined,
+    attachments: Array.isArray(raw.attachments) ? readStringArray(raw.attachments) : undefined,
+    email_id: typeof raw.email_id === "string" ? raw.email_id : undefined,
+    gmail_message_id:
+      typeof raw.gmail_message_id === "string" ? raw.gmail_message_id : undefined,
+    from_name: typeof raw.from_name === "string" ? raw.from_name : undefined,
+    from_email: typeof raw.from_email === "string" ? raw.from_email : undefined,
+    received_at: typeof raw.received_at === "string" ? raw.received_at : undefined,
+    reason: typeof raw.reason === "string" ? raw.reason : undefined,
+    trash_only: typeof raw.trash_only === "boolean" ? raw.trash_only : undefined,
+    permanent_delete_forbidden:
+      typeof raw.permanent_delete_forbidden === "boolean"
+        ? raw.permanent_delete_forbidden
+        : undefined,
+  };
+}
+
+function parseApprovalInterruptPayload(raw: unknown): ApprovalInterruptPayload | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const approvalId = readString(raw, "approval_id").trim();
+  if (!approvalId) {
+    return null;
+  }
+  return {
+    approval_id: approvalId,
+    session_id: readString(raw, "session_id"),
+    tool_name: readString(raw, "tool_name", "send_email"),
+    status: parseApprovalStatus(raw.status),
+    args_hash: readString(raw, "args_hash"),
+    target_version: readNullableString(raw, "target_version"),
+    preview: parseApprovalPreview(raw.preview),
+    expires_at: readString(raw, "expires_at"),
+  };
+}
+
+function parsePendingApproval(raw: unknown): PendingApproval {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid approval payload.");
+  }
+  const id = readString(raw, "id");
+  const sessionId = readString(raw, "session_id");
+  if (!id || !sessionId) {
+    throw new Error("Missing required fields in approval payload.");
+  }
+  return {
+    id,
+    session_id: sessionId,
+    tool_name: readString(raw, "tool_name"),
+    args_hash: readString(raw, "args_hash"),
+    preview: parseApprovalPreview(raw.preview),
+    target_version: readNullableString(raw, "target_version"),
+    status: parseApprovalStatus(raw.status),
+    expires_at: readString(raw, "expires_at"),
+    decided_at: readNullableString(raw, "decided_at"),
+    executed_at: readNullableString(raw, "executed_at"),
+    execution_result: isRecord(raw.execution_result) ? raw.execution_result : null,
+    error_detail: readNullableString(raw, "error_detail"),
+    created_at: readString(raw, "created_at"),
+    updated_at: readString(raw, "updated_at"),
+  };
+}
+
 function parseMetadata(raw: unknown): ChatMessageMetadata {
   if (!isRecord(raw)) {
     return { missing_info: [], route_trace: [], tool_calls: [] };
   }
+  const pendingApproval = parseApprovalInterruptPayload(raw.pending_approval);
+  const draftPreviews = parseDraftPreviewList(raw.draft_previews);
   return {
     missing_info: readStringArray(raw.missing_info),
     route_trace: readStringArray(raw.route_trace),
     tool_calls: readStringArray(raw.tool_calls),
+    ...(pendingApproval !== null ? { pending_approval: pendingApproval } : {}),
+    ...(draftPreviews.length > 0 ? { draft_previews: draftPreviews } : {}),
+    ...(readNullableString(raw, "approval_id")
+      ? { approval_id: readString(raw, "approval_id") }
+      : {}),
+    ...(readNullableString(raw, "approval_status")
+      ? { approval_status: readString(raw, "approval_status") }
+      : {}),
   };
 }
 
@@ -220,6 +371,26 @@ function parseSseEventBlock(block: string): ChatStreamEvent | null {
       status: readString(parsed, "status", "completed"),
     };
   }
+  if (eventName === "draft_preview") {
+    const preview = parseDraftPreview(parsed);
+    if (!preview) {
+      return null;
+    }
+    return {
+      kind: "draft_preview",
+      preview,
+    };
+  }
+  if (eventName === "approval_required") {
+    const approval = parseApprovalInterruptPayload(parsed);
+    if (!approval) {
+      return null;
+    }
+    return {
+      kind: "approval_required",
+      approval,
+    };
+  }
   if (eventName === "evidence") {
     return {
       kind: "evidence",
@@ -241,6 +412,8 @@ function parseSseEventBlock(block: string): ChatStreamEvent | null {
       missing_info: readStringArray(parsed.missing_info),
       route_trace: readStringArray(parsed.route_trace),
       tool_calls: readStringArray(parsed.tool_calls),
+      draft_previews: parseDraftPreviewList(parsed.draft_previews),
+      pending_approval: parseApprovalInterruptPayload(parsed.pending_approval),
       message_id: readNullableString(parsed, "message_id"),
     };
   }
@@ -586,5 +759,98 @@ export function deleteTailoredCv(tailoredCvId: string): Promise<void> {
     `/api/v1/cv/tailored/${encodeURIComponent(tailoredCvId)}`,
     { method: "DELETE" },
     () => undefined,
+  );
+}
+
+function parseGmailDraftSnapshot(raw: unknown): GmailDraftSnapshot {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid Gmail draft payload.");
+  }
+  return {
+    draft_id: readString(raw, "draft_id"),
+    message_id: readString(raw, "message_id"),
+    thread_id: readNullableString(raw, "thread_id"),
+    to_emails: readStringArray(raw.to_emails),
+    cc_emails: readStringArray(raw.cc_emails),
+    bcc_emails: readStringArray(raw.bcc_emails),
+    subject: readString(raw, "subject"),
+    body_text: readString(raw, "body_text"),
+    version_token: readString(raw, "version_token"),
+    updated_at: readString(raw, "updated_at"),
+  };
+}
+
+export function applyEmailDraft(options: {
+  draftId: string;
+  expectedVersion: string;
+  toEmails: string[];
+  ccEmails?: string[];
+  bccEmails?: string[];
+  subject: string;
+  bodyText: string;
+  threadId?: string | null;
+}): Promise<GmailDraftSnapshot> {
+  return apiRequest<GmailDraftSnapshot>(
+    `/api/v1/email/drafts/${encodeURIComponent(options.draftId)}/apply`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        expected_version: options.expectedVersion,
+        to_emails: options.toEmails,
+        cc_emails: options.ccEmails ?? [],
+        bcc_emails: options.bccEmails ?? [],
+        subject: options.subject,
+        body_text: options.bodyText,
+        thread_id: options.threadId ?? null,
+      }),
+    },
+    parseGmailDraftSnapshot,
+  );
+}
+
+export function listChatApprovals(sessionId?: string): Promise<PendingApproval[]> {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+  return apiRequest<PendingApproval[]>(
+    `/api/v1/chat/approvals${qs}`,
+    { method: "GET" },
+    (raw) => {
+      if (!isRecord(raw) || !Array.isArray(raw.approvals)) {
+        return [];
+      }
+      return raw.approvals.map((item) => parsePendingApproval(item));
+    },
+  );
+}
+
+export function decideChatApproval(options: {
+  approvalId: string;
+  decision: "approve" | "reject";
+  reason?: string;
+  expectedArgsHash?: string | null;
+}): Promise<ApprovalDecisionResponse> {
+  return apiRequest<ApprovalDecisionResponse>(
+    `/api/v1/chat/approvals/${encodeURIComponent(options.approvalId)}/decision`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        decision: options.decision,
+        reason: options.reason ?? "",
+        expected_args_hash: options.expectedArgsHash ?? null,
+      }),
+    },
+    (raw) => {
+      if (!isRecord(raw)) {
+        throw new Error("Invalid approval decision response.");
+      }
+      return {
+        approval: parsePendingApproval(raw.approval),
+        assistant_message: isRecord(raw.assistant_message)
+          ? parseMessage(raw.assistant_message)
+          : null,
+        idempotent_replay: raw.idempotent_replay === true,
+      };
+    },
   );
 }

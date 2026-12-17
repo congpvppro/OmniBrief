@@ -47,6 +47,18 @@ _ALWAYS_PRIVATE_KEYS = frozenset(
         "focus_notes",
         "raw_body",
         "draft_body",
+        "to_emails",
+        "cc_emails",
+        "bcc_emails",
+        "body_text",
+        "proposed_body",
+        "current_body",
+        "proposed_subject",
+        "current_subject",
+        "preview_json",
+        "args_json",
+        "reason",
+        "attachments",
     }
 )
 _CONTEXTUAL_PRIVATE_KEYS = frozenset(
@@ -111,6 +123,29 @@ _SAFE_STRUCTURAL_KEYS = frozenset(
         "web_search_count",
         "reflection_count",
         "tool_names",
+        "approval_id",
+        "approval_status",
+        "args_hash",
+        "draft_id",
+        "draft_version",
+        "base_version",
+        "mode",
+        "action_type",
+        "gmail_message_id",
+        "thread_id",
+        "archived",
+        "trashed",
+        "reconciled",
+        "added_labels",
+        "removed_labels",
+        "audit_id",
+        "can_write",
+        "can_compose",
+        "can_modify",
+        "required_scopes",
+        "decision",
+        "idempotent_replay",
+        "trash_only",
     }
 )
 _PRIVATE_DOMAINS = frozenset({"email", "cv"})
@@ -393,7 +428,10 @@ class LangSmithTracer:
                 span.set_error(_sanitize_error_text(exc, domain_hint=span._domain_hint))
             raise
         finally:
-            _CURRENT_SPAN.reset(token)
+            try:
+                _CURRENT_SPAN.reset(token)
+            except ValueError:
+                _CURRENT_SPAN.set(parent)
             ended_at = datetime.now(UTC)
             latency_ms = max(0, int((ended_at - started_at).total_seconds() * 1000))
             span.metadata["latency_ms"] = latency_ms

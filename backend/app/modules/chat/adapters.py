@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -11,10 +12,19 @@ from agent.config import AgentSettings
 from agent.contracts.actor import AgentActor
 from agent.contracts.rag import ChunkStorePort
 from agent.contracts.tools import (
+    ApprovalClaimResult,
+    ApprovalPort,
     CvPort,
+    EmailDraftItem,
+    EmailDraftUpdatePreview,
     EmailItem,
+    EmailLabelArchiveResult,
     EmailReadPort,
+    EmailSendResult,
     EmailThreadItem,
+    EmailTrashResult,
+    EmailWriteCapability,
+    EmailWritePort,
     JobDetailItem,
     JobItem,
     JobsPort,
@@ -22,6 +32,7 @@ from agent.contracts.tools import (
     NewsArticleFull,
     NewsArticleItem,
     NewsPort,
+    PendingApprovalItem,
     TailoredCvDiffItem,
     TailoredCvItem,
     TrendingRepoItem,
@@ -37,7 +48,8 @@ from agent.workflows.graph import AssistantRuntime
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.actor import ActorContext
-from app.modules.chat.domain import ChatStreamEvent
+from app.modules.chat.domain import ChatStreamEvent, PendingApprovalRecord
+from app.modules.chat.ports import ChatRepository
 from app.modules.cv.public import (
     CvFacade,
     MasterCvNotFoundError,
@@ -432,6 +444,392 @@ class FacadeCvPort(CvPort):
         return [_to_tailored_cv_item(row) for row in rows]
 
 
+class FacadeEmailWritePort(EmailWritePort):
+    """Bridges `agent.contracts.tools.EmailWritePort` to `EmailFacade` (`ARC-04`)."""
+
+    def __init__(self, facade: EmailFacade, *, owner_email: str) -> None:
+        self._facade = facade
+        self._owner_email = owner_email
+
+    async def get_write_capability(self, *, owner_id: UUID) -> EmailWriteCapability:
+        dto = await self._facade.get_write_capability(
+            actor=_actor_for_owner(owner_id, self._owner_email)
+        )
+        return EmailWriteCapability(
+            status=dto.status,
+            can_write=dto.can_write,
+            can_compose=dto.can_compose,
+            can_modify=dto.can_modify,
+            scopes=dto.scopes,
+            write_scope_notice=dto.write_scope_notice,
+        )
+
+    async def get_email_for_action(self, *, owner_id: UUID, email_id_or_gmail_id: str) -> EmailItem:
+        dto = await self._facade.get_email_for_action(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            email_id_or_gmail_id=email_id_or_gmail_id,
+        )
+        return _to_email_item(dto)
+
+    async def create_draft(
+        self,
+        *,
+        owner_id: UUID,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> EmailDraftItem:
+        dto = await self._facade.create_draft(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            to_emails=to_emails,
+            subject=subject,
+            body_text=body_text,
+            thread_id=thread_id,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+        return EmailDraftItem(
+            draft_id=dto.draft_id,
+            message_id=dto.message_id,
+            thread_id=dto.thread_id,
+            to_emails=dto.to_emails,
+            cc_emails=dto.cc_emails,
+            bcc_emails=dto.bcc_emails,
+            subject=dto.subject,
+            body_text=dto.body_text,
+            version_token=dto.version_token,
+            updated_at=dto.updated_at,
+        )
+
+    async def get_draft(self, *, owner_id: UUID, draft_id: str) -> EmailDraftItem:
+        dto = await self._facade.get_draft(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            draft_id=draft_id,
+        )
+        return EmailDraftItem(
+            draft_id=dto.draft_id,
+            message_id=dto.message_id,
+            thread_id=dto.thread_id,
+            to_emails=dto.to_emails,
+            cc_emails=dto.cc_emails,
+            bcc_emails=dto.bcc_emails,
+            subject=dto.subject,
+            body_text=dto.body_text,
+            version_token=dto.version_token,
+            updated_at=dto.updated_at,
+        )
+
+    async def preview_draft_update(
+        self,
+        *,
+        owner_id: UUID,
+        draft_id: str,
+        to_emails: Sequence[str] | None = None,
+        subject: str | None = None,
+        body_text: str | None = None,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] | None = None,
+        bcc_emails: Sequence[str] | None = None,
+    ) -> EmailDraftUpdatePreview:
+        dto = await self._facade.preview_draft_update(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            draft_id=draft_id,
+            to_emails=to_emails,
+            subject=subject,
+            body_text=body_text,
+            thread_id=thread_id,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+        return EmailDraftUpdatePreview(
+            draft_id=dto.draft_id,
+            thread_id=dto.thread_id,
+            base_version=dto.base_version,
+            to_emails=dto.to_emails,
+            cc_emails=dto.cc_emails,
+            bcc_emails=dto.bcc_emails,
+            current_subject=dto.current_subject,
+            proposed_subject=dto.proposed_subject,
+            current_body=dto.current_body,
+            proposed_body=dto.proposed_body,
+        )
+
+    async def apply_draft_update(
+        self,
+        *,
+        owner_id: UUID,
+        draft_id: str,
+        expected_version: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> EmailDraftItem:
+        dto = await self._facade.apply_draft_update(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            draft_id=draft_id,
+            expected_version=expected_version,
+            to_emails=to_emails,
+            subject=subject,
+            body_text=body_text,
+            thread_id=thread_id,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+        return EmailDraftItem(
+            draft_id=dto.draft_id,
+            message_id=dto.message_id,
+            thread_id=dto.thread_id,
+            to_emails=dto.to_emails,
+            cc_emails=dto.cc_emails,
+            bcc_emails=dto.bcc_emails,
+            subject=dto.subject,
+            body_text=dto.body_text,
+            version_token=dto.version_token,
+            updated_at=dto.updated_at,
+        )
+
+    async def send_email_approved(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        idempotency_key: str,
+        draft_id: str | None = None,
+        expected_draft_version: str | None = None,
+        to_emails: Sequence[str] = (),
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        subject: str = "",
+        body_text: str = "",
+        thread_id: str | None = None,
+    ) -> EmailSendResult:
+        dto = await self._facade.send_email_approved(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            approval_id=approval_id,
+            idempotency_key=idempotency_key,
+            draft_id=draft_id,
+            expected_draft_version=expected_draft_version,
+            to_emails=to_emails,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+            subject=subject,
+            body_text=body_text,
+            thread_id=thread_id,
+        )
+        return EmailSendResult(
+            gmail_message_id=dto.gmail_message_id,
+            thread_id=dto.thread_id,
+            label_ids=dto.label_ids,
+            reconciled=dto.reconciled,
+        )
+
+    async def label_or_archive_email(
+        self,
+        *,
+        owner_id: UUID,
+        email_id_or_gmail_id: str,
+        add_labels: Sequence[str] = (),
+        remove_labels: Sequence[str] = (),
+        archive: bool = False,
+    ) -> EmailLabelArchiveResult:
+        dto = await self._facade.label_or_archive_email(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            email_id_or_gmail_id=email_id_or_gmail_id,
+            add_labels=add_labels,
+            remove_labels=remove_labels,
+            archive=archive,
+        )
+        return EmailLabelArchiveResult(
+            email_id=dto.email_id,
+            gmail_message_id=dto.gmail_message_id,
+            thread_id=dto.thread_id,
+            added_labels=dto.added_labels,
+            removed_labels=dto.removed_labels,
+            current_labels=dto.current_labels,
+            archived=dto.archived,
+            audit_id=dto.audit_id,
+        )
+
+    async def trash_email_approved(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        email_id_or_gmail_id: str,
+    ) -> EmailTrashResult:
+        dto = await self._facade.trash_email_approved(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            approval_id=approval_id,
+            email_id_or_gmail_id=email_id_or_gmail_id,
+        )
+        return EmailTrashResult(
+            gmail_message_id=dto.gmail_message_id,
+            thread_id=dto.thread_id,
+            label_ids=dto.label_ids,
+        )
+
+
+def _to_approval_item(rec: PendingApprovalRecord) -> PendingApprovalItem:
+    return PendingApprovalItem(
+        id=rec.id,
+        owner_id=rec.owner_id,
+        session_id=rec.session_id,
+        run_id=rec.run_id,
+        thread_id=rec.thread_id,
+        tool_name=rec.tool_name,
+        args=dict(rec.args),
+        args_hash=rec.args_hash,
+        preview=dict(rec.preview),
+        target_version=rec.target_version,
+        idempotency_key=rec.idempotency_key,
+        status=rec.status,
+        expires_at=rec.expires_at,
+        execution_result=dict(rec.execution_result) if rec.execution_result is not None else None,
+        error_detail=rec.error_detail,
+    )
+
+
+class RepositoryApprovalPort(ApprovalPort):
+    """Bridges `agent.contracts.tools.ApprovalPort` to `ChatRepository`."""
+
+    def __init__(self, repository: ChatRepository) -> None:
+        self._repo = repository
+
+    async def create_or_get_pending_approval(
+        self,
+        *,
+        owner_id: UUID,
+        session_id: UUID,
+        run_id: str,
+        thread_id: str,
+        tool_name: str,
+        args: dict[str, Any],
+        args_hash: str,
+        preview: dict[str, Any],
+        target_version: str | None,
+        idempotency_key: str,
+        expires_at: datetime,
+    ) -> PendingApprovalItem:
+        from datetime import UTC
+
+        rec = await self._repo.create_or_get_pending_approval(
+            owner_id=owner_id,
+            session_id=session_id,
+            run_id=run_id,
+            thread_id=thread_id,
+            tool_name=tool_name,
+            args=args,
+            args_hash=args_hash,
+            preview=preview,
+            target_version=target_version,
+            idempotency_key=idempotency_key,
+            expires_at=expires_at,
+            now=datetime.now(UTC),
+        )
+        return _to_approval_item(rec)
+
+    async def get_approval(
+        self, *, owner_id: UUID, approval_id: UUID
+    ) -> PendingApprovalItem | None:
+        rec = await self._repo.get_approval(owner_id=owner_id, approval_id=approval_id)
+        return _to_approval_item(rec) if rec is not None else None
+
+    async def claim_for_execution(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        expected_args_hash: str,
+    ) -> ApprovalClaimResult:
+        from datetime import UTC
+
+        outcome = await self._repo.claim_approval_for_execution(
+            owner_id=owner_id,
+            approval_id=approval_id,
+            expected_args_hash=expected_args_hash,
+            now=datetime.now(UTC),
+        )
+        if outcome is None:
+            raise LookupError("Approval Request not found.")
+        return ApprovalClaimResult(
+            approval=_to_approval_item(outcome.approval),
+            should_execute=outcome.should_execute,
+            reason=outcome.reason,
+        )
+
+    async def mark_executed(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        result: dict[str, Any],
+    ) -> PendingApprovalItem | None:
+        from datetime import UTC
+
+        rec = await self._repo.mark_approval_executed(
+            owner_id=owner_id,
+            approval_id=approval_id,
+            result=result,
+            now=datetime.now(UTC),
+        )
+        return _to_approval_item(rec) if rec is not None else None
+
+    async def mark_failed(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        error_detail: str,
+    ) -> PendingApprovalItem | None:
+        from datetime import UTC
+
+        rec = await self._repo.mark_approval_failed(
+            owner_id=owner_id,
+            approval_id=approval_id,
+            error_detail=error_detail,
+            now=datetime.now(UTC),
+        )
+        return _to_approval_item(rec) if rec is not None else None
+
+    async def mark_rejected(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        reason: str = "",
+    ) -> PendingApprovalItem | None:
+        from datetime import UTC
+
+        rec = await self._repo.mark_approval_rejected(
+            owner_id=owner_id,
+            approval_id=approval_id,
+            reason=reason,
+            now=datetime.now(UTC),
+        )
+        return _to_approval_item(rec) if rec is not None else None
+
+    async def mark_expired(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+    ) -> PendingApprovalItem | None:
+        from datetime import UTC
+
+        rec = await self._repo.mark_approval_expired(
+            owner_id=owner_id,
+            approval_id=approval_id,
+            now=datetime.now(UTC),
+        )
+        return _to_approval_item(rec) if rec is not None else None
+
+
 class InProcessChatAgentRunner:
     """`ChatAgentRunner` executing the separated `agent.workflows.graph.AssistantRuntime`."""
 
@@ -462,6 +860,36 @@ class InProcessChatAgentRunner:
                 data=dict(ev.data),
             )
 
+    async def resume_approval(
+        self,
+        *,
+        actor: ActorContext,
+        session_id: UUID,
+        approval_id: UUID,
+        decision: Literal["approve", "reject"],
+        reason: str = "",
+    ) -> dict[str, object]:
+        auth_mode: Literal["cookie", "dev_auto_login"] = actor.auth_mode
+        agent_actor = AgentActor(
+            user_id=actor.user_id,
+            email=actor.email,
+            auth_mode=auth_mode,
+            tenant_id=actor.tenant_id,
+        )
+        result = await self._runtime.invoke_resume_approval(
+            actor=agent_actor,
+            session_id=str(session_id),
+            approval_id=str(approval_id),
+            decision=decision,
+            reason=reason,
+        )
+        return {
+            "answer": result.answer,
+            "evidence": list(result.evidence),
+            "route_trace": list(result.route_trace),
+            "status": result.status,
+        }
+
 
 def build_inprocess_chat_runner(
     *,
@@ -470,6 +898,7 @@ def build_inprocess_chat_runner(
     email_facade: EmailFacade,
     jobs_facade: JobsFacade,
     cv_facade: CvFacade | None = None,
+    chat_repository: ChatRepository | None = None,
     async_engine: AsyncEngine | None = None,
     agent_settings: AgentSettings | None = None,
     checkpointer: Any = None,
@@ -499,6 +928,10 @@ def build_inprocess_chat_runner(
         web_search_port=HttpTavilyClient(settings=resolved_settings),
         cv_port=FacadeCvPort(cv_facade, owner_email=owner_email) if cv_facade is not None else None,
         cv_llm=chat_model,
+        email_write_port=FacadeEmailWritePort(email_facade, owner_email=owner_email),
+        approval_port=(
+            RepositoryApprovalPort(chat_repository) if chat_repository is not None else None
+        ),
         tracer=tracer,
         checkpointer=checkpointer,
     )

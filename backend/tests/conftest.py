@@ -24,8 +24,11 @@ from app.core.config import (
 from app.infrastructure.database.session import DatabaseHealthStatus
 from app.modules.email.domain import (
     GMAIL_READONLY_SCOPE,
+    GMAIL_WRITE_SCOPES,
     TRAYS,
     ConnectionStatus,
+    EmailActionAuditStatus,
+    EmailActionType,
     EmailSyncPhase,
     EmailSyncTriggerType,
     EmailTrayFilter,
@@ -33,15 +36,19 @@ from app.modules.email.domain import (
     TopicName,
     TrayName,
     compute_agreement_ratio,
+    compute_draft_version_token,
     estimate_triage_cost_usd,
 )
 from app.modules.email.errors import (
     EmailNotFoundError,
+    GmailDraftNotFoundError,
     GmailHistoryExpiredError,
     GmailInvalidGrantError,
     GmailOAuthScopeError,
+    GmailSendTimeoutError,
 )
 from app.modules.email.ports import (
+    EmailActionAuditRecord,
     EmailConnectionRecord,
     EmailStatsRecord,
     EmailSummaryRecord,
@@ -50,9 +57,14 @@ from app.modules.email.ports import (
     EmailTriageInput,
     EmailTriageResetRecord,
     EmailTriageStateRecord,
+    GmailDraftRecord,
     GmailHistoryPage,
+    GmailLabelRecord,
+    GmailMessageLabelsRecord,
     GmailMessageListPage,
     GmailProfile,
+    GmailSentMessageRecord,
+    GmailTrashedMessageRecord,
     OAuthExchangeResult,
     OAuthRefreshResult,
     OAuthTokenBundle,
@@ -791,6 +803,7 @@ class InMemoryEmailRepository:
         self.sync_runs: list[EmailSyncRunRecord] = []
         self.sync_run_ids: dict[UUID, list[UUID]] = {}
         self._sync_locks_held: set[UUID] = set()
+        self.action_audits: list[EmailActionAuditRecord] = []
 
     async def get_connection(self, *, owner_id: UUID) -> EmailConnectionRecord | None:
         return self.connections.get(owner_id)
@@ -1474,6 +1487,59 @@ class InMemoryEmailRepository:
             triage=triage_state,
         )
 
+    async def get_email_by_gmail_message_id(
+        self,
+        *,
+        owner_id: UUID,
+        gmail_message_id: str,
+    ) -> EmailSummaryRecord | None:
+        for item in self.emails.values():
+            if item.owner_id == owner_id and item.gmail_message_id == gmail_message_id:
+                return item
+        return None
+
+    async def record_action_audit(
+        self,
+        *,
+        owner_id: UUID,
+        action_type: EmailActionType,
+        status: EmailActionAuditStatus,
+        target_email_id: UUID | None = None,
+        gmail_message_id: str | None = None,
+        gmail_draft_id: str | None = None,
+        thread_id: str | None = None,
+        approval_id: UUID | None = None,
+        safe_summary: Mapping[str, object] | None = None,
+        trace_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> EmailActionAuditRecord:
+        entry = EmailActionAuditRecord(
+            id=uuid4(),
+            owner_id=owner_id,
+            action_type=action_type,
+            target_email_id=target_email_id,
+            gmail_message_id=gmail_message_id,
+            gmail_draft_id=gmail_draft_id,
+            thread_id=thread_id,
+            approval_id=approval_id,
+            status=status,
+            safe_summary=dict(safe_summary or {}),
+            trace_id=trace_id,
+            created_at=created_at or datetime.now(UTC),
+        )
+        self.action_audits.append(entry)
+        return entry
+
+    async def list_action_audits(
+        self,
+        *,
+        owner_id: UUID,
+        limit: int = 50,
+    ) -> list[EmailActionAuditRecord]:
+        rows = [item for item in self.action_audits if item.owner_id == owner_id]
+        rows.sort(key=lambda item: item.created_at, reverse=True)
+        return rows[: max(1, min(limit, 100))]
+
 
 class FakeEmailClassifier:
     """Deterministic fake at the EmailClassifier port for tests."""
@@ -1577,18 +1643,35 @@ class FakeGmailOAuthClient:
         code: str,
         code_verifier: str,
         redirect_uri: str,
+        allow_write_scopes: bool = False,
     ) -> OAuthExchangeResult:
         self.exchanged_codes.append((code, code_verifier, redirect_uri))
         self.exchange_counter += 1
-        if "gmail.modify" in self.granted_scope or GMAIL_READONLY_SCOPE not in self.granted_scope:
-            raise GmailOAuthScopeError("Gmail OAuth token must remain strictly read-only.")
+        if "https://mail.google.com/" in self.granted_scope:
+            raise GmailOAuthScopeError("Full Gmail scope is forbidden.")
+        if allow_write_scopes:
+            effective_scope = (
+                self.granted_scope
+                if self.granted_scope != GMAIL_READONLY_SCOPE
+                else " ".join(GMAIL_WRITE_SCOPES)
+            )
+            if "gmail.compose" not in effective_scope or "gmail.modify" not in effective_scope:
+                raise GmailOAuthScopeError("Gmail write upgrade requires compose & modify scopes.")
+        else:
+            effective_scope = self.granted_scope
+            if (
+                "gmail.modify" in effective_scope
+                or "gmail.compose" in effective_scope
+                or GMAIL_READONLY_SCOPE not in effective_scope
+            ):
+                raise GmailOAuthScopeError("Gmail OAuth token must remain strictly read-only.")
         return OAuthExchangeResult(
             tokens=OAuthTokenBundle(
                 access_token=f"ya29.fake-access-{self.exchange_counter}",
                 refresh_token=f"1//fake-refresh-{self.exchange_counter}",
                 expires_at_iso=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
                 token_type="Bearer",
-                scope=self.granted_scope,
+                scope=effective_scope,
             ),
             gmail_address=self.gmail_address,
         )
@@ -1612,7 +1695,7 @@ class FakeGmailOAuthClient:
 
 
 class FakeGmailClient:
-    """Deterministic fake at the GmailClient port for API and E2E sync tests."""
+    """Deterministic stateful fake at the `GmailClient` port for read, write & HITL tests."""
 
     def __init__(self) -> None:
         self.profile = GmailProfile(email_address="owner.inbox@gmail.com", history_id="100")
@@ -1623,6 +1706,21 @@ class FakeGmailClient:
         self.expire_history_404: bool = False
         self.messages: dict[str, dict[str, object]] = {}
         self.sent_thread_ids: set[str] = set()
+        self.drafts: dict[str, GmailDraftRecord] = {}
+        self.sent_messages: list[GmailSentMessageRecord] = []
+        self.sent_by_idempotency_key: dict[str, GmailSentMessageRecord] = {}
+        self.labels: dict[str, GmailLabelRecord] = {
+            "INBOX": GmailLabelRecord(id="INBOX", name="INBOX", label_type="system"),
+            "SENT": GmailLabelRecord(id="SENT", name="SENT", label_type="system"),
+            "TRASH": GmailLabelRecord(id="TRASH", name="TRASH", label_type="system"),
+        }
+        self.message_labels: dict[str, set[str]] = {}
+        self.trashed_message_ids: list[str] = []
+        self.fail_next_send_timeout_after_delivery: bool = False
+        self.fail_next_send_timeout_before_delivery: bool = False
+        self._draft_counter = 0
+        self._sent_counter = 0
+        self._label_counter = 0
 
     async def get_profile(self, *, access_token: str) -> GmailProfile:
         _ = access_token
@@ -1637,6 +1735,12 @@ class FakeGmailClient:
         page_token: str | None = None,
     ) -> GmailMessageListPage:
         _ = (access_token, page_token)
+        if query.strip() == "in:sent":
+            sent_ids = [item.gmail_message_id for item in reversed(self.sent_messages)]
+            return GmailMessageListPage(
+                message_ids=tuple(sent_ids[:max_results]),
+                next_page_token=None,
+            )
         source = (
             self.older_message_ids
             if query.startswith("in:inbox before:")
@@ -1649,6 +1753,16 @@ class FakeGmailClient:
 
     async def get_message(self, *, access_token: str, message_id: str) -> dict[str, object]:
         _ = access_token
+        if message_id in self.messages:
+            return self.messages[message_id]
+        for sent in self.sent_messages:
+            if sent.gmail_message_id == message_id:
+                return {
+                    "id": sent.gmail_message_id,
+                    "threadId": sent.thread_id,
+                    "labelIds": list(sent.label_ids),
+                    "payload": {"headers": []},
+                }
         return self.messages[message_id]
 
     async def list_sent_thread_ids(
@@ -1678,6 +1792,240 @@ class FakeGmailClient:
             added_message_ids=tuple(self.new_history_message_ids),
             latest_history_id=self.new_history_id,
             next_page_token=None,
+        )
+
+    async def create_draft(
+        self,
+        *,
+        access_token: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> GmailDraftRecord:
+        del access_token
+        self._draft_counter += 1
+        draft_id = f"draft-{self._draft_counter}"
+        msg_id = f"draft-msg-{self._draft_counter}-v1"
+        to_t = tuple(to_emails)
+        cc_t = tuple(cc_emails)
+        bcc_t = tuple(bcc_emails)
+        version_token = compute_draft_version_token(
+            draft_id=draft_id,
+            message_id=msg_id,
+            thread_id=thread_id,
+            to_emails=to_t,
+            cc_emails=cc_t,
+            bcc_emails=bcc_t,
+            subject=subject,
+            body_text=body_text,
+        )
+        rec = GmailDraftRecord(
+            draft_id=draft_id,
+            message_id=msg_id,
+            thread_id=thread_id,
+            to_emails=to_t,
+            cc_emails=cc_t,
+            bcc_emails=bcc_t,
+            subject=subject,
+            body_text=body_text,
+            version_token=version_token,
+            updated_at=datetime.now(UTC),
+        )
+        self.drafts[draft_id] = rec
+        return rec
+
+    async def update_draft(
+        self,
+        *,
+        access_token: str,
+        draft_id: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> GmailDraftRecord:
+        del access_token
+        existing = self.drafts.get(draft_id)
+        if existing is None:
+            raise GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found.")
+        self._draft_counter += 1
+        msg_id = f"draft-msg-{draft_id}-v{self._draft_counter}"
+        to_t = tuple(to_emails)
+        cc_t = tuple(cc_emails)
+        bcc_t = tuple(bcc_emails)
+        resolved_thread = thread_id if thread_id is not None else existing.thread_id
+        version_token = compute_draft_version_token(
+            draft_id=draft_id,
+            message_id=msg_id,
+            thread_id=resolved_thread,
+            to_emails=to_t,
+            cc_emails=cc_t,
+            bcc_emails=bcc_t,
+            subject=subject,
+            body_text=body_text,
+        )
+        updated = GmailDraftRecord(
+            draft_id=draft_id,
+            message_id=msg_id,
+            thread_id=resolved_thread,
+            to_emails=to_t,
+            cc_emails=cc_t,
+            bcc_emails=bcc_t,
+            subject=subject,
+            body_text=body_text,
+            version_token=version_token,
+            updated_at=datetime.now(UTC),
+        )
+        self.drafts[draft_id] = updated
+        return updated
+
+    async def get_draft(self, *, access_token: str, draft_id: str) -> GmailDraftRecord:
+        del access_token
+        existing = self.drafts.get(draft_id)
+        if existing is None:
+            raise GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found.")
+        return existing
+
+    async def list_drafts(
+        self, *, access_token: str, max_results: int = 20
+    ) -> list[GmailDraftRecord]:
+        del access_token
+        return list(self.drafts.values())[:max_results]
+
+    async def send_draft(
+        self,
+        *,
+        access_token: str,
+        draft_id: str,
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord:
+        del access_token
+        existing = self.drafts.get(draft_id)
+        if existing is None:
+            raise GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found.")
+        if self.fail_next_send_timeout_before_delivery:
+            self.fail_next_send_timeout_before_delivery = False
+            raise GmailSendTimeoutError("Simulated timeout before Gmail accepted send.")
+        self._sent_counter += 1
+        sent = GmailSentMessageRecord(
+            gmail_message_id=f"sent-{self._sent_counter}",
+            thread_id=existing.thread_id or f"thread-sent-{self._sent_counter}",
+            label_ids=("SENT",),
+            reconciled=False,
+        )
+        del self.drafts[draft_id]
+        self.sent_messages.append(sent)
+        self.sent_by_idempotency_key[idempotency_key] = sent
+        self.sent_thread_ids.add(sent.thread_id)
+        if self.fail_next_send_timeout_after_delivery:
+            self.fail_next_send_timeout_after_delivery = False
+            raise GmailSendTimeoutError("Simulated timeout after Gmail accepted draft send.")
+        return sent
+
+    async def send_message(
+        self,
+        *,
+        access_token: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord:
+        del access_token, to_emails, subject, body_text, cc_emails, bcc_emails
+        if self.fail_next_send_timeout_before_delivery:
+            self.fail_next_send_timeout_before_delivery = False
+            raise GmailSendTimeoutError("Simulated timeout before Gmail accepted message.")
+        self._sent_counter += 1
+        sent = GmailSentMessageRecord(
+            gmail_message_id=f"sent-{self._sent_counter}",
+            thread_id=thread_id or f"thread-sent-{self._sent_counter}",
+            label_ids=("SENT",),
+            reconciled=False,
+        )
+        self.sent_messages.append(sent)
+        self.sent_by_idempotency_key[idempotency_key] = sent
+        self.sent_thread_ids.add(sent.thread_id)
+        if self.fail_next_send_timeout_after_delivery:
+            self.fail_next_send_timeout_after_delivery = False
+            raise GmailSendTimeoutError("Simulated timeout after Gmail accepted message send.")
+        return sent
+
+    async def find_sent_message_by_marker(
+        self,
+        *,
+        access_token: str,
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord | None:
+        del access_token
+        found = self.sent_by_idempotency_key.get(idempotency_key)
+        if found is None:
+            return None
+        return replace(found, reconciled=True)
+
+    async def list_labels(self, *, access_token: str) -> list[GmailLabelRecord]:
+        del access_token
+        return list(self.labels.values())
+
+    async def create_label(self, *, access_token: str, name: str) -> GmailLabelRecord:
+        del access_token
+        self._label_counter += 1
+        rec = GmailLabelRecord(
+            id=f"Label_{self._label_counter}",
+            name=name.strip(),
+            label_type="user",
+        )
+        self.labels[rec.id] = rec
+        return rec
+
+    async def modify_message_labels(
+        self,
+        *,
+        access_token: str,
+        gmail_message_id: str,
+        add_label_ids: Sequence[str] = (),
+        remove_label_ids: Sequence[str] = (),
+    ) -> GmailMessageLabelsRecord:
+        del access_token
+        current = self.message_labels.setdefault(gmail_message_id, {"INBOX"})
+        for lid in add_label_ids:
+            if lid:
+                current.add(lid)
+        for lid in remove_label_ids:
+            current.discard(lid)
+        msg_obj = self.messages.get(gmail_message_id, {})
+        thread_id = str(msg_obj.get("threadId")) if msg_obj.get("threadId") else None
+        return GmailMessageLabelsRecord(
+            gmail_message_id=gmail_message_id,
+            thread_id=thread_id,
+            label_ids=tuple(sorted(current)),
+        )
+
+    async def trash_message(
+        self,
+        *,
+        access_token: str,
+        gmail_message_id: str,
+    ) -> GmailTrashedMessageRecord:
+        del access_token
+        current = self.message_labels.setdefault(gmail_message_id, {"INBOX"})
+        current.discard("INBOX")
+        current.add("TRASH")
+        if gmail_message_id not in self.trashed_message_ids:
+            self.trashed_message_ids.append(gmail_message_id)
+        msg_obj = self.messages.get(gmail_message_id, {})
+        thread_id = str(msg_obj.get("threadId")) if msg_obj.get("threadId") else None
+        return GmailTrashedMessageRecord(
+            gmail_message_id=gmail_message_id,
+            thread_id=thread_id,
+            label_ids=tuple(sorted(current)),
         )
 
 

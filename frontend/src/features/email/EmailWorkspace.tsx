@@ -119,6 +119,7 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
     errorMessage: connectionError,
     reload,
     connectGmail,
+    upgradeGmailWrite,
     disconnect,
   } = useEmailConnection();
 
@@ -305,6 +306,21 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
               >
                 {badge.label}
               </span>
+              {isConnected && (
+                <span
+                  data-testid="gmail-scope-badge"
+                  className="font-mono-tech text-[11px] px-2 py-0.5 rounded border"
+                  style={{
+                    backgroundColor: connection?.can_write
+                      ? "var(--accent-soft)"
+                      : "var(--bg-surface)",
+                    borderColor: "var(--border-hairline)",
+                    color: connection?.can_write ? "var(--accent)" : "var(--ink-muted)",
+                  }}
+                >
+                  {connection?.can_write ? "Write enabled" : "Read-only"}
+                </span>
+              )}
             </div>
             <p className="font-mono-tech text-[13px] mt-1" style={{ color: "var(--ink-muted)" }}>
               {connection?.gmail_address
@@ -470,6 +486,41 @@ export function EmailWorkspace({ errorMessage = null }: EmailWorkspaceProps) {
               >
                 <RefreshCw size={14} aria-hidden="true" />
                 <span>{isSubmitting ? "Redirecting..." : "Reconnect Gmail"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {isConnected && connection?.can_write === false && (
+          <div className="px-6 pt-4">
+            <div
+              role="status"
+              data-testid="gmail-readonly-upgrade-banner"
+              className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-md border text-[13px] leading-snug"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              <div>
+                <p className="font-medium m-0">
+                  Gmail đang ở chế độ chỉ đọc (<code>gmail.readonly</code>)
+                </p>
+                <p className="m-0 mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                  {connection.write_scope_notice ??
+                    "Cần nâng cấp OAuth (gmail.compose, gmail.modify) để Assistant tạo Draft, gắn nhãn, gửi hoặc chuyển thư vào Thùng rác."}
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="upgrade-gmail-write-btn"
+                onClick={() => void upgradeGmailWrite()}
+                disabled={isSubmitting || !oauthConfigured}
+                className="ob-btn ob-btn-primary min-h-[34px] px-3 text-[12px]"
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                <span>{isSubmitting ? "Redirecting..." : "Upgrade Gmail Permissions"}</span>
               </button>
             </div>
           </div>

@@ -12,7 +12,9 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
+import { ApprovalRequestCard } from "./ApprovalRequestCard";
 import { CvStudioPanel } from "./CvStudioPanel";
+import { DraftPreviewCard } from "./DraftPreviewCard";
 import type { EvidenceReference } from "./types";
 import { useAssistantChat } from "./useAssistantChat";
 import { useCvStudio } from "./useCvStudio";
@@ -98,6 +100,10 @@ export function AssistantWorkspace({
     sessions,
     activeSessionId,
     messages,
+    approvals,
+    decidingApprovalId,
+    gmailConnection,
+    upgradingGmailWrite,
     selectedEvidence,
     isLoadingSessions,
     isLoadingDetail,
@@ -108,6 +114,8 @@ export function AssistantWorkspace({
     selectSession,
     removeSession,
     sendMessage,
+    decideApproval,
+    upgradeGmailWrite,
     inspectMessageEvidence,
   } = useAssistantChat();
 
@@ -216,6 +224,37 @@ export function AssistantWorkspace({
               <span>CV Studio</span>
             </button>
           </div>
+
+          {viewMode === "chat" && gmailConnection?.status === "connected" && (
+            gmailConnection.can_write ? (
+              <span
+                data-testid="assistant-gmail-write-badge"
+                className="font-mono-tech text-[11px] px-2.5 py-1 rounded border"
+                style={{
+                  backgroundColor: "var(--accent-soft)",
+                  borderColor: "var(--border-hairline)",
+                  color: "var(--accent)",
+                }}
+              >
+                Gmail Write Enabled
+              </span>
+            ) : (
+              <button
+                type="button"
+                data-testid="assistant-upgrade-gmail-btn"
+                onClick={() => void upgradeGmailWrite()}
+                disabled={upgradingGmailWrite}
+                className="ob-btn text-[12px] px-3 py-1.5 rounded border cursor-pointer disabled:opacity-60"
+                style={{
+                  backgroundColor: "var(--bg-elevated)",
+                  borderColor: "var(--accent)",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                {upgradingGmailWrite ? "Upgrading Gmail..." : "Upgrade Gmail OAuth"}
+              </button>
+            )
+          )}
 
           {viewMode === "chat" && (
             <button
@@ -430,6 +469,19 @@ export function AssistantWorkspace({
                       </div>
 
                       {!isUser &&
+                        msg.metadata.draft_previews &&
+                        msg.metadata.draft_previews.length > 0 && (
+                          <div className="space-y-2.5">
+                            {msg.metadata.draft_previews.map((prevItem, idx) => (
+                              <DraftPreviewCard
+                                key={`${prevItem.draft_id}-${prevItem.base_version}-${idx}`}
+                                preview={prevItem}
+                              />
+                            ))}
+                          </div>
+                        )}
+
+                      {!isUser &&
                         (msg.metadata.tool_calls.length > 0 ||
                           msg.metadata.missing_info.length > 0) && (
                           <div className="mt-2.5 pt-2 border-t flex flex-wrap gap-1.5" style={{ borderColor: "var(--border-hairline)" }}>
@@ -499,7 +551,32 @@ export function AssistantWorkspace({
                         {streamingState.answer}
                       </div>
                     )}
+                    {streamingState.draftPreviews.length > 0 && (
+                      <div className="space-y-2.5">
+                        {streamingState.draftPreviews.map((prevItem, idx) => (
+                          <DraftPreviewCard
+                            key={`stream-${prevItem.draft_id}-${prevItem.base_version}-${idx}`}
+                            preview={prevItem}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </article>
+                )}
+
+                {approvals.length > 0 && (
+                  <div className="space-y-2.5" data-testid="assistant-approvals-list">
+                    {approvals.map((approval) => (
+                      <ApprovalRequestCard
+                        key={approval.id}
+                        approval={approval}
+                        submitting={decidingApprovalId === approval.id}
+                        onDecide={(id, decision, expectedHash) => {
+                          void decideApproval(id, decision, expectedHash);
+                        }}
+                      />
+                    ))}
+                  </div>
                 )}
               </div>
             )}

@@ -20,7 +20,11 @@ from app.modules.email.domain import (
     TrayName,
 )
 from app.modules.email.schemas import (
+    ApplyGmailDraftRequest,
+    CreateGmailDraftRequest,
     DisconnectGmailRequest,
+    EmailActionAuditItemResponse,
+    EmailActionAuditListResponse,
     EmailConnectionResponse,
     EmailDetailResponse,
     EmailFeedbackRequest,
@@ -33,8 +37,10 @@ from app.modules.email.schemas import (
     EmailSyncTriggerRequest,
     EmailTriageResetResponse,
     EmailTriageStateResponse,
+    GmailDraftResponse,
     LatestEmailSyncRunEnvelope,
     MarkTrayHandledResponse,
+    OAuthStartRequest,
     OAuthStartResponse,
 )
 from app.modules.email.service import EmailService
@@ -58,9 +64,38 @@ async def start_gmail_oauth(
     actor: Annotated[ActorContext, Depends(get_verified_actor)],
     service: Annotated[EmailService, Depends(get_email_service)],
     settings: Annotated[Settings, Depends(get_settings)],
+    payload: Annotated[OAuthStartRequest | None, Body()] = None,
 ) -> OAuthStartResponse:
-    """Start read-only Gmail OAuth 2.0 flow with PKCE and encrypted HttpOnly CSRF cookie."""
-    authorize_url, cookie_value = await service.start_oauth(actor=actor)
+    """Start Gmail OAuth 2.0 flow (`readonly` default, or `write` upgrade) with PKCE."""
+    scope_mode = payload.scope_mode if payload is not None else "readonly"
+    authorize_url, cookie_value = await service.start_oauth(
+        actor=actor,
+        scope_mode=scope_mode,
+    )
+    response.set_cookie(
+        key=OAUTH_COOKIE_NAME,
+        value=cookie_value,
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=settings.effective_cookie_secure,
+        path="/",
+    )
+    return OAuthStartResponse(authorize_url=authorize_url)
+
+
+@router.post("/oauth/upgrade", response_model=OAuthStartResponse)
+async def upgrade_gmail_oauth(
+    response: Response,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> OAuthStartResponse:
+    """Start Wave 2 Gmail OAuth upgrade requesting `gmail.compose` and `gmail.modify`."""
+    authorize_url, cookie_value = await service.start_oauth(
+        actor=actor,
+        scope_mode="write",
+    )
     response.set_cookie(
         key=OAUTH_COOKIE_NAME,
         value=cookie_value,
@@ -276,3 +311,68 @@ async def get_email_stats(
     """Return per-Tray counts, agreement %, estimated spend, and drainer status."""
     stats = await service.get_stats(actor=actor)
     return EmailStatsResponse.from_record(stats)
+
+
+@router.post("/drafts", response_model=GmailDraftResponse, status_code=status.HTTP_201_CREATED)
+async def create_gmail_draft(
+    payload: CreateGmailDraftRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> GmailDraftResponse:
+    """Create a Gmail Draft when write OAuth permissions (`gmail.compose`) are active."""
+    draft = await service.create_draft(
+        actor=actor,
+        to_emails=payload.to_emails,
+        cc_emails=payload.cc_emails,
+        bcc_emails=payload.bcc_emails,
+        subject=payload.subject,
+        body_text=payload.body_text,
+        thread_id=payload.thread_id,
+    )
+    return GmailDraftResponse.from_record(draft)
+
+
+@router.get("/drafts/{draft_id}", response_model=GmailDraftResponse)
+async def get_gmail_draft(
+    draft_id: str,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> GmailDraftResponse:
+    """Fetch a live Gmail Draft with its optimistic `version_token`."""
+    draft = await service.get_draft(actor=actor, draft_id=draft_id)
+    return GmailDraftResponse.from_record(draft)
+
+
+@router.post("/drafts/{draft_id}/apply", response_model=GmailDraftResponse)
+async def apply_gmail_draft_update(
+    draft_id: str,
+    payload: ApplyGmailDraftRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+) -> GmailDraftResponse:
+    """Apply a previewed edit to the existing Gmail Draft if `expected_version` matches."""
+    updated = await service.apply_draft_update(
+        actor=actor,
+        draft_id=draft_id,
+        expected_version=payload.expected_version,
+        to_emails=payload.to_emails,
+        cc_emails=payload.cc_emails,
+        bcc_emails=payload.bcc_emails,
+        subject=payload.subject,
+        body_text=payload.body_text,
+        thread_id=payload.thread_id,
+    )
+    return GmailDraftResponse.from_record(updated)
+
+
+@router.get("/actions/audit", response_model=EmailActionAuditListResponse)
+async def list_email_action_audits(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[EmailService, Depends(get_email_service)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> EmailActionAuditListResponse:
+    """List recent safe Wave 2 Gmail write action audit entries for the Owner."""
+    rows = await service.list_action_audits(actor=actor, limit=limit)
+    return EmailActionAuditListResponse(
+        audits=[EmailActionAuditItemResponse.from_record(item) for item in rows]
+    )

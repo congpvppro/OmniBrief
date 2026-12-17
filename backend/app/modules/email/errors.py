@@ -158,3 +158,48 @@ class ClassifierOutputError(ClassifierError):
     title = "Email classifier returned invalid output"
     code = "EMAIL_CLASSIFIER_OUTPUT_ERROR"
     problem_type = "https://omnibrief.local/problems/email-classifier-output-error"
+
+
+class GmailWriteScopeRequiredError(AppError):
+    """Raised when a Gmail write operation is attempted on a `gmail.readonly` connection."""
+
+    status_code = status.HTTP_403_FORBIDDEN
+    title = "Gmail write permissions required"
+    code = "GMAIL_WRITE_SCOPE_REQUIRED"
+    problem_type = "https://omnibrief.local/problems/gmail-write-scope-required"
+
+
+class GmailDraftNotFoundError(AppError):
+    """Raised when a Gmail Draft cannot be located in the Owner's Gmail mailbox."""
+
+    status_code = status.HTTP_404_NOT_FOUND
+    title = "Gmail draft not found"
+    code = "GMAIL_DRAFT_NOT_FOUND"
+    problem_type = "https://omnibrief.local/problems/gmail-draft-not-found"
+
+
+class GmailDraftVersionConflictError(AppError):
+    """Raised when a Gmail Draft changed upstream before applying an edit or sending."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Gmail draft version conflict"
+    code = "GMAIL_DRAFT_VERSION_CONFLICT"
+    problem_type = "https://omnibrief.local/problems/gmail-draft-version-conflict"
+
+
+class GmailSendTimeoutError(AppError):
+    """Internal/domain signal raised when sending a Gmail message times out in transit."""
+
+    status_code = status.HTTP_504_GATEWAY_TIMEOUT
+    title = "Gmail send timed out"
+    code = "GMAIL_SEND_TIMEOUT"
+    problem_type = "https://omnibrief.local/problems/gmail-send-timeout"
+
+
+class GmailPermanentDeleteForbiddenError(AppError):
+    """Raised if permanent Gmail deletion (`messages.delete`) is ever requested (`SAFE-01`)."""
+
+    status_code = status.HTTP_403_FORBIDDEN
+    title = "Permanent Gmail deletion is forbidden"
+    code = "GMAIL_PERMANENT_DELETE_FORBIDDEN"
+    problem_type = "https://omnibrief.local/problems/gmail-permanent-delete-forbidden"

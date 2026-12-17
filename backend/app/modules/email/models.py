@@ -212,3 +212,42 @@ class EmailTriageStateModel(Base):
     run_input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class EmailActionAuditLogModel(Base):
+    """Audit log for Gmail Wave 2 write actions (draft, label/archive, send, trash)."""
+
+    __tablename__ = "email_action_audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "action_type IN ('draft_create', 'draft_update', 'label_or_archive', "
+            "'send_email', 'trash_email')",
+            name="ck_email_action_audit_action_type",
+        ),
+        CheckConstraint(
+            "status IN ('succeeded', 'failed', 'reconciled', 'rejected', 'conflict')",
+            name="ck_email_action_audit_status",
+        ),
+        Index(
+            "ix_email_action_audit_owner_created",
+            "owner_id",
+            desc("created_at"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    action_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_email_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    gmail_message_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gmail_draft_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    thread_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approval_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    safe_summary_json: Mapped[dict[str, object]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+    )
+    trace_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
