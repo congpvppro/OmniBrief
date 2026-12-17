@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC
 
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agent.contracts.actor import AgentActor
 from agent.contracts.rag import compute_content_hash
@@ -201,6 +202,39 @@ def build_email_read_tools(
 # ----------------------------------------------------------------------
 
 
+_SAFE_GMAIL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_tool_header_str(value: str, *, field_name: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{field_name} must not contain CR or LF characters.")
+    return value
+
+
+def _validate_tool_recipients(emails: list[str] | None, *, field_name: str) -> list[str] | None:
+    if emails is None:
+        return None
+    for raw in emails:
+        item = raw.strip()
+        if not item:
+            continue
+        _validate_tool_header_str(item, field_name=field_name)
+        if "@" not in item or any(ch.isspace() for ch in item) or len(item) > 254:
+            raise ValueError(f"Invalid email address in {field_name}.")
+    return emails
+
+
+def _validate_tool_gmail_id(value: str | None, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if ".." in cleaned or not _SAFE_GMAIL_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid {field_name} format.")
+    return cleaned
+
+
 class CreateOrUpdateEmailDraftInput(BaseModel):
     """Input schema for creating a Gmail Draft or previewing/applying a draft update."""
 
@@ -211,10 +245,8 @@ class CreateOrUpdateEmailDraftInput(BaseModel):
         max_length=20,
         description="Recipient email addresses (required when creating a new draft).",
     )
-    cc_emails: list[str] = Field(default_factory=list, max_length=20, description="CC recipients.")
-    bcc_emails: list[str] = Field(
-        default_factory=list, max_length=20, description="BCC recipients."
-    )
+    cc_emails: list[str] | None = Field(default=None, max_length=20, description="CC recipients.")
+    bcc_emails: list[str] | None = Field(default=None, max_length=20, description="BCC recipients.")
     subject: str = Field(default="", max_length=300, description="Email subject line.")
     body_text: str = Field(
         min_length=1,
@@ -243,6 +275,21 @@ class CreateOrUpdateEmailDraftInput(BaseModel):
             "`draft_id`; True applies immediately only when `expected_version` is supplied."
         ),
     )
+
+    @field_validator("to_emails", "cc_emails", "bcc_emails")
+    @classmethod
+    def _check_draft_recipients(cls, value: list[str] | None, info: object) -> list[str] | None:
+        return _validate_tool_recipients(value, field_name=str(getattr(info, "field_name", "to")))
+
+    @field_validator("subject")
+    @classmethod
+    def _check_draft_subject(cls, value: str) -> str:
+        return _validate_tool_header_str(value, field_name="subject")
+
+    @field_validator("thread_id", "draft_id")
+    @classmethod
+    def _check_draft_ids(cls, value: str | None, info: object) -> str | None:
+        return _validate_tool_gmail_id(value, field_name=str(getattr(info, "field_name", "id")))
 
     @model_validator(mode="after")
     def _validate_target(self) -> CreateOrUpdateEmailDraftInput:
@@ -311,6 +358,22 @@ class SendEmailInput(BaseModel):
         max_length=10,
         description="Optional descriptive attachment names displayed in Approval Request.",
     )
+
+    @field_validator("to_emails", "cc_emails", "bcc_emails")
+    @classmethod
+    def _check_send_recipients(cls, value: list[str], info: object) -> list[str]:
+        res = _validate_tool_recipients(value, field_name=str(getattr(info, "field_name", "to")))
+        return res or []
+
+    @field_validator("subject")
+    @classmethod
+    def _check_send_subject(cls, value: str) -> str:
+        return _validate_tool_header_str(value, field_name="subject")
+
+    @field_validator("thread_id", "draft_id")
+    @classmethod
+    def _check_send_ids(cls, value: str | None, info: object) -> str | None:
+        return _validate_tool_gmail_id(value, field_name=str(getattr(info, "field_name", "id")))
 
     @model_validator(mode="after")
     def _validate_send_target(self) -> SendEmailInput:
@@ -554,8 +617,13 @@ def build_email_write_tools(
                 return json.dumps(payload, ensure_ascii=False)
             except Exception as exc:
                 span.set_error(type(exc).__name__)
-                detail = getattr(exc, "detail", None) or str(exc) or "Draft operation failed."
-                return error_tool_json(str(detail))
+                raw_detail = getattr(exc, "detail", None)
+                detail = (
+                    raw_detail
+                    if isinstance(raw_detail, str) and raw_detail.strip()
+                    else "Draft operation failed."
+                )
+                return error_tool_json(detail)
 
     async def _label_or_archive_email(
         email_id_or_gmail_id: str,

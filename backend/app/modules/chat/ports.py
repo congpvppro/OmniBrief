@@ -77,6 +77,10 @@ class ChatRepository(Protocol):
         self, *, owner_id: UUID, approval_id: UUID
     ) -> PendingApprovalRecord | None: ...
 
+    async def get_approval_by_idempotency_key(
+        self, *, owner_id: UUID, idempotency_key: str
+    ) -> PendingApprovalRecord | None: ...
+
     async def list_approvals(
         self,
         *,

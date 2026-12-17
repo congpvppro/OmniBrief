@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.modules.email.domain import (
     TRAYS,
@@ -375,6 +376,39 @@ class EmailStatsResponse(BaseModel):
         )
 
 
+_SAFE_GMAIL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_no_crlf(value: str, *, field_name: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{field_name} must not contain CR or LF newline characters.")
+    return value
+
+
+def _validate_recipient_list(emails: list[str], *, field_name: str) -> list[str]:
+    cleaned: list[str] = []
+    for raw in emails:
+        item = raw.strip()
+        if not item:
+            continue
+        _validate_no_crlf(item, field_name=field_name)
+        if "@" not in item or any(ch.isspace() for ch in item) or len(item) > 254:
+            raise ValueError(f"Invalid email address in {field_name}: `{item[:64]}`.")
+        cleaned.append(item)
+    return cleaned
+
+
+def _validate_optional_gmail_id(value: str | None, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if ".." in cleaned or not _SAFE_GMAIL_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid {field_name} format.")
+    return cleaned
+
+
 class CreateGmailDraftRequest(BaseModel):
     """Validated payload to create a Gmail Draft."""
 
@@ -387,6 +421,22 @@ class CreateGmailDraftRequest(BaseModel):
     body_text: str = Field(min_length=1, max_length=20000)
     thread_id: str | None = Field(default=None, max_length=128)
 
+    @field_validator("to_emails", "cc_emails", "bcc_emails")
+    @classmethod
+    def _check_recipients(cls, value: list[str], info: object) -> list[str]:
+        fname = getattr(info, "field_name", "recipients")
+        return _validate_recipient_list(value, field_name=str(fname))
+
+    @field_validator("subject")
+    @classmethod
+    def _check_subject(cls, value: str) -> str:
+        return _validate_no_crlf(value, field_name="subject")
+
+    @field_validator("thread_id")
+    @classmethod
+    def _check_thread_id(cls, value: str | None) -> str | None:
+        return _validate_optional_gmail_id(value, field_name="thread_id")
+
 
 class ApplyGmailDraftRequest(BaseModel):
     """Version-checked payload to update an existing Gmail Draft via Apply button."""
@@ -397,9 +447,25 @@ class ApplyGmailDraftRequest(BaseModel):
     to_emails: list[str] = Field(min_length=1, max_length=20)
     cc_emails: list[str] = Field(default_factory=list, max_length=20)
     bcc_emails: list[str] = Field(default_factory=list, max_length=20)
-    subject: str = Field(min_length=1, max_length=300)
+    subject: str = Field(default="", max_length=300)
     body_text: str = Field(min_length=1, max_length=20000)
     thread_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("to_emails", "cc_emails", "bcc_emails")
+    @classmethod
+    def _check_recipients(cls, value: list[str], info: object) -> list[str]:
+        fname = getattr(info, "field_name", "recipients")
+        return _validate_recipient_list(value, field_name=str(fname))
+
+    @field_validator("subject")
+    @classmethod
+    def _check_subject(cls, value: str) -> str:
+        return _validate_no_crlf(value, field_name="subject")
+
+    @field_validator("thread_id")
+    @classmethod
+    def _check_thread_id(cls, value: str | None) -> str | None:
+        return _validate_optional_gmail_id(value, field_name="thread_id")
 
 
 class GmailDraftResponse(BaseModel):

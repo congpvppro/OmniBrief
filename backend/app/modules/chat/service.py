@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ class ChatService:
         self._repo = repository
         self._runner = agent_runner
         self._config = config or ChatServiceConfig()
+        self._approval_locks: dict[UUID, asyncio.Lock] = {}
 
     async def list_sessions(
         self, *, actor: ActorContext, limit: int = 50, offset: int = 0
@@ -214,6 +216,25 @@ class ChatService:
         expected_args_hash: str | None = None,
     ) -> tuple[PendingApprovalRecord, ChatMessageRecord | None, bool]:
         """Process Owner approval or rejection with strict idempotency & expiry checks."""
+        lock = self._approval_locks.setdefault(approval_id, asyncio.Lock())
+        async with lock:
+            return await self._decide_approval_locked(
+                actor=actor,
+                approval_id=approval_id,
+                decision=decision,
+                reason=reason,
+                expected_args_hash=expected_args_hash,
+            )
+
+    async def _decide_approval_locked(
+        self,
+        *,
+        actor: ActorContext,
+        approval_id: UUID,
+        decision: Literal["approve", "reject"],
+        reason: str = "",
+        expected_args_hash: str | None = None,
+    ) -> tuple[PendingApprovalRecord, ChatMessageRecord | None, bool]:
         now = datetime.now(UTC)
         record = await self.get_approval(actor=actor, approval_id=approval_id)
 

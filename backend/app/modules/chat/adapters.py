@@ -740,6 +740,14 @@ class RepositoryApprovalPort(ApprovalPort):
         rec = await self._repo.get_approval(owner_id=owner_id, approval_id=approval_id)
         return _to_approval_item(rec) if rec is not None else None
 
+    async def get_approval_by_idempotency_key(
+        self, *, owner_id: UUID, idempotency_key: str
+    ) -> PendingApprovalItem | None:
+        rec = await self._repo.get_approval_by_idempotency_key(
+            owner_id=owner_id, idempotency_key=idempotency_key
+        )
+        return _to_approval_item(rec) if rec is not None else None
+
     async def claim_for_execution(
         self,
         *,
