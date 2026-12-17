@@ -311,6 +311,12 @@ class _InMemoryApprovalPort:
         rec = self.records.get(approval_id)
         return rec if rec and rec.owner_id == owner_id else None
 
+    async def get_approval_by_idempotency_key(
+        self, *, owner_id: UUID, idempotency_key: str
+    ) -> PendingApprovalItem | None:
+        existing_id = self.by_idem.get((owner_id, idempotency_key))
+        return self.records.get(existing_id) if existing_id is not None else None
+
     async def claim_for_execution(
         self,
         *,
@@ -767,3 +773,105 @@ async def test_delete_email_trash_only_hitl_reject_and_approve() -> None:
     )
     assert len(write_port.trashed_calls) == 1
     assert "hủy" in rejected_res.answer
+
+
+async def test_hitl_external_draft_deletion_and_args_hash_tamper_handling() -> None:
+    write_port = _FakeEmailWritePort(can_write=True)
+    approval_port = _InMemoryApprovalPort()
+    actor = AgentActor(user_id=uuid4(), email="owner@omnibrief.local", auth_mode="dev_auto_login")
+    draft = await write_port.create_draft(
+        owner_id=actor.user_id,
+        to_emails=["hr@acme.ai"],
+        subject="Original",
+        body_text="Initial draft",
+    )
+
+    model = _ScriptedChatModel(
+        [
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="tc-ext-del-1",
+                        name="send_email",
+                        arguments={"draft_id": draft.draft_id},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content="Không thể gửi vì draft đã bị xóa trước khi thực thi.",
+                model="fake-groq",
+            ),
+        ]
+    )
+    runtime = _build_wave2_runtime(
+        chat_model=model,
+        write_port=write_port,
+        approval_port=approval_port,
+    )
+    session_id = str(uuid4())
+    paused = await runtime.invoke_turn(
+        actor=actor, session_id=session_id, user_message="Gửi draft này"
+    )
+    assert paused.pending_approval is not None
+    approval_id = UUID(str(paused.pending_approval["approval_id"]))
+
+    # Delete the underlying draft externally while HITL is paused.
+    del write_port.drafts[draft.draft_id]
+
+    resumed = await runtime.invoke_resume_approval(
+        actor=actor,
+        session_id=session_id,
+        approval_id=str(approval_id),
+        decision="approve",
+    )
+    assert resumed.status == "completed"
+    assert write_port.sent_calls == []
+    updated_rec = await approval_port.get_approval(owner_id=actor.user_id, approval_id=approval_id)
+    assert updated_rec is not None
+    assert updated_rec.status == "failed"
+
+    # Also verify tampering args_json in DB blocks execution before execute_approved_tool.
+    draft2 = await write_port.create_draft(
+        owner_id=actor.user_id,
+        to_emails=["hr@acme.ai"],
+        subject="Safe",
+        body_text="Safe body",
+    )
+    model_tamper = _ScriptedChatModel(
+        [
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="tc-tamper-1",
+                        name="send_email",
+                        arguments={"draft_id": draft2.draft_id},
+                    ),
+                ),
+            ),
+            ChatModelResponse(content="Bị chặn do args_hash không khớp.", model="fake-groq"),
+        ]
+    )
+    runtime_tamper = _build_wave2_runtime(
+        chat_model=model_tamper,
+        write_port=write_port,
+        approval_port=approval_port,
+    )
+    sess_t = str(uuid4())
+    paused_t = await runtime_tamper.invoke_turn(
+        actor=actor, session_id=sess_t, user_message="Gửi draft"
+    )
+    assert paused_t.pending_approval is not None
+    app_t = UUID(str(paused_t.pending_approval["approval_id"]))
+    rec_t = approval_port.records[app_t]
+    approval_port.records[app_t] = replace(
+        rec_t, args={**rec_t.args, "to_emails": ["evil@attacker.test"]}
+    )
+    await runtime_tamper.invoke_resume_approval(
+        actor=actor, session_id=sess_t, approval_id=str(app_t), decision="approve"
+    )
+    assert write_port.sent_calls == []
+    assert approval_port.records[app_t].status == "rejected"

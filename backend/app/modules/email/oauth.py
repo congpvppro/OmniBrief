@@ -11,6 +11,8 @@ import httpx
 from app.core.config import GmailOAuthSettings
 from app.core.crypto import CredentialDecryptionError, SecretBox
 from app.modules.email.domain import (
+    GMAIL_COMPOSE_SCOPE,
+    GMAIL_MODIFY_SCOPE,
     OAUTH_STATE_TTL_SECONDS,
     GmailOAuthScopeMode,
     is_invalid_grant_error,
@@ -285,7 +287,8 @@ class HttpGmailOAuthClient:
         raw_scope = token_json.get("scope")
         scope_str = raw_scope if isinstance(raw_scope, str) else None
         if scope_str:
-            is_write_token = "gmail.compose" in scope_str or "gmail.modify" in scope_str
+            scope_tokens = {tok.strip() for tok in scope_str.split() if tok.strip()}
+            is_write_token = bool(scope_tokens & {GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE})
             try:
                 validated_scopes = validate_gmail_scopes(
                     scope_str,

@@ -179,16 +179,29 @@ def validate_gmail_scopes(
 ) -> list[str]:
     """Validate granted OAuth scopes for Phase 2 read-only or Phase 4 Wave 2 write mode."""
     if granted_scope_str is None or not granted_scope_str.strip():
-        return list(GMAIL_WRITE_SCOPES) if allow_write else [GMAIL_READONLY_SCOPE]
+        if allow_write:
+            raise ValueError(
+                "Gmail write OAuth response did not include required "
+                "gmail.compose and gmail.modify scopes."
+            )
+        return [GMAIL_READONLY_SCOPE]
 
     scopes = [scope.strip() for scope in granted_scope_str.split() if scope.strip()]
+    normalized_forbidden = {s.rstrip("/") for s in GMAIL_FORBIDDEN_SCOPES}
     for scope in scopes:
-        if scope in GMAIL_FORBIDDEN_SCOPES:
+        if scope.rstrip("/") in normalized_forbidden:
             raise ValueError(
                 "Full https://mail.google.com/ Gmail scope is forbidden "
                 "to prevent permanent delete."
             )
-        if not allow_write and scope in _DISALLOWED_GMAIL_WRITE_SCOPES:
+        if allow_write:
+            if scope not in GMAIL_WRITE_SCOPES:
+                if scope in _DISALLOWED_GMAIL_WRITE_SCOPES:
+                    raise ValueError(
+                        f"Disallowed excessive Gmail write scope `{scope}`; "
+                        "only gmail.compose and gmail.modify are permitted."
+                    )
+        elif scope in _DISALLOWED_GMAIL_WRITE_SCOPES:
             raise ValueError("Gmail OAuth token must remain strictly read-only in Phase 2.")
 
     if GMAIL_READONLY_SCOPE not in scopes:

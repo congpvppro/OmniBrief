@@ -59,6 +59,10 @@ _ALWAYS_PRIVATE_KEYS = frozenset(
         "args_json",
         "reason",
         "attachments",
+        "body_preview",
+        "draft_preview",
+        "draft_previews",
+        "pending_approval",
     }
 )
 _CONTEXTUAL_PRIVATE_KEYS = frozenset(

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import random
+import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import getaddresses
 from time import monotonic
+from urllib.parse import quote
 
 import httpx
 
@@ -115,6 +117,22 @@ def _parse_address_list(header_val: str) -> tuple[str, ...]:
     return tuple(addrs)
 
 
+_SAFE_GMAIL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _safe_gmail_path_id(value: str, *, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or ".." in cleaned or not _SAFE_GMAIL_ID_RE.match(cleaned):
+        raise GmailApiError(f"Invalid Gmail {field_name} format.")
+    return quote(cleaned, safe="")
+
+
+def _reject_header_newlines(value: str, *, field_name: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise GmailApiError(f"Header field `{field_name}` must not contain newline characters.")
+    return value
+
+
 def _build_raw_mime_message(
     *,
     to_emails: Sequence[str],
@@ -125,18 +143,33 @@ def _build_raw_mime_message(
     idempotency_key: str | None = None,
 ) -> str:
     msg = EmailMessage()
-    cleaned_to = [item.strip() for item in to_emails if item.strip()]
-    cleaned_cc = [item.strip() for item in cc_emails if item.strip()]
-    cleaned_bcc = [item.strip() for item in bcc_emails if item.strip()]
+    cleaned_to = [
+        _reject_header_newlines(item.strip(), field_name="To") for item in to_emails if item.strip()
+    ]
+    cleaned_cc = [
+        _reject_header_newlines(item.strip(), field_name="Cc") for item in cc_emails if item.strip()
+    ]
+    cleaned_bcc = [
+        _reject_header_newlines(item.strip(), field_name="Bcc")
+        for item in bcc_emails
+        if item.strip()
+    ]
+    for addr_group, label in ((cleaned_to, "To"), (cleaned_cc, "Cc"), (cleaned_bcc, "Bcc")):
+        for addr in addr_group:
+            if "@" not in addr or any(ch.isspace() for ch in addr):
+                raise GmailApiError(f"Invalid email address in `{label}` header.")
+    safe_subject = _reject_header_newlines(subject or "", field_name="Subject")
     if cleaned_to:
         msg["To"] = ", ".join(cleaned_to)
     if cleaned_cc:
         msg["Cc"] = ", ".join(cleaned_cc)
     if cleaned_bcc:
         msg["Bcc"] = ", ".join(cleaned_bcc)
-    msg["Subject"] = subject
+    msg["Subject"] = safe_subject
     if idempotency_key:
-        msg["X-OmniBrief-Idempotency-Key"] = idempotency_key
+        msg["X-OmniBrief-Idempotency-Key"] = _reject_header_newlines(
+            idempotency_key, field_name="X-OmniBrief-Idempotency-Key"
+        )
     msg.set_content(body_text or "", charset="utf-8")
     return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
@@ -406,9 +439,10 @@ class HttpGmailClient:
 
     async def get_message(self, *, access_token: str, message_id: str) -> dict[str, object]:
         """Call `users.messages.get` with `format=full` for MIME/header extraction."""
+        safe_id = _safe_gmail_path_id(message_id, field_name="message_id")
         return await self._get_json(
             access_token=access_token,
-            path=f"/users/me/messages/{message_id}",
+            path=f"/users/me/messages/{safe_id}",
             params={"format": "full"},
         )
 
@@ -558,6 +592,7 @@ class HttpGmailClient:
         cc_emails: Sequence[str] = (),
         bcc_emails: Sequence[str] = (),
     ) -> GmailDraftRecord:
+        safe_draft_id = _safe_gmail_path_id(draft_id, field_name="draft_id")
         raw_mime = _build_raw_mime_message(
             to_emails=to_emails,
             subject=subject,
@@ -571,7 +606,7 @@ class HttpGmailClient:
         await self._request_json(
             method="PUT",
             access_token=access_token,
-            path=f"/users/me/drafts/{draft_id}",
+            path=f"/users/me/drafts/{safe_draft_id}",
             json_body={"id": draft_id, "message": msg_body},
             not_found_exc=GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found."),
             allow_retry=False,
@@ -579,9 +614,10 @@ class HttpGmailClient:
         return await self.get_draft(access_token=access_token, draft_id=draft_id)
 
     async def get_draft(self, *, access_token: str, draft_id: str) -> GmailDraftRecord:
+        safe_draft_id = _safe_gmail_path_id(draft_id, field_name="draft_id")
         payload = await self._get_json(
             access_token=access_token,
-            path=f"/users/me/drafts/{draft_id}",
+            path=f"/users/me/drafts/{safe_draft_id}",
             params={"format": "full"},
             not_found_exc=GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found."),
         )
@@ -757,10 +793,11 @@ class HttpGmailClient:
         add_label_ids: Sequence[str] = (),
         remove_label_ids: Sequence[str] = (),
     ) -> GmailMessageLabelsRecord:
+        safe_msg_id = _safe_gmail_path_id(gmail_message_id, field_name="gmail_message_id")
         payload = await self._request_json(
             method="POST",
             access_token=access_token,
-            path=f"/users/me/messages/{gmail_message_id}/modify",
+            path=f"/users/me/messages/{safe_msg_id}/modify",
             json_body={
                 "addLabelIds": [str(item) for item in add_label_ids if str(item)],
                 "removeLabelIds": [str(item) for item in remove_label_ids if str(item)],
@@ -787,10 +824,11 @@ class HttpGmailClient:
         gmail_message_id: str,
     ) -> GmailTrashedMessageRecord:
         """Move Gmail message to Trash (`messages.trash`). Permanent delete is forbidden."""
+        safe_msg_id = _safe_gmail_path_id(gmail_message_id, field_name="gmail_message_id")
         payload = await self._request_json(
             method="POST",
             access_token=access_token,
-            path=f"/users/me/messages/{gmail_message_id}/trash",
+            path=f"/users/me/messages/{safe_msg_id}/trash",
             allow_retry=False,
         )
         raw_labels = payload.get("labelIds")

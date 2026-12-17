@@ -260,6 +260,18 @@ class SqlChatRepository:
             )
             return _to_approval_record(row) if row is not None else None
 
+    async def get_approval_by_idempotency_key(
+        self, *, owner_id: UUID, idempotency_key: str
+    ) -> PendingApprovalRecord | None:
+        async with self._session_factory() as db:
+            row = await db.scalar(
+                select(PendingApprovalModel).where(
+                    PendingApprovalModel.owner_id == owner_id,
+                    PendingApprovalModel.idempotency_key == idempotency_key,
+                )
+            )
+            return _to_approval_record(row) if row is not None else None
+
     async def list_approvals(
         self,
         *,
@@ -594,6 +606,14 @@ class InMemoryFallbackChatRepository:
     ) -> PendingApprovalRecord | None:
         rec = self.approvals.get(approval_id)
         return rec if rec is not None and rec.owner_id == owner_id else None
+
+    async def get_approval_by_idempotency_key(
+        self, *, owner_id: UUID, idempotency_key: str
+    ) -> PendingApprovalRecord | None:
+        existing_id = self._approvals_by_idem.get((owner_id, idempotency_key))
+        if existing_id is None:
+            return None
+        return self.approvals.get(existing_id)
 
     async def list_approvals(
         self,

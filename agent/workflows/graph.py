@@ -1298,117 +1298,133 @@ class AssistantRuntime:
                     }
 
                 # 2. Build idempotent preview & lock target_version BEFORE interrupt().
-                # Replay during Command(resume=...) reuses existing row if idempotency_key matches!
-                idem_key = hashlib.sha256(
-                    f"{actor.user_id}:{session_uuid}:{call_id}".encode()
-                ).hexdigest()
-                target_version: str | None = None
-                preview: dict[str, Any]
-                try:
-                    if tool_name == "send_email":
-                        draft_id_arg = normalized_args.get("draft_id")
-                        if isinstance(draft_id_arg, str) and draft_id_arg.strip():
-                            live_draft = await self._email_write_port.get_draft(
-                                owner_id=actor.user_id, draft_id=draft_id_arg.strip()
-                            )
-                            target_version = live_draft.version_token
-                            preview = {
-                                "action_label": "Send Gmail Draft",
-                                "draft_id": live_draft.draft_id,
-                                "draft_version": live_draft.version_token,
-                                "thread_id": live_draft.thread_id,
-                                "to_emails": list(live_draft.to_emails),
-                                "cc_emails": list(live_draft.cc_emails),
-                                "bcc_emails": list(live_draft.bcc_emails),
-                                "subject": live_draft.subject,
-                                "body_preview": live_draft.body_text[:1500],
-                                "attachments": list(normalized_args.get("attachments") or []),
-                            }
-                            normalized_args["to_emails"] = list(live_draft.to_emails)
-                            normalized_args["cc_emails"] = list(live_draft.cc_emails)
-                            normalized_args["bcc_emails"] = list(live_draft.bcc_emails)
-                            normalized_args["subject"] = live_draft.subject
-                            normalized_args["body_text"] = live_draft.body_text
-                            normalized_args["thread_id"] = live_draft.thread_id
-                        else:
-                            preview = {
-                                "action_label": "Send Email",
-                                "draft_id": None,
-                                "draft_version": None,
-                                "thread_id": normalized_args.get("thread_id"),
-                                "to_emails": list(normalized_args.get("to_emails") or []),
-                                "cc_emails": list(normalized_args.get("cc_emails") or []),
-                                "bcc_emails": list(normalized_args.get("bcc_emails") or []),
-                                "subject": str(normalized_args.get("subject") or ""),
-                                "body_preview": str(normalized_args.get("body_text") or "")[:1500],
-                                "attachments": list(normalized_args.get("attachments") or []),
-                            }
-                    else:
-                        target_id = str(normalized_args.get("email_id_or_gmail_id") or "")
-                        target_email = await self._email_write_port.get_email_for_action(
-                            owner_id=actor.user_id,
-                            email_id_or_gmail_id=target_id,
-                        )
-                        target_version = target_email.gmail_message_id
-                        normalized_args["email_id_or_gmail_id"] = str(target_email.id)
-                        preview = {
-                            "action_label": "Move Email to Gmail Trash (30-day recovery)",
-                            "email_id": str(target_email.id),
-                            "gmail_message_id": target_email.gmail_message_id,
-                            "thread_id": target_email.thread_id,
-                            "from_name": target_email.from_name,
-                            "from_email": target_email.from_email,
-                            "subject": target_email.subject,
-                            "received_at": target_email.received_at.astimezone(UTC).isoformat(),
-                            "reason": str(normalized_args.get("reason") or ""),
-                            "trash_only": True,
-                            "permanent_delete_forbidden": True,
-                        }
-                except Exception as exc:
-                    err_detail = getattr(exc, "detail", None) or str(exc) or "Target lookup failed."
-                    err_json = json.dumps(
-                        {"status": "error", "error_message": str(err_detail)},
-                        ensure_ascii=False,
-                    )
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "name": tool_name,
-                            "content": wrap_untrusted_tool_output(
-                                tool_name=tool_name, payload_json=err_json
-                            ),
-                        }
-                    )
-                    span.set_outputs({"route_next": "agent", "status": "target_error"})
-                    return {
-                        "messages": messages,
-                        "pending_approval_call": None,
-                        "route_trace": route_trace,
-                        "route_next": "agent",
-                    }
-
-                args_hash = _canonical_json_hash(
-                    {
-                        "tool_name": tool_name,
-                        "args": normalized_args,
-                        "target_version": target_version,
-                    }
+                # Replay during Command(resume=...) reuses existing row if idempotency_key matches,
+                # so external deletion/changes while paused do NOT abort before interrupt().
+                raw_idem = (
+                    f"{actor.user_id}:{session_uuid}:"
+                    f"{len(messages)}:{state.get('step_count', 0)}:{call_id}"
                 )
-                expires_at = datetime.now(UTC) + timedelta(seconds=self._approval_ttl_seconds)
-                approval = await self._approval_port.create_or_get_pending_approval(
+                idem_key = hashlib.sha256(raw_idem.encode()).hexdigest()
+                approval = await self._approval_port.get_approval_by_idempotency_key(
                     owner_id=actor.user_id,
-                    session_id=session_uuid,
-                    run_id=f"{session_str}:{call_id}",
-                    thread_id=session_str,
-                    tool_name=tool_name,
-                    args=normalized_args,
-                    args_hash=args_hash,
-                    preview=preview,
-                    target_version=target_version,
                     idempotency_key=idem_key,
-                    expires_at=expires_at,
                 )
+                if approval is None:
+                    target_version: str | None = None
+                    preview: dict[str, Any]
+                    try:
+                        if tool_name == "send_email":
+                            draft_id_arg = normalized_args.get("draft_id")
+                            if isinstance(draft_id_arg, str) and draft_id_arg.strip():
+                                live_draft = await self._email_write_port.get_draft(
+                                    owner_id=actor.user_id, draft_id=draft_id_arg.strip()
+                                )
+                                target_version = live_draft.version_token
+                                preview = {
+                                    "action_label": "Send Gmail Draft",
+                                    "draft_id": live_draft.draft_id,
+                                    "draft_version": live_draft.version_token,
+                                    "thread_id": live_draft.thread_id,
+                                    "to_emails": list(live_draft.to_emails),
+                                    "cc_emails": list(live_draft.cc_emails),
+                                    "bcc_emails": list(live_draft.bcc_emails),
+                                    "subject": live_draft.subject,
+                                    "body_preview": live_draft.body_text[:1500],
+                                    "attachments": list(normalized_args.get("attachments") or []),
+                                }
+                                normalized_args["to_emails"] = list(live_draft.to_emails)
+                                normalized_args["cc_emails"] = list(live_draft.cc_emails)
+                                normalized_args["bcc_emails"] = list(live_draft.bcc_emails)
+                                normalized_args["subject"] = live_draft.subject
+                                normalized_args["body_text"] = live_draft.body_text
+                                normalized_args["thread_id"] = live_draft.thread_id
+                            else:
+                                preview = {
+                                    "action_label": "Send Email",
+                                    "draft_id": None,
+                                    "draft_version": None,
+                                    "thread_id": normalized_args.get("thread_id"),
+                                    "to_emails": list(normalized_args.get("to_emails") or []),
+                                    "cc_emails": list(normalized_args.get("cc_emails") or []),
+                                    "bcc_emails": list(normalized_args.get("bcc_emails") or []),
+                                    "subject": str(normalized_args.get("subject") or ""),
+                                    "body_preview": str(normalized_args.get("body_text") or "")[
+                                        :1500
+                                    ],
+                                    "attachments": list(normalized_args.get("attachments") or []),
+                                }
+                        else:
+                            target_id = str(normalized_args.get("email_id_or_gmail_id") or "")
+                            target_email = await self._email_write_port.get_email_for_action(
+                                owner_id=actor.user_id,
+                                email_id_or_gmail_id=target_id,
+                            )
+                            target_version = target_email.gmail_message_id
+                            normalized_args["email_id_or_gmail_id"] = str(target_email.id)
+                            preview = {
+                                "action_label": "Move Email to Gmail Trash (30-day recovery)",
+                                "email_id": str(target_email.id),
+                                "gmail_message_id": target_email.gmail_message_id,
+                                "thread_id": target_email.thread_id,
+                                "from_name": target_email.from_name,
+                                "from_email": target_email.from_email,
+                                "subject": target_email.subject,
+                                "received_at": target_email.received_at.astimezone(UTC).isoformat(),
+                                "reason": str(normalized_args.get("reason") or ""),
+                                "trash_only": True,
+                                "permanent_delete_forbidden": True,
+                            }
+                    except Exception as exc:
+                        raw_detail = getattr(exc, "detail", None)
+                        err_detail = (
+                            raw_detail
+                            if isinstance(raw_detail, str) and raw_detail.strip()
+                            else "Requested target could not be loaded."
+                        )
+                        err_json = json.dumps(
+                            {"status": "error", "error_message": err_detail},
+                            ensure_ascii=False,
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": tool_name,
+                                "content": wrap_untrusted_tool_output(
+                                    tool_name=tool_name, payload_json=err_json
+                                ),
+                            }
+                        )
+                        span.set_outputs({"route_next": "agent", "status": "target_error"})
+                        return {
+                            "messages": messages,
+                            "pending_approval_call": None,
+                            "route_trace": route_trace,
+                            "route_next": "agent",
+                        }
+
+                    args_hash = _canonical_json_hash(
+                        {
+                            "tool_name": tool_name,
+                            "args": normalized_args,
+                            "target_version": target_version,
+                        }
+                    )
+                    expires_at = datetime.now(UTC) + timedelta(seconds=self._approval_ttl_seconds)
+                    approval = await self._approval_port.create_or_get_pending_approval(
+                        owner_id=actor.user_id,
+                        session_id=session_uuid,
+                        run_id=f"{session_str}:{call_id}",
+                        thread_id=session_str,
+                        tool_name=tool_name,
+                        args=normalized_args,
+                        args_hash=args_hash,
+                        preview=preview,
+                        target_version=target_version,
+                        idempotency_key=idem_key,
+                        expires_at=expires_at,
+                    )
+
                 interrupt_payload = {
                     "approval_id": str(approval.id),
                     "session_id": str(approval.session_id),
@@ -1434,14 +1450,26 @@ class AssistantRuntime:
                 else {"action": str(decision_raw)}
             )
             action = str(decision_map.get("action", "reject")).strip().lower()
-            if action == "approve":
+            dec_approval_id = decision_map.get("approval_id")
+            approval_id_matches = dec_approval_id is None or str(dec_approval_id) == str(
+                approval.id
+            )
+            verified_hash = _canonical_json_hash(
+                {
+                    "tool_name": approval.tool_name,
+                    "args": dict(approval.args),
+                    "target_version": approval.target_version,
+                }
+            )
+            hash_intact = verified_hash == approval.args_hash
+            if action == "approve" and approval_id_matches and hash_intact:
                 return {
                     "approval_record": {
                         "approval_id": str(approval.id),
                         "tool_call_id": call_id,
                         "tool_name": approval.tool_name,
                         "args": dict(approval.args),
-                        "args_hash": approval.args_hash,
+                        "args_hash": verified_hash,
                         "target_version": approval.target_version,
                         "idempotency_key": approval.idempotency_key,
                     },
@@ -1451,7 +1479,12 @@ class AssistantRuntime:
                     "route_next": "execute_approved",
                 }
 
-            reason = str(decision_map.get("reason") or "Owner declined or approval expired.")
+            if not hash_intact:
+                reason = "Approval Request payload hash integrity check failed."
+            elif not approval_id_matches:
+                reason = "Approval decision ID mismatch."
+            else:
+                reason = str(decision_map.get("reason") or "Owner declined or approval expired.")
             if approval.status == "pending":
                 await self._approval_port.mark_rejected(
                     owner_id=actor.user_id,
@@ -1517,10 +1550,17 @@ class AssistantRuntime:
                 if self._email_write_port is None or self._approval_port is None:
                     return {"route_trace": route_trace, "route_next": "agent"}
 
+                recomputed_hash = _canonical_json_hash(
+                    {
+                        "tool_name": tool_name,
+                        "args": args,
+                        "target_version": target_version,
+                    }
+                )
                 claim = await self._approval_port.claim_for_execution(
                     owner_id=actor.user_id,
                     approval_id=approval_uuid,
-                    expected_args_hash=args_hash,
+                    expected_args_hash=recomputed_hash,
                 )
                 if not claim.should_execute:
                     if claim.approval.status == "executed" and claim.approval.execution_result:
@@ -1700,11 +1740,16 @@ class AssistantRuntime:
                         )
                         span.set_outputs({"status": "executed", "approval_id": str(approval_uuid)})
                     except Exception as exc:
-                        detail = getattr(exc, "detail", None) or str(exc) or "Execution failed."
+                        raw_detail = getattr(exc, "detail", None)
+                        detail = (
+                            raw_detail
+                            if isinstance(raw_detail, str) and raw_detail.strip()
+                            else "Approved Email action failed during execution."
+                        )
                         await self._approval_port.mark_failed(
                             owner_id=actor.user_id,
                             approval_id=approval_uuid,
-                            error_detail=str(detail),
+                            error_detail=detail,
                         )
                         tool_span.set_error(type(exc).__name__)
                         span.set_error(type(exc).__name__)
@@ -1712,7 +1757,7 @@ class AssistantRuntime:
                             {
                                 "status": "failed",
                                 "approval_id": str(approval_uuid),
-                                "error_message": str(detail),
+                                "error_message": detail,
                             },
                             ensure_ascii=False,
                         )
@@ -2058,6 +2103,7 @@ class AssistantRuntime:
         final_missing: list[str] = []
         final_route: list[str] = []
         tool_calls_used: list[str] = []
+        next_pending_approval: dict[str, Any] | None = None
 
         async with self._tracer.trace_span(
             name="assistant.approval_resume",
@@ -2078,6 +2124,18 @@ class AssistantRuntime:
                     if not isinstance(update, Mapping):
                         continue
                     for node_name, node_state in update.items():
+                        if str(node_name) == "__interrupt__" and isinstance(
+                            node_state, (tuple, list)
+                        ):
+                            for intr in node_state:
+                                raw_val = getattr(intr, "value", intr)
+                                if isinstance(raw_val, Mapping):
+                                    next_pending_approval = dict(raw_val)
+                                    yield AssistantStreamEvent(
+                                        kind="approval_required",
+                                        data=next_pending_approval,
+                                    )
+                            continue
                         if not isinstance(node_state, Mapping):
                             continue
                         node_str = str(node_name)
@@ -2102,12 +2160,19 @@ class AssistantRuntime:
                         if isinstance(node_state.get("route_trace"), list):
                             final_route = [str(x) for x in node_state["route_trace"]]
 
+            if next_pending_approval is not None and not final_answer:
+                final_answer = (
+                    "Yêu cầu thao tác Email tiếp theo đang chờ bạn xác nhận trong thẻ "
+                    "**Approval Request** bên dưới."
+                )
+
             if final_answer:
                 yield AssistantStreamEvent(kind="token", data={"delta": final_answer})
 
+            done_status = "awaiting_approval" if next_pending_approval is not None else "completed"
             done_payload = {
                 "session_id": session_id,
-                "status": "completed",
+                "status": done_status,
                 "answer": final_answer,
                 "evidence": final_evidence,
                 "missing_info": final_missing,
@@ -2115,6 +2180,7 @@ class AssistantRuntime:
                 "tool_calls": tool_calls_used,
                 "approval_id": approval_id,
                 "decision": decision,
+                "pending_approval": next_pending_approval,
             }
             span.set_outputs(
                 {

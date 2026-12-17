@@ -473,6 +473,10 @@ class ApprovalPort(Protocol):
         self, *, owner_id: UUID, approval_id: UUID
     ) -> PendingApprovalItem | None: ...
 
+    async def get_approval_by_idempotency_key(
+        self, *, owner_id: UUID, idempotency_key: str
+    ) -> PendingApprovalItem | None: ...
+
     async def claim_for_execution(
         self,
         *,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 
 from app.bootstrap import get_email_service, get_gmail_oauth_settings, get_settings
@@ -334,23 +334,33 @@ async def create_gmail_draft(
 
 @router.get("/drafts/{draft_id}", response_model=GmailDraftResponse)
 async def get_gmail_draft(
-    draft_id: str,
+    draft_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")],
     actor: Annotated[ActorContext, Depends(get_verified_actor)],
     service: Annotated[EmailService, Depends(get_email_service)],
 ) -> GmailDraftResponse:
     """Fetch a live Gmail Draft with its optimistic `version_token`."""
+    if ".." in draft_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid draft_id format.",
+        )
     draft = await service.get_draft(actor=actor, draft_id=draft_id)
     return GmailDraftResponse.from_record(draft)
 
 
 @router.post("/drafts/{draft_id}/apply", response_model=GmailDraftResponse)
 async def apply_gmail_draft_update(
-    draft_id: str,
+    draft_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")],
     payload: ApplyGmailDraftRequest,
     actor: Annotated[ActorContext, Depends(get_verified_actor)],
     service: Annotated[EmailService, Depends(get_email_service)],
 ) -> GmailDraftResponse:
     """Apply a previewed edit to the existing Gmail Draft if `expected_version` matches."""
+    if ".." in draft_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid draft_id format.",
+        )
     updated = await service.apply_draft_update(
         actor=actor,
         draft_id=draft_id,
