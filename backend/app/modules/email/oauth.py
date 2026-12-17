@@ -12,6 +12,7 @@ from app.core.config import GmailOAuthSettings
 from app.core.crypto import CredentialDecryptionError, SecretBox
 from app.modules.email.domain import (
     OAUTH_STATE_TTL_SECONDS,
+    GmailOAuthScopeMode,
     is_invalid_grant_error,
     sanitize_oauth_error_message,
     validate_gmail_scopes,
@@ -58,26 +59,34 @@ class OAuthStateCookieCodec:
         self._secret_box = secret_box
         self._ttl_seconds = ttl_seconds
 
-    def encode(self, *, state: str, code_verifier: str, owner_id: UUID) -> str:
-        """Encrypt state, PKCE verifier, and owner binding into an opaque cookie token."""
+    def encode(
+        self,
+        *,
+        state: str,
+        code_verifier: str,
+        owner_id: UUID,
+        scope_mode: GmailOAuthScopeMode = "readonly",
+    ) -> str:
+        """Encrypt state, PKCE verifier, scope mode, and owner binding into a cookie."""
         expires_at = datetime.now(UTC) + timedelta(seconds=self._ttl_seconds)
         return self._secret_box.encrypt_json(
             {
                 "state": state,
                 "code_verifier": code_verifier,
                 "owner_id": str(owner_id),
+                "scope_mode": scope_mode,
                 "exp": expires_at.isoformat(),
             }
         )
 
-    def decode_and_verify(
+    def decode_and_verify_with_scope(
         self,
         *,
         cookie_value: str | None,
         state: str | None,
         expected_owner_id: UUID,
-    ) -> str:
-        """Validate CSRF state, expiry, and owner binding; return PKCE `code_verifier`."""
+    ) -> tuple[str, GmailOAuthScopeMode]:
+        """Validate CSRF state, expiry, and owner binding; return `(code_verifier, scope_mode)`."""
         if not cookie_value or not state:
             raise GmailOAuthStateError("Missing Gmail OAuth state or verification cookie.")
         try:
@@ -89,6 +98,7 @@ class OAuthStateCookieCodec:
         code_verifier = payload.get("code_verifier")
         owner_raw = payload.get("owner_id")
         exp_raw = payload.get("exp")
+        raw_scope_mode = payload.get("scope_mode", "readonly")
 
         if (
             not isinstance(cookie_state, str)
@@ -112,7 +122,23 @@ class OAuthStateCookieCodec:
         if expires_at <= datetime.now(UTC):
             raise GmailOAuthStateError("Gmail OAuth session expired. Please try again.")
 
-        return code_verifier
+        scope_mode: GmailOAuthScopeMode = "write" if raw_scope_mode == "write" else "readonly"
+        return code_verifier, scope_mode
+
+    def decode_and_verify(
+        self,
+        *,
+        cookie_value: str | None,
+        state: str | None,
+        expected_owner_id: UUID,
+    ) -> str:
+        """Validate CSRF state, expiry, and owner binding; return PKCE `code_verifier`."""
+        verifier, _ = self.decode_and_verify_with_scope(
+            cookie_value=cookie_value,
+            state=state,
+            expected_owner_id=expected_owner_id,
+        )
+        return verifier
 
 
 class HttpGmailOAuthClient:
@@ -136,6 +162,7 @@ class HttpGmailOAuthClient:
         code: str,
         code_verifier: str,
         redirect_uri: str,
+        allow_write_scopes: bool = False,
     ) -> OAuthExchangeResult:
         """Exchange an authorization code + PKCE verifier for tokens and Gmail address."""
         client_id, client_secret = self._require_credentials()
@@ -173,7 +200,10 @@ class HttpGmailOAuthClient:
         raw_scope = token_json.get("scope")
         scope_str = raw_scope if isinstance(raw_scope, str) else None
         try:
-            validated_scopes = validate_gmail_scopes(scope_str)
+            validated_scopes = validate_gmail_scopes(
+                scope_str,
+                allow_write=allow_write_scopes,
+            )
         except ValueError as exc:
             raise GmailOAuthScopeError(str(exc)) from exc
 
@@ -255,8 +285,12 @@ class HttpGmailOAuthClient:
         raw_scope = token_json.get("scope")
         scope_str = raw_scope if isinstance(raw_scope, str) else None
         if scope_str:
+            is_write_token = "gmail.compose" in scope_str or "gmail.modify" in scope_str
             try:
-                validated_scopes = validate_gmail_scopes(scope_str)
+                validated_scopes = validate_gmail_scopes(
+                    scope_str,
+                    allow_write=is_write_token,
+                )
                 scope_str = " ".join(validated_scopes)
             except ValueError as exc:
                 raise GmailOAuthScopeError(str(exc)) from exc

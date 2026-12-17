@@ -23,3 +23,39 @@ class ChatMessageValidationError(AppError):
     title = "Invalid chat message"
     code = "CHAT_MESSAGE_INVALID"
     problem_type = "https://omnibrief.local/problems/chat-message-invalid"
+
+
+class ApprovalNotFoundError(AppError):
+    """Raised when an Approval Request cannot be found for the verified Owner."""
+
+    status_code = status.HTTP_404_NOT_FOUND
+    title = "Approval request not found"
+    code = "APPROVAL_NOT_FOUND"
+    problem_type = "https://omnibrief.local/problems/approval-not-found"
+
+
+class ApprovalExpiredError(AppError):
+    """Raised when an Approval Request has expired before Owner confirmation."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Approval request expired"
+    code = "APPROVAL_EXPIRED"
+    problem_type = "https://omnibrief.local/problems/approval-expired"
+
+
+class ApprovalAlreadyDecidedError(AppError):
+    """Raised when attempting to modify an already rejected or failed Approval Request."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Approval request already decided"
+    code = "APPROVAL_ALREADY_DECIDED"
+    problem_type = "https://omnibrief.local/problems/approval-already-decided"
+
+
+class ApprovalHashMismatchError(AppError):
+    """Raised when caller's expected `args_hash` does not match the bound Approval Request."""
+
+    status_code = status.HTTP_409_CONFLICT
+    title = "Approval arguments hash mismatch"
+    code = "APPROVAL_HASH_MISMATCH"
+    problem_type = "https://omnibrief.local/problems/approval-hash-mismatch"

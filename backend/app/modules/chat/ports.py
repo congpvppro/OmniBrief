@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from app.core.actor import ActorContext
-from app.modules.chat.domain import ChatMessageRecord, ChatRole, ChatSessionRecord, ChatStreamEvent
+from app.modules.chat.domain import (
+    ApprovalClaimOutcome,
+    ApprovalStatus,
+    ChatMessageRecord,
+    ChatRole,
+    ChatSessionRecord,
+    ChatStreamEvent,
+    PendingApprovalRecord,
+)
 
 
 class ChatRepository(Protocol):
@@ -48,6 +56,80 @@ class ChatRepository(Protocol):
         now: datetime,
     ) -> ChatMessageRecord: ...
 
+    async def create_or_get_pending_approval(
+        self,
+        *,
+        owner_id: UUID,
+        session_id: UUID,
+        run_id: str,
+        thread_id: str,
+        tool_name: str,
+        args: Mapping[str, object],
+        args_hash: str,
+        preview: Mapping[str, object],
+        target_version: str | None,
+        idempotency_key: str,
+        expires_at: datetime,
+        now: datetime,
+    ) -> PendingApprovalRecord: ...
+
+    async def get_approval(
+        self, *, owner_id: UUID, approval_id: UUID
+    ) -> PendingApprovalRecord | None: ...
+
+    async def list_approvals(
+        self,
+        *,
+        owner_id: UUID,
+        session_id: UUID | None = None,
+        status: ApprovalStatus | None = None,
+        limit: int = 50,
+    ) -> list[PendingApprovalRecord]: ...
+
+    async def claim_approval_for_execution(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        expected_args_hash: str,
+        now: datetime,
+    ) -> ApprovalClaimOutcome | None: ...
+
+    async def mark_approval_executed(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        result: Mapping[str, object],
+        now: datetime,
+    ) -> PendingApprovalRecord | None: ...
+
+    async def mark_approval_failed(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        error_detail: str,
+        now: datetime,
+    ) -> PendingApprovalRecord | None: ...
+
+    async def mark_approval_rejected(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        reason: str,
+        now: datetime,
+    ) -> PendingApprovalRecord | None: ...
+
+    async def mark_approval_expired(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        now: datetime,
+    ) -> PendingApprovalRecord | None: ...
+
 
 class ChatAgentRunner(Protocol):
     """Port running an Assistant conversation turn and streaming progress + citations."""
@@ -59,3 +141,18 @@ class ChatAgentRunner(Protocol):
         session_id: UUID,
         user_message: str,
     ) -> AsyncIterator[ChatStreamEvent]: ...
+
+
+@runtime_checkable
+class ResumableChatAgentRunner(ChatAgentRunner, Protocol):
+    """Extended agent runner supporting HITL Approval Request resume (`Command(resume=...)`)."""
+
+    async def resume_approval(
+        self,
+        *,
+        actor: ActorContext,
+        session_id: UUID,
+        approval_id: UUID,
+        decision: Literal["approve", "reject"],
+        reason: str = "",
+    ) -> dict[str, object]: ...

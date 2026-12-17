@@ -4,22 +4,47 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal, cast
 from urllib.parse import urlencode
 
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GMAIL_COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
+GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
+GMAIL_WRITE_SCOPES: tuple[str, ...] = (
+    GMAIL_READONLY_SCOPE,
+    GMAIL_COMPOSE_SCOPE,
+    GMAIL_MODIFY_SCOPE,
+)
+GMAIL_FORBIDDEN_SCOPES = frozenset({"https://mail.google.com/"})
 _DISALLOWED_GMAIL_WRITE_SCOPES = frozenset(
     {
-        "https://www.googleapis.com/auth/gmail.modify",
-        "https://www.googleapis.com/auth/gmail.compose",
+        GMAIL_MODIFY_SCOPE,
+        GMAIL_COMPOSE_SCOPE,
         "https://www.googleapis.com/auth/gmail.send",
         "https://www.googleapis.com/auth/gmail.insert",
         "https://www.googleapis.com/auth/gmail.labels",
         "https://mail.google.com/",
     }
 )
+
+GmailOAuthScopeMode = Literal["readonly", "write"]
+EmailActionType = Literal[
+    "draft_create",
+    "draft_update",
+    "label_or_archive",
+    "send_email",
+    "trash_email",
+]
+EmailActionAuditStatus = Literal[
+    "succeeded",
+    "failed",
+    "reconciled",
+    "rejected",
+    "conflict",
+]
 
 TRAYS: tuple[str, ...] = ("needs_reply", "updates", "promotional", "sales", "spam")
 TOPICS: tuple[str, ...] = ("career", "school", "finance", "general")
@@ -127,16 +152,18 @@ def build_gmail_authorize_url(
     redirect_uri: str,
     state: str,
     code_challenge: str,
+    scope_mode: GmailOAuthScopeMode = "readonly",
 ) -> str:
-    """Build the Google OAuth 2.0 consent URL requesting strictly `gmail.readonly`."""
+    """Build the Google OAuth 2.0 consent URL for `readonly` or Wave 2 `write` scopes."""
+    scope_value = " ".join(GMAIL_WRITE_SCOPES) if scope_mode == "write" else GMAIL_READONLY_SCOPE
     params = {
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": GMAIL_READONLY_SCOPE,
+        "scope": scope_value,
         "access_type": "offline",
         "prompt": "consent",
-        "include_granted_scopes": "false",
+        "include_granted_scopes": "true" if scope_mode == "write" else "false",
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
@@ -145,20 +172,93 @@ def build_gmail_authorize_url(
     return f"{auth_base_url}{separator}{urlencode(params)}"
 
 
-def validate_gmail_scopes(granted_scope_str: str | None) -> list[str]:
-    """Ensure granted OAuth scopes include `gmail.readonly` and exclude Gmail write scopes."""
+def validate_gmail_scopes(
+    granted_scope_str: str | None,
+    *,
+    allow_write: bool = False,
+) -> list[str]:
+    """Validate granted OAuth scopes for Phase 2 read-only or Phase 4 Wave 2 write mode."""
     if granted_scope_str is None or not granted_scope_str.strip():
-        return [GMAIL_READONLY_SCOPE]
+        return list(GMAIL_WRITE_SCOPES) if allow_write else [GMAIL_READONLY_SCOPE]
 
     scopes = [scope.strip() for scope in granted_scope_str.split() if scope.strip()]
     for scope in scopes:
-        if scope in _DISALLOWED_GMAIL_WRITE_SCOPES:
+        if scope in GMAIL_FORBIDDEN_SCOPES:
+            raise ValueError(
+                "Full https://mail.google.com/ Gmail scope is forbidden "
+                "to prevent permanent delete."
+            )
+        if not allow_write and scope in _DISALLOWED_GMAIL_WRITE_SCOPES:
             raise ValueError("Gmail OAuth token must remain strictly read-only in Phase 2.")
 
     if GMAIL_READONLY_SCOPE not in scopes:
         raise ValueError("Gmail OAuth token is missing required gmail.readonly scope.")
 
+    if allow_write:
+        missing = [req for req in (GMAIL_COMPOSE_SCOPE, GMAIL_MODIFY_SCOPE) if req not in scopes]
+        if missing:
+            raise ValueError(
+                "Gmail write upgrade requires both gmail.compose and gmail.modify scopes."
+            )
+
     return scopes
+
+
+def has_gmail_compose_scope(scopes: Sequence[str]) -> bool:
+    """Return True when `gmail.compose` is present."""
+    return GMAIL_COMPOSE_SCOPE in scopes
+
+
+def has_gmail_modify_scope(scopes: Sequence[str]) -> bool:
+    """Return True when `gmail.modify` is present."""
+    return GMAIL_MODIFY_SCOPE in scopes
+
+
+def has_gmail_write_scopes(scopes: Sequence[str]) -> bool:
+    """Return True when both `gmail.compose` and `gmail.modify` are granted."""
+    return has_gmail_compose_scope(scopes) and has_gmail_modify_scope(scopes)
+
+
+def compute_draft_version_token(
+    *,
+    draft_id: str,
+    message_id: str,
+    thread_id: str | None,
+    to_emails: Sequence[str],
+    cc_emails: Sequence[str],
+    bcc_emails: Sequence[str],
+    subject: str,
+    body_text: str,
+) -> str:
+    """Compute a deterministic draft version fingerprint for optimistic concurrency checks."""
+    canonical = json.dumps(
+        {
+            "draft_id": draft_id,
+            "message_id": message_id,
+            "thread_id": thread_id or "",
+            "to": [item.strip().lower() for item in to_emails if item.strip()],
+            "cc": [item.strip().lower() for item in cc_emails if item.strip()],
+            "bcc": [item.strip().lower() for item in bcc_emails if item.strip()],
+            "subject": subject,
+            "body_text": body_text,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_canonical_args_hash(payload: Mapping[str, object]) -> str:
+    """Compute canonical SHA-256 hash binding an Approval Request to exact arguments."""
+    encoded = json.dumps(
+        dict(payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def is_invalid_grant_error(error_code: str | None, description: str | None = None) -> bool:

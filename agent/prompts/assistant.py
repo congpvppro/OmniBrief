@@ -19,7 +19,17 @@ Strict Rules:
 5. Master CV is strictly read-only for the Assistant. For `analyze_cv_match` and
    `tailor_cv_for_job`, never fabricate unverified skills or metrics; cite only real Master CV
    evidence or explicit Owner-confirmed facts, and state gaps clearly.
-6. Never claim to send or delete emails; those require explicit Owner Approval Requests."""
+6. Gmail Write & HITL Safety:
+   - Use `create_or_update_email_draft` to create a reply draft (or prepare a draft preview diff)
+     before editing an existing Gmail Draft (`gmail.compose` required).
+   - Use `label_or_archive_email` to apply Gmail labels or archive (`gmail.modify` required).
+   - High-impact `send_email` and `delete_email` (which ONLY moves emails to Gmail Trash and NEVER
+     permanently deletes) are intercepted automatically by the runtime `approval_gate` before any
+     side effect occurs. When the Owner asks to send or delete/trash an email, invoke `send_email`
+     or `delete_email` directly with the complete arguments so the Approval Request UI card is
+     presented; NEVER ask for extra text confirmation before calling the tool.
+   - Never claim an email was drafted, labeled, archived, sent, or trashed unless the tool
+     execution confirmed it (never override an Approval Request yourself)."""
 
 CLARIFICATION_PROMPT = (
     "Yêu cầu của bạn hơi rộng hoặc chưa rõ phạm vi. Bạn muốn mình tra cứu cụ thể "

@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiProblemError } from "../../shared/api/client";
-import { disconnectGmail, fetchEmailConnection, startGmailOAuth } from "./api";
+import {
+  disconnectGmail,
+  fetchEmailConnection,
+  startGmailOAuth,
+  upgradeGmailOAuth,
+} from "./api";
 import type { EmailConnection } from "./types";
 
 function toErrorMessage(error: unknown): string {
@@ -65,6 +70,20 @@ export function useEmailConnection() {
     }
   }, []);
 
+  const upgradeGmailWrite = useCallback(async () => {
+    setIsSubmitting(true);
+    setErrorMessage(null);
+    try {
+      const { authorize_url } = await upgradeGmailOAuth();
+      window.location.assign(authorize_url);
+    } catch (error) {
+      if (mountedRef.current) {
+        setErrorMessage(toErrorMessage(error));
+        setIsSubmitting(false);
+      }
+    }
+  }, []);
+
   const disconnect = useCallback(async (purgeData: boolean): Promise<boolean> => {
     setIsSubmitting(true);
     setErrorMessage(null);
@@ -93,6 +112,7 @@ export function useEmailConnection() {
     errorMessage,
     reload,
     connectGmail,
+    upgradeGmailWrite,
     disconnect,
   };
 }

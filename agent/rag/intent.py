@@ -53,6 +53,22 @@ _EMAIL_KEYWORDS = (
     "người gửi",
     "nguoi gui",
     "trả lời",
+    "soạn",
+    "nháp",
+    "draft",
+    "gửi mail",
+    "gửi email",
+    "send email",
+    "xóa mail",
+    "xóa email",
+    "delete email",
+    "trash",
+    "thùng rác",
+    "gắn nhãn",
+    "nhãn",
+    "label",
+    "archive",
+    "lưu trữ",
 )
 _CV_KEYWORDS = (
     "cv",
@@ -169,7 +185,26 @@ def _heuristic_classify(query: str) -> IntentClassification:
             "action"
             if any(
                 kw in lowered
-                for kw in ("bookmark", "lưu", "save", "tailor", "chỉnh sửa cv", "sửa cv")
+                for kw in (
+                    "bookmark",
+                    "lưu",
+                    "save",
+                    "tailor",
+                    "chỉnh sửa cv",
+                    "sửa cv",
+                    "soạn",
+                    "nháp",
+                    "draft",
+                    "gửi",
+                    "send",
+                    "xóa",
+                    "delete",
+                    "trash",
+                    "thùng rác",
+                    "nhãn",
+                    "label",
+                    "archive",
+                )
             )
             else "search"
         )

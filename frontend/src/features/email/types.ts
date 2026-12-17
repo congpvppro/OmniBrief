@@ -32,6 +32,10 @@ export interface EmailConnection {
   last_synced_at: string | null;
   last_error: string | null;
   oauth_configured: boolean;
+  can_write?: boolean;
+  can_compose?: boolean;
+  can_modify?: boolean;
+  write_scope_notice?: string | null;
 }
 
 export interface OAuthStartResponse {

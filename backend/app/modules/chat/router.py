@@ -13,12 +13,17 @@ from fastapi.responses import StreamingResponse
 from app.bootstrap import get_chat_service
 from app.core.actor import ActorContext
 from app.core.auth import get_verified_actor
+from app.modules.chat.domain import ApprovalStatus
 from app.modules.chat.schemas import (
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
     ChatMessageResponse,
     ChatSessionDetailResponse,
     ChatSessionListResponse,
     ChatSessionResponse,
     CreateChatSessionRequest,
+    PendingApprovalListResponse,
+    PendingApprovalResponse,
     SendChatMessageRequest,
 )
 from app.modules.chat.service import ChatService
@@ -108,4 +113,59 @@ async def stream_chat_message(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.get("/approvals", response_model=PendingApprovalListResponse)
+async def list_chat_approvals(
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+    session_id: Annotated[UUID | None, Query()] = None,
+    approval_status: Annotated[ApprovalStatus | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> PendingApprovalListResponse:
+    """List HITL Approval Requests scoped strictly to the verified Owner."""
+    rows = await service.list_approvals(
+        actor=actor,
+        session_id=session_id,
+        status=approval_status,
+        limit=limit,
+    )
+    return PendingApprovalListResponse(
+        approvals=[PendingApprovalResponse.from_record(item) for item in rows]
+    )
+
+
+@router.get("/approvals/{approval_id}", response_model=PendingApprovalResponse)
+async def get_chat_approval(
+    approval_id: UUID,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+) -> PendingApprovalResponse:
+    """Retrieve one Approval Request scoped strictly to the verified Owner."""
+    record = await service.get_approval(actor=actor, approval_id=approval_id)
+    return PendingApprovalResponse.from_record(record)
+
+
+@router.post("/approvals/{approval_id}/decision", response_model=ApprovalDecisionResponse)
+async def decide_chat_approval(
+    approval_id: UUID,
+    payload: ApprovalDecisionRequest,
+    actor: Annotated[ActorContext, Depends(get_verified_actor)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+) -> ApprovalDecisionResponse:
+    """Approve or reject a pending HITL Approval Request with idempotent execution."""
+    record, assistant_msg, idempotent_replay = await service.decide_approval(
+        actor=actor,
+        approval_id=approval_id,
+        decision=payload.decision,
+        reason=payload.reason,
+        expected_args_hash=payload.expected_args_hash,
+    )
+    return ApprovalDecisionResponse(
+        approval=PendingApprovalResponse.from_record(record),
+        assistant_message=(
+            ChatMessageResponse.from_record(assistant_msg) if assistant_msg is not None else None
+        ),
+        idempotent_replay=idempotent_replay,
     )

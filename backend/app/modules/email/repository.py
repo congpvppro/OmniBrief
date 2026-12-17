@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -37,6 +37,8 @@ from app.core.logging import log_event
 from app.modules.email.domain import (
     TRAYS,
     ConnectionStatus,
+    EmailActionAuditStatus,
+    EmailActionType,
     EmailSyncPhase,
     EmailSyncStatus,
     EmailSyncTriggerType,
@@ -50,6 +52,7 @@ from app.modules.email.domain import (
 )
 from app.modules.email.errors import EmailNotFoundError
 from app.modules.email.models import (
+    EmailActionAuditLogModel,
     EmailClassificationModel,
     EmailConnectionModel,
     EmailFeedbackModel,
@@ -58,6 +61,7 @@ from app.modules.email.models import (
     EmailTriageStateModel,
 )
 from app.modules.email.ports import (
+    EmailActionAuditRecord,
     EmailConnectionRecord,
     EmailStatsRecord,
     EmailSummaryRecord,
@@ -1405,3 +1409,109 @@ class SqlEmailRepository:
             ),
             triage=triage_state,
         )
+
+    async def get_email_by_gmail_message_id(
+        self,
+        *,
+        owner_id: UUID,
+        gmail_message_id: str,
+    ) -> EmailSummaryRecord | None:
+        async with self._session_factory() as session:
+            stmt = (
+                select(EmailModel, EmailClassificationModel)
+                .outerjoin(
+                    EmailClassificationModel,
+                    EmailClassificationModel.email_id == EmailModel.id,
+                )
+                .where(
+                    EmailModel.owner_id == owner_id,
+                    EmailModel.gmail_message_id == gmail_message_id,
+                )
+                .limit(1)
+            )
+            rows = (await session.execute(stmt)).all()
+            if not rows:
+                return None
+            items = await self._attach_feedback(session, owner_id=owner_id, rows=rows)
+            return items[0] if items else None
+
+    async def record_action_audit(
+        self,
+        *,
+        owner_id: UUID,
+        action_type: EmailActionType,
+        status: EmailActionAuditStatus,
+        target_email_id: UUID | None = None,
+        gmail_message_id: str | None = None,
+        gmail_draft_id: str | None = None,
+        thread_id: str | None = None,
+        approval_id: UUID | None = None,
+        safe_summary: Mapping[str, object] | None = None,
+        trace_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> EmailActionAuditRecord:
+        now = created_at or datetime.now(UTC)
+        model = EmailActionAuditLogModel(
+            id=uuid4(),
+            owner_id=owner_id,
+            action_type=action_type,
+            target_email_id=target_email_id,
+            gmail_message_id=gmail_message_id,
+            gmail_draft_id=gmail_draft_id,
+            thread_id=thread_id,
+            approval_id=approval_id,
+            status=status,
+            safe_summary_json=dict(safe_summary or {}),
+            trace_id=trace_id,
+            created_at=now,
+        )
+        async with self._session_factory() as session:
+            session.add(model)
+            await session.commit()
+            await session.refresh(model)
+            return EmailActionAuditRecord(
+                id=model.id,
+                owner_id=model.owner_id,
+                action_type=cast(EmailActionType, model.action_type),
+                target_email_id=model.target_email_id,
+                gmail_message_id=model.gmail_message_id,
+                gmail_draft_id=model.gmail_draft_id,
+                thread_id=model.thread_id,
+                approval_id=model.approval_id,
+                status=cast(EmailActionAuditStatus, model.status),
+                safe_summary=dict(model.safe_summary_json or {}),
+                trace_id=model.trace_id,
+                created_at=model.created_at,
+            )
+
+    async def list_action_audits(
+        self,
+        *,
+        owner_id: UUID,
+        limit: int = 50,
+    ) -> list[EmailActionAuditRecord]:
+        stmt = (
+            select(EmailActionAuditLogModel)
+            .where(EmailActionAuditLogModel.owner_id == owner_id)
+            .order_by(desc(EmailActionAuditLogModel.created_at))
+            .limit(max(1, min(limit, 100)))
+        )
+        async with self._session_factory() as session:
+            rows = (await session.scalars(stmt)).all()
+            return [
+                EmailActionAuditRecord(
+                    id=row.id,
+                    owner_id=row.owner_id,
+                    action_type=cast(EmailActionType, row.action_type),
+                    target_email_id=row.target_email_id,
+                    gmail_message_id=row.gmail_message_id,
+                    gmail_draft_id=row.gmail_draft_id,
+                    thread_id=row.thread_id,
+                    approval_id=row.approval_id,
+                    status=cast(EmailActionAuditStatus, row.status),
+                    safe_summary=dict(row.safe_summary_json or {}),
+                    trace_id=row.trace_id,
+                    created_at=row.created_at,
+                )
+                for row in rows
+            ]

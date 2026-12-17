@@ -6,26 +6,31 @@ from datetime import datetime
 from typing import TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.modules.email.domain import (
     TRAYS,
     ConnectionStatus,
+    EmailActionAuditStatus,
+    EmailActionType,
     EmailSyncMode,
     EmailSyncPhase,
     EmailSyncStatus,
     EmailSyncTriggerType,
     FeedbackKind,
+    GmailOAuthScopeMode,
     TopicName,
     TrayName,
     TriageProviderName,
 )
 from app.modules.email.ports import (
+    EmailActionAuditRecord,
     EmailStatsRecord,
     EmailSummaryRecord,
     EmailSyncRunRecord,
     EmailTriageResetRecord,
     EmailTriageStateRecord,
+    GmailDraftRecord,
 )
 from app.modules.email.service import EmailConnectionView
 
@@ -39,6 +44,10 @@ class EmailConnectionResponse(BaseModel):
     last_synced_at: datetime | None
     last_error: str | None
     oauth_configured: bool
+    can_write: bool = False
+    can_compose: bool = False
+    can_modify: bool = False
+    write_scope_notice: str | None = None
 
     @classmethod
     def from_view(cls, view: EmailConnectionView) -> EmailConnectionResponse:
@@ -49,7 +58,19 @@ class EmailConnectionResponse(BaseModel):
             last_synced_at=view.last_synced_at,
             last_error=view.last_error,
             oauth_configured=view.oauth_configured,
+            can_write=view.can_write,
+            can_compose=view.can_compose,
+            can_modify=view.can_modify,
+            write_scope_notice=view.write_scope_notice,
         )
+
+
+class OAuthStartRequest(BaseModel):
+    """Optional scope mode selector for `/api/v1/email/oauth/start`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope_mode: GmailOAuthScopeMode = "readonly"
 
 
 class OAuthStartResponse(BaseModel):
@@ -352,3 +373,98 @@ class EmailStatsResponse(BaseModel):
             triage=EmailTriageStateResponse.from_record(record.triage),
             active_provider=record.active_provider,
         )
+
+
+class CreateGmailDraftRequest(BaseModel):
+    """Validated payload to create a Gmail Draft."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    to_emails: list[str] = Field(min_length=1, max_length=20)
+    cc_emails: list[str] = Field(default_factory=list, max_length=20)
+    bcc_emails: list[str] = Field(default_factory=list, max_length=20)
+    subject: str = Field(min_length=1, max_length=300)
+    body_text: str = Field(min_length=1, max_length=20000)
+    thread_id: str | None = Field(default=None, max_length=128)
+
+
+class ApplyGmailDraftRequest(BaseModel):
+    """Version-checked payload to update an existing Gmail Draft via Apply button."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: str = Field(min_length=4, max_length=64)
+    to_emails: list[str] = Field(min_length=1, max_length=20)
+    cc_emails: list[str] = Field(default_factory=list, max_length=20)
+    bcc_emails: list[str] = Field(default_factory=list, max_length=20)
+    subject: str = Field(min_length=1, max_length=300)
+    body_text: str = Field(min_length=1, max_length=20000)
+    thread_id: str | None = Field(default=None, max_length=128)
+
+
+class GmailDraftResponse(BaseModel):
+    """Serialized Gmail Draft snapshot with optimistic version token."""
+
+    draft_id: str
+    message_id: str
+    thread_id: str | None
+    to_emails: list[str]
+    cc_emails: list[str]
+    bcc_emails: list[str]
+    subject: str
+    body_text: str
+    version_token: str
+    updated_at: datetime
+
+    @classmethod
+    def from_record(cls, record: GmailDraftRecord) -> GmailDraftResponse:
+        return cls(
+            draft_id=record.draft_id,
+            message_id=record.message_id,
+            thread_id=record.thread_id,
+            to_emails=list(record.to_emails),
+            cc_emails=list(record.cc_emails),
+            bcc_emails=list(record.bcc_emails),
+            subject=record.subject,
+            body_text=record.body_text,
+            version_token=record.version_token,
+            updated_at=record.updated_at,
+        )
+
+
+class EmailActionAuditItemResponse(BaseModel):
+    """Safe serialized Wave 2 Gmail action audit log item."""
+
+    id: UUID
+    action_type: EmailActionType
+    target_email_id: UUID | None
+    gmail_message_id: str | None
+    gmail_draft_id: str | None
+    thread_id: str | None
+    approval_id: UUID | None
+    status: EmailActionAuditStatus
+    safe_summary: dict[str, object]
+    trace_id: str | None
+    created_at: datetime
+
+    @classmethod
+    def from_record(cls, record: EmailActionAuditRecord) -> EmailActionAuditItemResponse:
+        return cls(
+            id=record.id,
+            action_type=record.action_type,
+            target_email_id=record.target_email_id,
+            gmail_message_id=record.gmail_message_id,
+            gmail_draft_id=record.gmail_draft_id,
+            thread_id=record.thread_id,
+            approval_id=record.approval_id,
+            status=record.status,
+            safe_summary=dict(record.safe_summary),
+            trace_id=record.trace_id,
+            created_at=record.created_at,
+        )
+
+
+class EmailActionAuditListResponse(BaseModel):
+    """List of recent Wave 2 Gmail write audit entries."""
+
+    audits: list[EmailActionAuditItemResponse]

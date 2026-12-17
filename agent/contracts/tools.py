@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 
@@ -255,3 +256,258 @@ class CvPort(Protocol):
         job_posting_id: UUID | None = None,
         limit: int = 20,
     ) -> list[TailoredCvItem]: ...
+
+
+@dataclass(frozen=True)
+class EmailWriteCapability:
+    """Gmail OAuth permission state for Wave 2 write tools."""
+
+    status: str
+    can_write: bool
+    can_compose: bool
+    can_modify: bool
+    scopes: tuple[str, ...] = ()
+    write_scope_notice: str | None = None
+
+
+@dataclass(frozen=True)
+class EmailDraftItem:
+    """Live Gmail Draft DTO returned by `create_or_update_email_draft`."""
+
+    draft_id: str
+    message_id: str
+    thread_id: str | None
+    to_emails: tuple[str, ...]
+    cc_emails: tuple[str, ...]
+    bcc_emails: tuple[str, ...]
+    subject: str
+    body_text: str
+    version_token: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class EmailDraftUpdatePreview:
+    """Preview diff returned before Owner clicks Apply to update an existing Gmail Draft."""
+
+    draft_id: str
+    thread_id: str | None
+    base_version: str
+    to_emails: tuple[str, ...]
+    cc_emails: tuple[str, ...]
+    bcc_emails: tuple[str, ...]
+    current_subject: str
+    proposed_subject: str
+    current_body: str
+    proposed_body: str
+
+
+@dataclass(frozen=True)
+class EmailSendResult:
+    """Result of executing an approved `send_email` action."""
+
+    gmail_message_id: str
+    thread_id: str
+    label_ids: tuple[str, ...] = ()
+    reconciled: bool = False
+
+
+@dataclass(frozen=True)
+class EmailLabelArchiveResult:
+    """Reconciled result of `label_or_archive_email`."""
+
+    email_id: UUID | None
+    gmail_message_id: str
+    thread_id: str | None
+    added_labels: tuple[str, ...]
+    removed_labels: tuple[str, ...]
+    current_labels: tuple[str, ...]
+    archived: bool
+    audit_id: UUID
+
+
+@dataclass(frozen=True)
+class EmailTrashResult:
+    """Result of moving an Email to Gmail Trash after HITL approval (never permanent delete)."""
+
+    gmail_message_id: str
+    thread_id: str | None
+    label_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PendingApprovalItem:
+    """Durable Approval Request record synchronized with backend `pending_approvals`."""
+
+    id: UUID
+    owner_id: UUID
+    session_id: UUID
+    run_id: str
+    thread_id: str
+    tool_name: str
+    args: dict[str, Any]
+    args_hash: str
+    preview: dict[str, Any]
+    target_version: str | None
+    idempotency_key: str
+    status: str
+    expires_at: datetime
+    execution_result: dict[str, Any] | None = None
+    error_detail: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalClaimResult:
+    """Atomic execution claim result preventing duplicate dispatch across replays/restarts."""
+
+    approval: PendingApprovalItem
+    should_execute: bool
+    reason: str = ""
+
+
+class EmailWritePort(Protocol):
+    """Port delegating Wave 2 Gmail write operations to `email` facade (`ARC-04`)."""
+
+    async def get_write_capability(self, *, owner_id: UUID) -> EmailWriteCapability: ...
+
+    async def get_email_for_action(
+        self, *, owner_id: UUID, email_id_or_gmail_id: str
+    ) -> EmailItem: ...
+
+    async def create_draft(
+        self,
+        *,
+        owner_id: UUID,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> EmailDraftItem: ...
+
+    async def get_draft(self, *, owner_id: UUID, draft_id: str) -> EmailDraftItem: ...
+
+    async def preview_draft_update(
+        self,
+        *,
+        owner_id: UUID,
+        draft_id: str,
+        to_emails: Sequence[str] | None = None,
+        subject: str | None = None,
+        body_text: str | None = None,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] | None = None,
+        bcc_emails: Sequence[str] | None = None,
+    ) -> EmailDraftUpdatePreview: ...
+
+    async def apply_draft_update(
+        self,
+        *,
+        owner_id: UUID,
+        draft_id: str,
+        expected_version: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> EmailDraftItem: ...
+
+    async def send_email_approved(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        idempotency_key: str,
+        draft_id: str | None = None,
+        expected_draft_version: str | None = None,
+        to_emails: Sequence[str] = (),
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        subject: str = "",
+        body_text: str = "",
+        thread_id: str | None = None,
+    ) -> EmailSendResult: ...
+
+    async def label_or_archive_email(
+        self,
+        *,
+        owner_id: UUID,
+        email_id_or_gmail_id: str,
+        add_labels: Sequence[str] = (),
+        remove_labels: Sequence[str] = (),
+        archive: bool = False,
+    ) -> EmailLabelArchiveResult: ...
+
+    async def trash_email_approved(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        email_id_or_gmail_id: str,
+    ) -> EmailTrashResult: ...
+
+
+class ApprovalPort(Protocol):
+    """Port managing durable HITL `pending_approvals` state across graph suspend/resume."""
+
+    async def create_or_get_pending_approval(
+        self,
+        *,
+        owner_id: UUID,
+        session_id: UUID,
+        run_id: str,
+        thread_id: str,
+        tool_name: str,
+        args: dict[str, Any],
+        args_hash: str,
+        preview: dict[str, Any],
+        target_version: str | None,
+        idempotency_key: str,
+        expires_at: datetime,
+    ) -> PendingApprovalItem: ...
+
+    async def get_approval(
+        self, *, owner_id: UUID, approval_id: UUID
+    ) -> PendingApprovalItem | None: ...
+
+    async def claim_for_execution(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        expected_args_hash: str,
+    ) -> ApprovalClaimResult: ...
+
+    async def mark_executed(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        result: dict[str, Any],
+    ) -> PendingApprovalItem | None: ...
+
+    async def mark_failed(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        error_detail: str,
+    ) -> PendingApprovalItem | None: ...
+
+    async def mark_rejected(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+        reason: str = "",
+    ) -> PendingApprovalItem | None: ...
+
+    async def mark_expired(
+        self,
+        *,
+        owner_id: UUID,
+        approval_id: UUID,
+    ) -> PendingApprovalItem | None: ...

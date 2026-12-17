@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import random
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from datetime import UTC, datetime
+from email.message import EmailMessage
+from email.utils import getaddresses
 from time import monotonic
 
 import httpx
 
+from app.modules.email.domain import compute_draft_version_token
 from app.modules.email.errors import (
     GmailApiError,
+    GmailDraftNotFoundError,
     GmailHistoryExpiredError,
+    GmailSendTimeoutError,
     GmailUnauthorizedError,
 )
 from app.modules.email.ports import (
+    GmailDraftRecord,
     GmailHistoryPage,
+    GmailLabelRecord,
+    GmailMessageLabelsRecord,
     GmailMessageListPage,
     GmailProfile,
+    GmailSentMessageRecord,
+    GmailTrashedMessageRecord,
 )
 
 _MAX_SENT_THREAD_PAGES = 50
@@ -65,6 +77,126 @@ def _parse_retry_after(response: httpx.Response, *, max_backoff: float) -> float
     if parsed <= 0:
         return None
     return min(parsed, max_backoff)
+
+
+def _decode_b64url(raw: object) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    padded = raw + "=" * ((4 - len(raw) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+    except ValueError:
+        return ""
+
+
+def _extract_plain_body(payload: Mapping[str, object]) -> str:
+    mime_type = str(payload.get("mimeType") or "").lower()
+    body_obj = payload.get("body")
+    if mime_type == "text/plain" and isinstance(body_obj, Mapping):
+        decoded = _decode_b64url(body_obj.get("data"))
+        if decoded:
+            return decoded
+    parts = payload.get("parts")
+    if isinstance(parts, Sequence) and not isinstance(parts, (str, bytes)):
+        for part in parts:
+            if isinstance(part, Mapping):
+                found = _extract_plain_body(part)
+                if found:
+                    return found
+    if isinstance(body_obj, Mapping):
+        return _decode_b64url(body_obj.get("data"))
+    return ""
+
+
+def _parse_address_list(header_val: str) -> tuple[str, ...]:
+    if not header_val.strip():
+        return ()
+    addrs = [addr.strip().lower() for _, addr in getaddresses([header_val]) if addr.strip()]
+    return tuple(addrs)
+
+
+def _build_raw_mime_message(
+    *,
+    to_emails: Sequence[str],
+    subject: str,
+    body_text: str,
+    cc_emails: Sequence[str] = (),
+    bcc_emails: Sequence[str] = (),
+    idempotency_key: str | None = None,
+) -> str:
+    msg = EmailMessage()
+    cleaned_to = [item.strip() for item in to_emails if item.strip()]
+    cleaned_cc = [item.strip() for item in cc_emails if item.strip()]
+    cleaned_bcc = [item.strip() for item in bcc_emails if item.strip()]
+    if cleaned_to:
+        msg["To"] = ", ".join(cleaned_to)
+    if cleaned_cc:
+        msg["Cc"] = ", ".join(cleaned_cc)
+    if cleaned_bcc:
+        msg["Bcc"] = ", ".join(cleaned_bcc)
+    msg["Subject"] = subject
+    if idempotency_key:
+        msg["X-OmniBrief-Idempotency-Key"] = idempotency_key
+    msg.set_content(body_text or "", charset="utf-8")
+    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+
+def _parse_gmail_draft_payload(payload: Mapping[str, object]) -> GmailDraftRecord:
+    draft_id = str(payload.get("id") or "")
+    msg_obj = payload.get("message")
+    msg_map = msg_obj if isinstance(msg_obj, Mapping) else {}
+    message_id = str(msg_map.get("id") or "")
+    raw_thread = msg_map.get("threadId")
+    thread_id = str(raw_thread) if isinstance(raw_thread, str) and raw_thread else None
+
+    msg_payload = msg_map.get("payload")
+    payload_map = msg_payload if isinstance(msg_payload, Mapping) else {}
+    headers_map: dict[str, str] = {}
+    raw_headers = payload_map.get("headers")
+    if isinstance(raw_headers, Sequence) and not isinstance(raw_headers, (str, bytes)):
+        for h in raw_headers:
+            if isinstance(h, Mapping):
+                name = str(h.get("name") or "").strip().lower()
+                val = str(h.get("value") or "")
+                if name:
+                    headers_map[name] = val
+
+    to_emails = _parse_address_list(headers_map.get("to", ""))
+    cc_emails = _parse_address_list(headers_map.get("cc", ""))
+    bcc_emails = _parse_address_list(headers_map.get("bcc", ""))
+    subject = headers_map.get("subject", "")
+    body_text = _extract_plain_body(payload_map)
+
+    if not body_text and isinstance(msg_map.get("raw"), str):
+        # Fallback if test/mock supplies plain decoded text
+        raw_decoded = _decode_b64url(msg_map.get("raw"))
+        if "\r\n\r\n" in raw_decoded:
+            body_text = raw_decoded.split("\r\n\r\n", 1)[1].strip()
+        elif "\n\n" in raw_decoded:
+            body_text = raw_decoded.split("\n\n", 1)[1].strip()
+
+    version_token = compute_draft_version_token(
+        draft_id=draft_id,
+        message_id=message_id,
+        thread_id=thread_id,
+        to_emails=to_emails,
+        cc_emails=cc_emails,
+        bcc_emails=bcc_emails,
+        subject=subject,
+        body_text=body_text,
+    )
+    return GmailDraftRecord(
+        draft_id=draft_id,
+        message_id=message_id,
+        thread_id=thread_id,
+        to_emails=to_emails,
+        cc_emails=cc_emails,
+        bcc_emails=bcc_emails,
+        subject=subject,
+        body_text=body_text,
+        version_token=version_token,
+        updated_at=datetime.now(UTC),
+    )
 
 
 class HttpGmailClient:
@@ -130,28 +262,39 @@ class HttpGmailClient:
         factor = max(0.5, min(1.0, float(self._jitter_fn(0.5, 1.0))))
         return float(capped * factor)
 
-    async def _get_json(
+    async def _request_json(
         self,
         *,
+        method: str,
         access_token: str,
         path: str,
         params: Mapping[str, str | int] | None = None,
+        json_body: Mapping[str, object] | None = None,
         not_found_exc: Exception | None = None,
+        allow_retry: bool = True,
+        raise_timeout_as_send_error: bool = False,
     ) -> dict[str, object]:
         url = f"{self._base_url}{path}"
         headers = {"Authorization": f"Bearer {access_token}"}
+        max_attempts = (self._max_retries + 1) if allow_retry else 1
 
-        for attempt in range(self._max_retries + 1):
+        for attempt in range(max_attempts):
             await self._pace()
             try:
-                response = await self._http_client.get(
-                    url,
+                response = await self._http_client.request(
+                    method=method,
+                    url=url,
                     params=params,
+                    json=dict(json_body) if json_body is not None else None,
                     headers=headers,
                     timeout=self._timeout_seconds,
                 )
             except httpx.TransportError as exc:
-                if attempt >= self._max_retries:
+                if raise_timeout_as_send_error:
+                    raise GmailSendTimeoutError(
+                        "Gmail send request timed out or lost connection in transit."
+                    ) from exc
+                if not allow_retry or attempt >= self._max_retries:
                     raise GmailApiError("Unable to reach Gmail API after retries.") from exc
                 await self._sleeper(self._backoff_seconds(attempt))
                 continue
@@ -167,7 +310,11 @@ class HttpGmailClient:
             if is_throttled or is_server_err:
                 if is_throttled:
                     self._halve_pace()
-                if attempt >= self._max_retries:
+                if raise_timeout_as_send_error and response.status_code in {502, 503, 504}:
+                    raise GmailSendTimeoutError(
+                        f"Gmail send returned ambiguous upstream status {response.status_code}."
+                    )
+                if not allow_retry or attempt >= self._max_retries:
                     raise GmailApiError(
                         f"Gmail API returned {response.status_code} after bounded retries."
                     )
@@ -194,6 +341,23 @@ class HttpGmailClient:
             return payload
 
         raise GmailApiError("Gmail API request failed after bounded retries.")
+
+    async def _get_json(
+        self,
+        *,
+        access_token: str,
+        path: str,
+        params: Mapping[str, str | int] | None = None,
+        not_found_exc: Exception | None = None,
+    ) -> dict[str, object]:
+        return await self._request_json(
+            method="GET",
+            access_token=access_token,
+            path=path,
+            params=params,
+            not_found_exc=not_found_exc,
+            allow_retry=True,
+        )
 
     async def get_profile(self, *, access_token: str) -> GmailProfile:
         """Call `users.getProfile` to obtain Gmail address and current `historyId`."""
@@ -347,4 +511,297 @@ class HttpGmailClient:
             added_message_ids=tuple(added_ids),
             latest_history_id=str(raw_latest_history) if raw_latest_history is not None else None,
             next_page_token=next_token if isinstance(next_token, str) and next_token else None,
+        )
+
+    async def create_draft(
+        self,
+        *,
+        access_token: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> GmailDraftRecord:
+        raw_mime = _build_raw_mime_message(
+            to_emails=to_emails,
+            subject=subject,
+            body_text=body_text,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+        msg_body: dict[str, object] = {"raw": raw_mime}
+        if thread_id:
+            msg_body["threadId"] = thread_id
+        payload = await self._request_json(
+            method="POST",
+            access_token=access_token,
+            path="/users/me/drafts",
+            json_body={"message": msg_body},
+            allow_retry=False,
+        )
+        draft_id = str(payload.get("id") or "")
+        if not draft_id:
+            raise GmailApiError("Gmail drafts.create did not return a draft ID.")
+        return await self.get_draft(access_token=access_token, draft_id=draft_id)
+
+    async def update_draft(
+        self,
+        *,
+        access_token: str,
+        draft_id: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+    ) -> GmailDraftRecord:
+        raw_mime = _build_raw_mime_message(
+            to_emails=to_emails,
+            subject=subject,
+            body_text=body_text,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+        )
+        msg_body: dict[str, object] = {"raw": raw_mime}
+        if thread_id:
+            msg_body["threadId"] = thread_id
+        await self._request_json(
+            method="PUT",
+            access_token=access_token,
+            path=f"/users/me/drafts/{draft_id}",
+            json_body={"id": draft_id, "message": msg_body},
+            not_found_exc=GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found."),
+            allow_retry=False,
+        )
+        return await self.get_draft(access_token=access_token, draft_id=draft_id)
+
+    async def get_draft(self, *, access_token: str, draft_id: str) -> GmailDraftRecord:
+        payload = await self._get_json(
+            access_token=access_token,
+            path=f"/users/me/drafts/{draft_id}",
+            params={"format": "full"},
+            not_found_exc=GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found."),
+        )
+        return _parse_gmail_draft_payload(payload)
+
+    async def list_drafts(
+        self, *, access_token: str, max_results: int = 20
+    ) -> list[GmailDraftRecord]:
+        payload = await self._get_json(
+            access_token=access_token,
+            path="/users/me/drafts",
+            params={"maxResults": max(1, min(max_results, 50))},
+        )
+        raw_drafts = payload.get("drafts")
+        results: list[GmailDraftRecord] = []
+        if isinstance(raw_drafts, Sequence) and not isinstance(raw_drafts, (str, bytes)):
+            for entry in raw_drafts[:max_results]:
+                if isinstance(entry, Mapping) and isinstance(entry.get("id"), str):
+                    results.append(
+                        await self.get_draft(access_token=access_token, draft_id=str(entry["id"]))
+                    )
+        return results
+
+    async def send_draft(
+        self,
+        *,
+        access_token: str,
+        draft_id: str,
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord:
+        del idempotency_key  # Draft IDempotency enforced via approval + version check
+        payload = await self._request_json(
+            method="POST",
+            access_token=access_token,
+            path="/users/me/drafts/send",
+            json_body={"id": draft_id},
+            not_found_exc=GmailDraftNotFoundError(f"Gmail Draft `{draft_id}` was not found."),
+            allow_retry=False,
+            raise_timeout_as_send_error=True,
+        )
+        raw_labels = payload.get("labelIds")
+        labels = (
+            tuple(str(lbl) for lbl in raw_labels)
+            if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes))
+            else ("SENT",)
+        )
+        return GmailSentMessageRecord(
+            gmail_message_id=str(payload.get("id") or ""),
+            thread_id=str(payload.get("threadId") or ""),
+            label_ids=labels,
+            reconciled=False,
+        )
+
+    async def send_message(
+        self,
+        *,
+        access_token: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord:
+        raw_mime = _build_raw_mime_message(
+            to_emails=to_emails,
+            subject=subject,
+            body_text=body_text,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+            idempotency_key=idempotency_key,
+        )
+        body: dict[str, object] = {"raw": raw_mime}
+        if thread_id:
+            body["threadId"] = thread_id
+        payload = await self._request_json(
+            method="POST",
+            access_token=access_token,
+            path="/users/me/messages/send",
+            json_body=body,
+            allow_retry=False,
+            raise_timeout_as_send_error=True,
+        )
+        raw_labels = payload.get("labelIds")
+        labels = (
+            tuple(str(lbl) for lbl in raw_labels)
+            if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes))
+            else ("SENT",)
+        )
+        return GmailSentMessageRecord(
+            gmail_message_id=str(payload.get("id") or ""),
+            thread_id=str(payload.get("threadId") or ""),
+            label_ids=labels,
+            reconciled=False,
+        )
+
+    async def find_sent_message_by_marker(
+        self,
+        *,
+        access_token: str,
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord | None:
+        page = await self.list_messages(
+            access_token=access_token,
+            query="in:sent",
+            max_results=10,
+        )
+        for msg_id in page.message_ids:
+            msg = await self.get_message(access_token=access_token, message_id=msg_id)
+            payload_obj = msg.get("payload")
+            if isinstance(payload_obj, Mapping):
+                raw_headers = payload_obj.get("headers")
+                if isinstance(raw_headers, Sequence) and not isinstance(raw_headers, (str, bytes)):
+                    for h in raw_headers:
+                        if (
+                            isinstance(h, Mapping)
+                            and str(h.get("name") or "").lower() == "x-omnibrief-idempotency-key"
+                            and str(h.get("value") or "") == idempotency_key
+                        ):
+                            raw_labels = msg.get("labelIds")
+                            labels = (
+                                tuple(str(lbl) for lbl in raw_labels)
+                                if isinstance(raw_labels, Sequence)
+                                and not isinstance(raw_labels, (str, bytes))
+                                else ("SENT",)
+                            )
+                            return GmailSentMessageRecord(
+                                gmail_message_id=str(msg.get("id") or msg_id),
+                                thread_id=str(msg.get("threadId") or ""),
+                                label_ids=labels,
+                                reconciled=True,
+                            )
+        return None
+
+    async def list_labels(self, *, access_token: str) -> list[GmailLabelRecord]:
+        payload = await self._get_json(access_token=access_token, path="/users/me/labels")
+        raw_labels = payload.get("labels")
+        items: list[GmailLabelRecord] = []
+        if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes)):
+            for entry in raw_labels:
+                if isinstance(entry, Mapping):
+                    lid = str(entry.get("id") or "")
+                    name = str(entry.get("name") or lid)
+                    ltype = str(entry.get("type") or "user").lower()
+                    if lid:
+                        items.append(GmailLabelRecord(id=lid, name=name, label_type=ltype))
+        return items
+
+    async def create_label(self, *, access_token: str, name: str) -> GmailLabelRecord:
+        payload = await self._request_json(
+            method="POST",
+            access_token=access_token,
+            path="/users/me/labels",
+            json_body={
+                "name": name.strip(),
+                "labelListVisibility": "labelShow",
+                "messageListVisibility": "show",
+            },
+            allow_retry=False,
+        )
+        return GmailLabelRecord(
+            id=str(payload.get("id") or name.strip()),
+            name=str(payload.get("name") or name.strip()),
+            label_type=str(payload.get("type") or "user").lower(),
+        )
+
+    async def modify_message_labels(
+        self,
+        *,
+        access_token: str,
+        gmail_message_id: str,
+        add_label_ids: Sequence[str] = (),
+        remove_label_ids: Sequence[str] = (),
+    ) -> GmailMessageLabelsRecord:
+        payload = await self._request_json(
+            method="POST",
+            access_token=access_token,
+            path=f"/users/me/messages/{gmail_message_id}/modify",
+            json_body={
+                "addLabelIds": [str(item) for item in add_label_ids if str(item)],
+                "removeLabelIds": [str(item) for item in remove_label_ids if str(item)],
+            },
+            allow_retry=False,
+        )
+        raw_labels = payload.get("labelIds")
+        labels = (
+            tuple(str(lbl) for lbl in raw_labels)
+            if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes))
+            else ()
+        )
+        raw_thread = payload.get("threadId")
+        return GmailMessageLabelsRecord(
+            gmail_message_id=str(payload.get("id") or gmail_message_id),
+            thread_id=str(raw_thread) if isinstance(raw_thread, str) and raw_thread else None,
+            label_ids=labels,
+        )
+
+    async def trash_message(
+        self,
+        *,
+        access_token: str,
+        gmail_message_id: str,
+    ) -> GmailTrashedMessageRecord:
+        """Move Gmail message to Trash (`messages.trash`). Permanent delete is forbidden."""
+        payload = await self._request_json(
+            method="POST",
+            access_token=access_token,
+            path=f"/users/me/messages/{gmail_message_id}/trash",
+            allow_retry=False,
+        )
+        raw_labels = payload.get("labelIds")
+        labels = (
+            tuple(str(lbl) for lbl in raw_labels)
+            if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes))
+            else ("TRASH",)
+        )
+        raw_thread = payload.get("threadId")
+        return GmailTrashedMessageRecord(
+            gmail_message_id=str(payload.get("id") or gmail_message_id),
+            thread_id=str(raw_thread) if isinstance(raw_thread, str) and raw_thread else None,
+            label_ids=labels,
         )

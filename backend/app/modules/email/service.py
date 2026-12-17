@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import TypeVar
+from typing import TypeVar, cast
 from uuid import UUID
 
 import httpx
@@ -17,17 +17,23 @@ from app.core.config import GmailOAuthSettings
 from app.core.crypto import CredentialDecryptionError, SecretBox
 from app.core.logging import log_event
 from app.modules.email.domain import (
+    GMAIL_COMPOSE_SCOPE,
+    GMAIL_MODIFY_SCOPE,
     ConnectionStatus,
     EmailSyncMode,
     EmailSyncTriggerType,
     EmailTrayFilter,
     FeedbackKind,
+    GmailOAuthScopeMode,
     TopicName,
     TrayName,
     build_gmail_authorize_url,
     compute_pkce_challenge,
     generate_oauth_state,
     generate_pkce_verifier,
+    has_gmail_compose_scope,
+    has_gmail_modify_scope,
+    has_gmail_write_scopes,
     sanitize_oauth_error_message,
 )
 from app.modules.email.drainer import EmailTriageDrainer
@@ -35,17 +41,24 @@ from app.modules.email.errors import (
     ClassifierNotConfiguredError,
     EmailNotFoundError,
     GmailApiError,
+    GmailDraftNotFoundError,
+    GmailDraftVersionConflictError,
     GmailHistoryExpiredError,
     GmailInvalidGrantError,
     GmailNotConnectedError,
     GmailOAuthExchangeError,
     GmailOAuthNotConfiguredError,
     GmailReauthRequiredError,
+    GmailSendTimeoutError,
     GmailUnauthorizedError,
+    GmailWriteScopeRequiredError,
 )
 from app.modules.email.oauth import OAuthStateCookieCodec
 from app.modules.email.ports import (
+    DraftUpdatePreviewRecord,
+    EmailActionAuditRecord,
     EmailConnectionRecord,
+    EmailLabelActionResult,
     EmailRepository,
     EmailStatsRecord,
     EmailSummaryRecord,
@@ -54,9 +67,13 @@ from app.modules.email.ports import (
     EmailTriageResetRecord,
     EmailTriageStateRecord,
     GmailClient,
+    GmailDraftRecord,
     GmailHistoryPage,
     GmailMessageListPage,
     GmailOAuthClient,
+    GmailReadClient,
+    GmailSentMessageRecord,
+    GmailTrashedMessageRecord,
     OAuthTokenBundle,
     UpsertEmailData,
 )
@@ -87,6 +104,10 @@ class EmailConnectionView:
     last_synced_at: datetime | None
     last_error: str | None
     oauth_configured: bool
+    can_write: bool = False
+    can_compose: bool = False
+    can_modify: bool = False
+    write_scope_notice: str | None = None
 
 
 def _serialize_token_bundle(bundle: OAuthTokenBundle) -> dict[str, object]:
@@ -138,7 +159,7 @@ class EmailService:
         oauth_client: GmailOAuthClient,
         gmail_oauth_settings: GmailOAuthSettings,
         secret_box: SecretBox,
-        gmail_client: GmailClient | None = None,
+        gmail_client: GmailClient | GmailReadClient | None = None,
         sync_config: EmailSyncConfig | None = None,
         drainer: EmailTriageDrainer | None = None,
     ) -> None:
@@ -169,8 +190,22 @@ class EmailService:
                 last_synced_at=None,
                 last_error=None,
                 oauth_configured=self._gmail_oauth_settings.is_configured,
+                can_write=False,
+                can_compose=False,
+                can_modify=False,
+                write_scope_notice="Connect Gmail to sync emails and enable Assistant actions.",
             )
         scopes = [item for item in (record.scopes or "").split() if item]
+        can_compose = has_gmail_compose_scope(scopes)
+        can_modify = has_gmail_modify_scope(scopes)
+        can_write = has_gmail_write_scopes(scopes)
+        notice: str | None = None
+        if record.status == "connected" and not can_write:
+            notice = (
+                "Kết nối Gmail hiện tại chỉ có quyền đọc (`gmail.readonly`). Hãy nâng cấp quyền "
+                "OAuth (`gmail.compose`, `gmail.modify`) để tạo Draft, gắn nhãn, gửi hoặc chuyển "
+                "thư vào Thùng rác."
+            )
         return EmailConnectionView(
             status=record.status,
             gmail_address=record.gmail_address,
@@ -178,6 +213,10 @@ class EmailService:
             last_synced_at=record.last_synced_at,
             last_error=record.last_error,
             oauth_configured=self._gmail_oauth_settings.is_configured,
+            can_write=can_write,
+            can_compose=can_compose,
+            can_modify=can_modify,
+            write_scope_notice=notice,
         )
 
     async def get_connection_status(self, *, actor: ActorContext) -> EmailConnectionView:
@@ -185,7 +224,12 @@ class EmailService:
         record = await self._repository.get_connection(owner_id=actor.user_id)
         return self._to_connection_view(record)
 
-    async def start_oauth(self, *, actor: ActorContext) -> tuple[str, str]:
+    async def start_oauth(
+        self,
+        *,
+        actor: ActorContext,
+        scope_mode: GmailOAuthScopeMode = "readonly",
+    ) -> tuple[str, str]:
         """Generate PKCE + CSRF state cookie and return `(authorize_url, cookie_value)`."""
         if not self._gmail_oauth_settings.is_configured or not self._gmail_oauth_settings.client_id:
             raise GmailOAuthNotConfiguredError(
@@ -202,11 +246,13 @@ class EmailService:
             redirect_uri=self._gmail_oauth_settings.redirect_uri,
             state=state,
             code_challenge=challenge,
+            scope_mode=scope_mode,
         )
         cookie_value = self._state_codec.encode(
             state=state,
             code_verifier=verifier,
             owner_id=actor.user_id,
+            scope_mode=scope_mode,
         )
         return authorize_url, cookie_value
 
@@ -223,7 +269,7 @@ class EmailService:
         if error:
             raise GmailOAuthExchangeError(sanitize_oauth_error_message(error))
 
-        code_verifier = self._state_codec.decode_and_verify(
+        code_verifier, scope_mode = self._state_codec.decode_and_verify_with_scope(
             cookie_value=cookie_value,
             state=state,
             expected_owner_id=actor.user_id,
@@ -235,6 +281,7 @@ class EmailService:
             code=code.strip(),
             code_verifier=code_verifier,
             redirect_uri=self._gmail_oauth_settings.redirect_uri,
+            allow_write_scopes=(scope_mode == "write"),
         )
 
         # Preserve any prior refresh_token if Google omitted it during a reconnect flow.
@@ -981,6 +1028,539 @@ class EmailService:
                 total_count=total_count,
             )
             raise
+
+    # ------------------------------------------------------------------
+    # Wave 2 Gmail Write Operations (Tickets 9, 10, 11)
+    # ------------------------------------------------------------------
+
+    async def _require_write_token(
+        self,
+        *,
+        actor: ActorContext,
+        required_scope: str,
+    ) -> tuple[str, GmailClient]:
+        if self._gmail_client is None:
+            raise GmailApiError("Gmail client is not configured on the server.")
+        record = await self._repository.get_connection(owner_id=actor.user_id)
+        if record is None or record.status == "disconnected" or not record.encrypted_tokens:
+            raise GmailNotConnectedError("Gmail account is not connected.")
+        if record.status == "needs_reauth":
+            raise GmailReauthRequiredError(
+                record.last_error or "Gmail authorization expired. Reconnect Gmail first."
+            )
+        scopes = [item for item in (record.scopes or "").split() if item]
+        has_req = (
+            has_gmail_compose_scope(scopes)
+            if required_scope == GMAIL_COMPOSE_SCOPE
+            else has_gmail_modify_scope(scopes)
+        )
+        if not has_req:
+            raise GmailWriteScopeRequiredError(
+                "Kết nối Gmail hiện tại chỉ có quyền đọc (`gmail.readonly`). "
+                "Vui lòng nhấn Nâng cấp quyền OAuth Gmail (`gmail.compose` + `gmail.modify`) "
+                "trước khi thực hiện thao tác ghi."
+            )
+        token = await self.get_valid_access_token(actor=actor)
+        return token, cast(GmailClient, self._gmail_client)
+
+    async def _call_gmail_with_refresh(
+        self,
+        *,
+        actor: ActorContext,
+        required_scope: str,
+        fn: Callable[[GmailClient, str], Awaitable[_T]],
+    ) -> _T:
+        token, client = await self._require_write_token(actor=actor, required_scope=required_scope)
+        try:
+            return await fn(client, token)
+        except GmailUnauthorizedError:
+            refreshed = await self.get_valid_access_token(
+                actor=actor,
+                force_refresh=True,
+                failed_access_token=token,
+            )
+            return await fn(client, refreshed)
+
+    async def resolve_email_for_action(
+        self,
+        *,
+        actor: ActorContext,
+        email_id_or_gmail_id: str,
+    ) -> EmailSummaryRecord:
+        """Resolve an Owner-scoped synced Email by OmniBrief UUID or `gmail_message_id`."""
+        cleaned = email_id_or_gmail_id.strip()
+        if not cleaned:
+            raise EmailNotFoundError("Email identifier must not be empty.")
+        try:
+            email_uuid = UUID(cleaned)
+        except ValueError:
+            email_uuid = None
+
+        record: EmailSummaryRecord | None = None
+        if email_uuid is not None:
+            record = await self._repository.get_email_by_id(
+                owner_id=actor.user_id, email_id=email_uuid
+            )
+        if record is None:
+            record = await self._repository.get_email_by_gmail_message_id(
+                owner_id=actor.user_id, gmail_message_id=cleaned
+            )
+        if record is None:
+            raise EmailNotFoundError("Email was not found for this Owner.")
+        return record
+
+    async def create_draft(
+        self,
+        *,
+        actor: ActorContext,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        trace_id: str | None = None,
+    ) -> GmailDraftRecord:
+        """Create a new Gmail Draft scoped to the Owner and optional `thread_id`."""
+        cleaned_to = [item.strip() for item in to_emails if item.strip()]
+        cleaned_cc = [item.strip() for item in cc_emails if item.strip()]
+        cleaned_bcc = [item.strip() for item in bcc_emails if item.strip()]
+        draft = await self._call_gmail_with_refresh(
+            actor=actor,
+            required_scope=GMAIL_COMPOSE_SCOPE,
+            fn=lambda client, tok: client.create_draft(
+                access_token=tok,
+                to_emails=cleaned_to,
+                subject=subject,
+                body_text=body_text,
+                thread_id=thread_id,
+                cc_emails=cleaned_cc,
+                bcc_emails=cleaned_bcc,
+            ),
+        )
+        await self._repository.record_action_audit(
+            owner_id=actor.user_id,
+            action_type="draft_create",
+            status="succeeded",
+            gmail_draft_id=draft.draft_id,
+            gmail_message_id=draft.message_id,
+            thread_id=draft.thread_id,
+            safe_summary={
+                "recipient_count": len(cleaned_to),
+                "version_token": draft.version_token,
+            },
+            trace_id=trace_id,
+        )
+        return draft
+
+    async def get_draft(self, *, actor: ActorContext, draft_id: str) -> GmailDraftRecord:
+        """Fetch live Gmail Draft snapshot and version token."""
+        return await self._call_gmail_with_refresh(
+            actor=actor,
+            required_scope=GMAIL_COMPOSE_SCOPE,
+            fn=lambda client, tok: client.get_draft(access_token=tok, draft_id=draft_id.strip()),
+        )
+
+    async def preview_draft_update(
+        self,
+        *,
+        actor: ActorContext,
+        draft_id: str,
+        to_emails: Sequence[str] | None = None,
+        subject: str | None = None,
+        body_text: str | None = None,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] | None = None,
+        bcc_emails: Sequence[str] | None = None,
+    ) -> DraftUpdatePreviewRecord:
+        """Compute non-mutating before/after preview bound to current `version_token`."""
+        current = await self.get_draft(actor=actor, draft_id=draft_id)
+        resolved_to = (
+            tuple(item.strip() for item in to_emails if item.strip())
+            if to_emails is not None and len(to_emails) > 0
+            else current.to_emails
+        )
+        resolved_cc = (
+            tuple(item.strip() for item in cc_emails if item.strip())
+            if cc_emails is not None
+            else current.cc_emails
+        )
+        resolved_bcc = (
+            tuple(item.strip() for item in bcc_emails if item.strip())
+            if bcc_emails is not None
+            else current.bcc_emails
+        )
+        return DraftUpdatePreviewRecord(
+            draft_id=current.draft_id,
+            thread_id=thread_id if thread_id is not None else current.thread_id,
+            base_version=current.version_token,
+            to_emails=resolved_to,
+            cc_emails=resolved_cc,
+            bcc_emails=resolved_bcc,
+            current_subject=current.subject,
+            proposed_subject=subject
+            if subject is not None and subject.strip()
+            else current.subject,
+            current_body=current.body_text,
+            proposed_body=body_text if body_text is not None else current.body_text,
+        )
+
+    async def apply_draft_update(
+        self,
+        *,
+        actor: ActorContext,
+        draft_id: str,
+        expected_version: str,
+        to_emails: Sequence[str],
+        subject: str,
+        body_text: str,
+        thread_id: str | None = None,
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        trace_id: str | None = None,
+    ) -> GmailDraftRecord:
+        """Update existing Gmail Draft ONLY if live `version_token` matches `expected_version`."""
+        cleaned_id = draft_id.strip()
+        live = await self.get_draft(actor=actor, draft_id=cleaned_id)
+        if live.version_token != expected_version.strip():
+            await self._repository.record_action_audit(
+                owner_id=actor.user_id,
+                action_type="draft_update",
+                status="conflict",
+                gmail_draft_id=cleaned_id,
+                thread_id=live.thread_id,
+                safe_summary={
+                    "expected_version": expected_version,
+                    "actual_version": live.version_token,
+                },
+                trace_id=trace_id,
+            )
+            raise GmailDraftVersionConflictError(
+                "Gmail Draft was modified externally since preview was created. "
+                "Please refresh preview before applying."
+            )
+
+        cleaned_to = [item.strip() for item in to_emails if item.strip()] or list(live.to_emails)
+        cleaned_cc = [item.strip() for item in cc_emails if item.strip()]
+        cleaned_bcc = [item.strip() for item in bcc_emails if item.strip()]
+        resolved_thread = thread_id if thread_id is not None else live.thread_id
+        updated = await self._call_gmail_with_refresh(
+            actor=actor,
+            required_scope=GMAIL_COMPOSE_SCOPE,
+            fn=lambda client, tok: client.update_draft(
+                access_token=tok,
+                draft_id=cleaned_id,
+                to_emails=cleaned_to,
+                subject=subject,
+                body_text=body_text,
+                thread_id=resolved_thread,
+                cc_emails=cleaned_cc,
+                bcc_emails=cleaned_bcc,
+            ),
+        )
+        await self._repository.record_action_audit(
+            owner_id=actor.user_id,
+            action_type="draft_update",
+            status="succeeded",
+            gmail_draft_id=updated.draft_id,
+            gmail_message_id=updated.message_id,
+            thread_id=updated.thread_id,
+            safe_summary={
+                "base_version": expected_version,
+                "new_version": updated.version_token,
+            },
+            trace_id=trace_id,
+        )
+        return updated
+
+    async def send_email_approved(
+        self,
+        *,
+        actor: ActorContext,
+        approval_id: UUID,
+        idempotency_key: str,
+        draft_id: str | None = None,
+        expected_draft_version: str | None = None,
+        to_emails: Sequence[str] = (),
+        cc_emails: Sequence[str] = (),
+        bcc_emails: Sequence[str] = (),
+        subject: str = "",
+        body_text: str = "",
+        thread_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> GmailSentMessageRecord:
+        """Execute approved `send_email` once with draft version & timeout checks."""
+        if draft_id:
+            cleaned_draft_id = draft_id.strip()
+            live_draft = await self.get_draft(actor=actor, draft_id=cleaned_draft_id)
+            if (
+                expected_draft_version is not None
+                and live_draft.version_token != expected_draft_version.strip()
+            ):
+                await self._repository.record_action_audit(
+                    owner_id=actor.user_id,
+                    action_type="send_email",
+                    status="conflict",
+                    gmail_draft_id=cleaned_draft_id,
+                    thread_id=live_draft.thread_id,
+                    approval_id=approval_id,
+                    safe_summary={
+                        "expected_version": expected_draft_version,
+                        "actual_version": live_draft.version_token,
+                    },
+                    trace_id=trace_id,
+                )
+                raise GmailDraftVersionConflictError(
+                    "Gmail Draft changed after Approval Request was created. "
+                    "Please review and approve again."
+                )
+
+        try:
+            if draft_id:
+                cleaned_draft_id = draft_id.strip()
+                sent = await self._call_gmail_with_refresh(
+                    actor=actor,
+                    required_scope=GMAIL_COMPOSE_SCOPE,
+                    fn=lambda client, tok: client.send_draft(
+                        access_token=tok,
+                        draft_id=cleaned_draft_id,
+                        idempotency_key=idempotency_key,
+                    ),
+                )
+            else:
+                cleaned_to = [item.strip() for item in to_emails if item.strip()]
+                cleaned_cc = [item.strip() for item in cc_emails if item.strip()]
+                cleaned_bcc = [item.strip() for item in bcc_emails if item.strip()]
+                sent = await self._call_gmail_with_refresh(
+                    actor=actor,
+                    required_scope=GMAIL_COMPOSE_SCOPE,
+                    fn=lambda client, tok: client.send_message(
+                        access_token=tok,
+                        to_emails=cleaned_to,
+                        subject=subject,
+                        body_text=body_text,
+                        thread_id=thread_id,
+                        cc_emails=cleaned_cc,
+                        bcc_emails=cleaned_bcc,
+                        idempotency_key=idempotency_key,
+                    ),
+                )
+        except GmailSendTimeoutError as timeout_exc:
+            reconciled = await self._reconcile_timed_out_send(
+                actor=actor,
+                draft_id=draft_id,
+                idempotency_key=idempotency_key,
+            )
+            if reconciled is not None:
+                await self._repository.record_action_audit(
+                    owner_id=actor.user_id,
+                    action_type="send_email",
+                    status="reconciled",
+                    gmail_message_id=reconciled.gmail_message_id,
+                    gmail_draft_id=draft_id,
+                    thread_id=reconciled.thread_id,
+                    approval_id=approval_id,
+                    safe_summary={"reconciled": True, "idempotency_key": idempotency_key[:16]},
+                    trace_id=trace_id,
+                )
+                return reconciled
+            await self._repository.record_action_audit(
+                owner_id=actor.user_id,
+                action_type="send_email",
+                status="failed",
+                gmail_draft_id=draft_id,
+                approval_id=approval_id,
+                safe_summary={"reason": "timeout_unconfirmed"},
+                trace_id=trace_id,
+            )
+            raise GmailSendTimeoutError(
+                "Gmail send timed out and delivery could not be confirmed automatically. "
+                "Check Sent folder before creating a new request."
+            ) from timeout_exc
+
+        await self._repository.record_action_audit(
+            owner_id=actor.user_id,
+            action_type="send_email",
+            status="succeeded",
+            gmail_message_id=sent.gmail_message_id,
+            gmail_draft_id=draft_id,
+            thread_id=sent.thread_id,
+            approval_id=approval_id,
+            safe_summary={"reconciled": False},
+            trace_id=trace_id,
+        )
+        return sent
+
+    async def _reconcile_timed_out_send(
+        self,
+        *,
+        actor: ActorContext,
+        draft_id: str | None,
+        idempotency_key: str,
+    ) -> GmailSentMessageRecord | None:
+        token, client = await self._require_write_token(
+            actor=actor, required_scope=GMAIL_COMPOSE_SCOPE
+        )
+        matched = await client.find_sent_message_by_marker(
+            access_token=token,
+            idempotency_key=idempotency_key,
+        )
+        if matched is not None:
+            return replace(matched, reconciled=True)
+        if draft_id:
+            try:
+                live = await client.get_draft(access_token=token, draft_id=draft_id.strip())
+                del live
+                # Draft still exists -> not sent
+                return None
+            except GmailDraftNotFoundError:
+                # Draft disappeared upon send timeout: check latest SENT list
+                page = await client.list_messages(
+                    access_token=token, query="in:sent", max_results=3
+                )
+                if page.message_ids:
+                    msg = await client.get_message(
+                        access_token=token, message_id=page.message_ids[0]
+                    )
+                    return GmailSentMessageRecord(
+                        gmail_message_id=str(msg.get("id") or page.message_ids[0]),
+                        thread_id=str(msg.get("threadId") or ""),
+                        label_ids=("SENT",),
+                        reconciled=True,
+                    )
+        return None
+
+    async def label_or_archive_email(
+        self,
+        *,
+        actor: ActorContext,
+        email_id_or_gmail_id: str,
+        add_labels: Sequence[str] = (),
+        remove_labels: Sequence[str] = (),
+        archive: bool = False,
+        trace_id: str | None = None,
+    ) -> EmailLabelActionResult:
+        """Apply Gmail labels and/or remove `INBOX` (Archive) without altering local Tray."""
+        email_record = await self.resolve_email_for_action(
+            actor=actor,
+            email_id_or_gmail_id=email_id_or_gmail_id,
+        )
+        token, client = await self._require_write_token(
+            actor=actor, required_scope=GMAIL_MODIFY_SCOPE
+        )
+
+        requested_add = [item.strip() for item in add_labels if item.strip()]
+        requested_remove = [item.strip() for item in remove_labels if item.strip()]
+        if archive and "INBOX" not in {r.upper() for r in requested_remove}:
+            requested_remove.append("INBOX")
+
+        resolved_add_ids: list[str] = []
+        resolved_remove_ids: list[str] = []
+        label_name_by_id: dict[str, str] = {}
+
+        if requested_add or requested_remove:
+            existing_labels = await client.list_labels(access_token=token)
+            by_name_lower = {lbl.name.lower(): lbl for lbl in existing_labels}
+            by_id_upper = {lbl.id.upper(): lbl for lbl in existing_labels}
+            for lbl in existing_labels:
+                label_name_by_id[lbl.id] = lbl.name
+
+            for name in requested_add:
+                existing = by_id_upper.get(name.upper()) or by_name_lower.get(name.lower())
+                if existing is None:
+                    existing = await client.create_label(access_token=token, name=name)
+                    label_name_by_id[existing.id] = existing.name
+                    by_name_lower[existing.name.lower()] = existing
+                resolved_add_ids.append(existing.id)
+
+            for name in requested_remove:
+                existing = by_id_upper.get(name.upper()) or by_name_lower.get(name.lower())
+                resolved_remove_ids.append(existing.id if existing is not None else name)
+
+        modified = await self._call_gmail_with_refresh(
+            actor=actor,
+            required_scope=GMAIL_MODIFY_SCOPE,
+            fn=lambda c, tok: c.modify_message_labels(
+                access_token=tok,
+                gmail_message_id=email_record.gmail_message_id,
+                add_label_ids=resolved_add_ids,
+                remove_label_ids=resolved_remove_ids,
+            ),
+        )
+        current_names = tuple(label_name_by_id.get(lid, lid) for lid in modified.label_ids)
+        is_archived = archive or (
+            "INBOX" in resolved_remove_ids and "INBOX" not in modified.label_ids
+        )
+        audit = await self._repository.record_action_audit(
+            owner_id=actor.user_id,
+            action_type="label_or_archive",
+            status="succeeded",
+            target_email_id=email_record.id,
+            gmail_message_id=email_record.gmail_message_id,
+            thread_id=email_record.thread_id,
+            safe_summary={
+                "added_labels": requested_add,
+                "removed_labels": requested_remove,
+                "archived": is_archived,
+            },
+            trace_id=trace_id,
+        )
+        return EmailLabelActionResult(
+            email_id=email_record.id,
+            gmail_message_id=email_record.gmail_message_id,
+            thread_id=email_record.thread_id,
+            added_labels=tuple(requested_add),
+            removed_labels=tuple(requested_remove),
+            current_labels=current_names,
+            archived=is_archived,
+            audit_id=audit.id,
+        )
+
+    async def trash_email_approved(
+        self,
+        *,
+        actor: ActorContext,
+        approval_id: UUID,
+        email_id_or_gmail_id: str,
+        trace_id: str | None = None,
+    ) -> GmailTrashedMessageRecord:
+        """Move an Owner's Email to Gmail Trash after HITL approval (permanent delete forbidden)."""
+        email_record = await self.resolve_email_for_action(
+            actor=actor,
+            email_id_or_gmail_id=email_id_or_gmail_id,
+        )
+        trashed = await self._call_gmail_with_refresh(
+            actor=actor,
+            required_scope=GMAIL_MODIFY_SCOPE,
+            fn=lambda c, tok: c.trash_message(
+                access_token=tok,
+                gmail_message_id=email_record.gmail_message_id,
+            ),
+        )
+        await self._repository.record_action_audit(
+            owner_id=actor.user_id,
+            action_type="trash_email",
+            status="succeeded",
+            target_email_id=email_record.id,
+            gmail_message_id=email_record.gmail_message_id,
+            thread_id=email_record.thread_id,
+            approval_id=approval_id,
+            safe_summary={"trash_only": True, "label_ids": list(trashed.label_ids)},
+            trace_id=trace_id,
+        )
+        return trashed
+
+    async def list_action_audits(
+        self,
+        *,
+        actor: ActorContext,
+        limit: int = 50,
+    ) -> list[EmailActionAuditRecord]:
+        """Return safe Wave 2 Gmail action audit entries for the Owner."""
+        return await self._repository.list_action_audits(
+            owner_id=actor.user_id,
+            limit=limit,
+        )
 
 
 class _SyncGmailRunner:
