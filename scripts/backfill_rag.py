@@ -232,6 +232,20 @@ async def run_backfill(
                 report[dom] = counts
                 continue
 
+            if (
+                dom == "cv"
+                and _is_cloud_url(agent_settings.embedding_base_url)
+                and not agent_settings.allow_cloud_for_cv
+            ):
+                print(
+                    "Skipping cv RAG backfill: cloud embedding blocked while "
+                    "AGENT_ALLOW_CLOUD_FOR_CV=false.",
+                    file=sys.stderr,
+                )
+                counts["skipped_privacy_policy"] = len(docs)
+                report[dom] = counts
+                continue
+
             for start in range(0, len(docs), max(1, batch_size)):
                 batch: Sequence[SourceDocument] = docs[start : start + max(1, batch_size)]
                 for doc in batch:

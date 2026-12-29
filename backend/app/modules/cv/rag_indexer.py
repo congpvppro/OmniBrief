@@ -2,16 +2,45 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlparse
 from uuid import UUID
 
 from agent.config import AgentSettings
-from agent.contracts.rag import ChunkStorePort
+from agent.contracts.rag import ChunkStorePort, EmbeddingPort
 from agent.models.embedding import OpenAICompatibleEmbeddingAdapter
 from agent.rag.index import InMemoryChunkStore, PostgresPgVectorChunkStore, RagIndexer
 from agent.rag.ingestion import build_master_cv_document
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.modules.cv.domain import MasterCvRecord
+
+
+def _is_cloud_url(base_url: str) -> bool:
+    host = (urlparse(base_url.strip()).hostname or "").lower()
+    return host not in {"localhost", "127.0.0.1", "::1"}
+
+
+class _KeywordOnlyEmbeddingAdapter:
+    """Blocks cloud embedding calls when `AGENT_ALLOW_CLOUD_FOR_CV=false`."""
+
+    def __init__(self, *, version: str) -> None:
+        self._version = version
+
+    @property
+    def is_configured(self) -> bool:
+        return False
+
+    @property
+    def version(self) -> str:
+        return self._version
+
+    async def embed_text(self, text: str) -> list[float] | None:
+        _ = text
+        return None
+
+    async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        _ = texts
+        return []
 
 
 class RagMasterCvIndexer:
@@ -34,7 +63,11 @@ class RagMasterCvIndexer:
                 else InMemoryChunkStore()
             )
         )
-        embedder = OpenAICompatibleEmbeddingAdapter(settings=settings)
+        embedder: EmbeddingPort = (
+            _KeywordOnlyEmbeddingAdapter(version=settings.embedding_version)
+            if _is_cloud_url(settings.embedding_base_url) and not settings.allow_cloud_for_cv
+            else OpenAICompatibleEmbeddingAdapter(settings=settings)
+        )
         self._indexer = RagIndexer(
             chunk_store=store,
             embedding_port=embedder,
