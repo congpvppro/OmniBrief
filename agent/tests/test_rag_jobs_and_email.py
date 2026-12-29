@@ -11,7 +11,6 @@ from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
 from agent.rag.index import InMemoryChunkStore, RagIndexer
 from agent.rag.ingestion import build_email_document, build_job_document
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 
 
@@ -34,7 +33,8 @@ async def test_jobs_rag_filtering_status_change_and_deadline_pruning() -> None:
         chunk_overlap=16,
     )
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(chunk_store=store, embedding_port=embedder),
+        chunk_store=store,
+        embedding_port=embedder,
         tracer=LangSmithTracer(sink=InMemoryTraceSink()),
     )
 
@@ -164,7 +164,8 @@ async def test_email_rag_sender_filter_deep_deadline_spam_skip_and_trace_redacti
         chunk_overlap=15,
     )
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(chunk_store=store, embedding_port=embedder),
+        chunk_store=store,
+        embedding_port=embedder,
         tracer=tracer,
     )
 

@@ -94,6 +94,7 @@ class RagQueryResult:
     retrieval_mode: Literal["hybrid", "vector", "keyword", "none"]
     evidence: tuple[EvidenceReference, ...] = ()
     error_message: str | None = None
+    rewritten_query: str | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,7 @@ class ToolCallRequest:
     id: str
     name: str
     arguments: dict[str, Any]
+    extra_content: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -212,14 +214,3 @@ class ChunkStorePort(Protocol):
     async def list_source_chunks(
         self, *, owner_id: UUID, domain: CorpusDomain, source_id: UUID
     ) -> list[ChunkRecord]: ...
-
-
-class SourceLifecyclePort(Protocol):
-    """Port verifying retrieved chunks against live backend source existence and `content_hash`."""
-
-    async def filter_valid_evidence(
-        self,
-        *,
-        owner_id: UUID,
-        candidates: Sequence[EvidenceReference],
-    ) -> list[EvidenceReference]: ...

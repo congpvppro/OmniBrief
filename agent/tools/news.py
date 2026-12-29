@@ -26,7 +26,11 @@ class SearchAiNewsInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(min_length=1, max_length=300, description="Topic or keyword query.")
+    query: str = Field(
+        default="",
+        max_length=300,
+        description="Topic or keyword query (may be empty to list recent Articles).",
+    )
     limit: int = Field(default=5, ge=1, le=20, description="Max Articles to return.")
 
 
@@ -55,7 +59,7 @@ def build_news_tools(
     """Build actor-bound read-only tools for AI News."""
     active_tracer = tracer or LangSmithTracer()
 
-    async def _search_ai_news(query: str, limit: int = 5) -> str:
+    async def _search_ai_news(query: str = "", limit: int = 5) -> str:
         if not check_actor_valid(actor):
             return unauthorized_tool_json()
         async with active_tracer.trace_span(
@@ -221,7 +225,11 @@ def build_news_tools(
         StructuredTool.from_function(
             coroutine=_search_ai_news,
             name="search_ai_news",
-            description="Search curated AI News Articles by keyword or topic.",
+            description=(
+                "List or browse recent curated AI News Articles (titles, short summaries, "
+                "scores, IDs). For full text chain `get_article_detail`; for deep content "
+                "lookups or cross-article synthesis use `rag_search_knowledge(domains=['news'])`."
+            ),
             args_schema=SearchAiNewsInput,
             metadata={"risk_level": "read"},
         ),

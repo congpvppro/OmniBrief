@@ -32,7 +32,6 @@ from agent.contracts.tools import WebSearchHit  # noqa: E402
 from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer  # noqa: E402
 from agent.rag.index import InMemoryChunkStore  # noqa: E402
 from agent.rag.query_engine import OmniBriefQueryEngine  # noqa: E402
-from agent.rag.retriever import HybridRagRetriever  # noqa: E402
 from agent.workflows.graph import AssistantRuntime  # noqa: E402
 
 from app.core.actor import ActorContext  # noqa: E402
@@ -1583,10 +1582,8 @@ class _E2EAssistantRunner:
         )
         tracer = LangSmithTracer(sink=InMemoryTraceSink())
         query_engine = OmniBriefQueryEngine(
-            retriever=HybridRagRetriever(
-                chunk_store=InMemoryChunkStore(),
-                embedding_port=_E2ESemanticEmbeddingPort(),
-            ),
+            chunk_store=InMemoryChunkStore(),
+            embedding_port=_E2ESemanticEmbeddingPort(),
             tracer=tracer,
             max_top_k=agent_settings.max_rag_top_k,
         )

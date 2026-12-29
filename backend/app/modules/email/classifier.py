@@ -127,8 +127,17 @@ def format_email_state_block(email: EmailTriageInput, *, max_body_chars: int = 4
     )
 
 
+def _is_gemini_decisions_url(base_url: str) -> bool:
+    cleaned = base_url.strip().lower().rstrip("/")
+    return cleaned.endswith("/decisions") or "generativelanguage.googleapis.com" in cleaned
+
+
 def _resolve_systemone_endpoint(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
+    if _is_gemini_decisions_url(cleaned):
+        if cleaned.endswith("/decisions"):
+            return cleaned
+        return f"{cleaned}/v1beta/decisions"
     if cleaned.endswith("/v1/systemone"):
         return cleaned
     return f"{cleaned}/v1/systemone"
@@ -223,7 +232,7 @@ def _parse_systemone_response(payload: dict[str, Any], *, default_model: str) ->
     raw_score = urgency_ans.get("score")
     if not isinstance(raw_score, (int, float)) or isinstance(raw_score, bool):
         raise ClassifierOutputError("Jev `/v1/systemone` response returned invalid `urgency`.")
-    # TypeSafe `score` returns 0-indexed level (`0.0..4.0` for 5 criteria) -> map to 1..5.
+    # Decision `score` returns 0-indexed level (`0.0..4.0` for 5 criteria) -> map to 1..5.
     urgency = max(1, min(5, int(round(float(raw_score))) + 1))
 
     raw_noul = personal_ans.get("noul")
@@ -234,7 +243,9 @@ def _parse_systemone_response(payload: dict[str, Any], *, default_model: str) ->
     usage = payload.get("usage")
     input_tokens: int | None = None
     if isinstance(usage, dict):
-        raw_tokens = usage.get("input_tokens")
+        raw_tokens = usage.get("total_input_tokens")
+        if raw_tokens is None:
+            raw_tokens = usage.get("input_tokens")
         if raw_tokens is None:
             raw_tokens = usage.get("prompt_tokens")
         if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens >= 0:
@@ -265,6 +276,8 @@ def _extract_safe_upstream_error(response: httpx.Response) -> tuple[str | None, 
         payload = response.json()
     except ValueError:
         return None, None
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        payload = payload[0]
     if not isinstance(payload, dict):
         return None, None
 
@@ -319,14 +332,18 @@ class JevEmailClassifier:
                 "JEV_API_KEY must be configured when using the Jev email classifier."
             )
 
+        use_gemini_protocol = _is_gemini_decisions_url(self._settings.base_url)
         endpoint = _resolve_systemone_endpoint(self._settings.base_url)
-        headers = {
-            "Authorization": f"Bearer {self._settings.api_key.get_secret_value()}",
-            "Content-Type": "application/json",
-        }
+        api_key = self._settings.api_key.get_secret_value()
+        headers = (
+            {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+            if use_gemini_protocol
+            else {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        )
+        input_key = "input" if use_gemini_protocol else "state"
         body = {
             "model": self._settings.model,
-            "state": format_email_state_block(email, max_body_chars=self._max_body_chars),
+            input_key: format_email_state_block(email, max_body_chars=self._max_body_chars),
             "questions": _build_jev_questions(),
         }
 
@@ -578,7 +595,7 @@ def build_email_classifier(
     email_settings: EmailSettings,
     http_client: httpx.AsyncClient,
 ) -> EmailClassifier:
-    """Select Jev `/v1/systemone` or Groq LLM classifier from `EMAIL_CLASSIFIER_PROVIDER`."""
+    """Select Jev/Gemini Decisions or LLM classifier from `EMAIL_CLASSIFIER_PROVIDER`."""
     provider = email_settings.classifier_provider
     if provider == "jev" or (provider == "auto" and jev_settings.api_key is not None):
         return JevEmailClassifier(

@@ -17,7 +17,6 @@ from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
 from agent.rag.index import InMemoryChunkStore, RagIndexer
 from agent.rag.ingestion import build_email_document, build_news_document
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 from agent.tests.test_wave1_tools_and_crag import (
     _FakeEmailReadPort,
@@ -70,6 +69,7 @@ def _build_runtime(
     *,
     chat_model: _ScriptedChatModel,
     store: InMemoryChunkStore | None = None,
+    jobs_port: _FakeJobsPort | None = None,
     web_port: _FakeWebSearchPort | None = None,
     checkpointer: MemorySaver | None = None,
     sink: InMemoryTraceSink | None = None,
@@ -79,7 +79,8 @@ def _build_runtime(
     active_sink = sink or InMemoryTraceSink()
     tracer = LangSmithTracer(sink=active_sink)
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(chunk_store=active_store, embedding_port=embedder),
+        chunk_store=active_store,
+        embedding_port=embedder,
         tracer=tracer,
     )
     return AssistantRuntime(
@@ -88,7 +89,7 @@ def _build_runtime(
         query_engine=engine,
         news_port=_FakeNewsPort(uuid4()),
         email_port=_FakeEmailReadPort(uuid4()),
-        jobs_port=_FakeJobsPort(uuid4()),
+        jobs_port=jobs_port or _FakeJobsPort(uuid4()),
         web_search_port=web_port or _FakeWebSearchPort(),
         tracer=tracer,
         checkpointer=checkpointer or MemorySaver(),
@@ -147,8 +148,11 @@ async def test_graph_crag_public_empty_rag_triggers_rewrite_then_tavily_fallback
         )
     ]
     done = [ev for ev in events if ev.kind == "done"][-1].data
-    assert "query_rewrite" in done["route_trace"]
     assert "tavily_fallback" in done["route_trace"]
+    assert any(
+        tc["name"] == "rag_search_knowledge" and "rewritten_query" in str(tc.get("output") or "")
+        for tc in done["tool_call_details"]
+    )
     assert len(web_port.calls) == 1
     assert any(
         ev.get("canonical_url") == "https://tavily-source.example.com/ai-update"
@@ -316,3 +320,140 @@ async def test_graph_email_evidence_and_redacted_langsmith_span() -> None:
     assert "2026-12-20" in res.answer
     assert any(ev["domain"] == "email" for ev in res.evidence)
     assert "2026-12-20" not in repr(sink.events)
+
+
+async def test_graph_jobs_search_chains_to_get_job_detail_in_single_turn() -> None:
+    actor = _make_actor()
+    job_id = uuid4()
+    model = _ScriptedChatModel(
+        [
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="c_search",
+                        name="search_jobs",
+                        arguments={"query": "AI", "work_mode": "remote"},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="c_detail",
+                        name="get_job_detail",
+                        arguments={"posting_id": str(job_id)},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content=(
+                    "Vị trí AI Agent Engineer tại OmniLabs (Remote) yêu cầu: "
+                    "Build LangGraph + LlamaIndex systems."
+                ),
+                model="fake-groq",
+            ),
+        ]
+    )
+    runtime = _build_runtime(chat_model=model, jobs_port=_FakeJobsPort(job_id))
+
+    result = await runtime.invoke_turn(
+        actor=actor,
+        session_id="sess-jobs-chain",
+        user_message="Xem chi tiết yêu cầu của vị trí AI Engineer remote",
+    )
+    assert result.route_trace.count("tools_node") == 2
+    system_prompt = model.calls[0]["messages"][0]["content"]
+    assert "get_job_detail" in system_prompt
+    assert any(
+        ev.get("domain") == "jobs"
+        and ev.get("source_id") == str(job_id)
+        and "Build LangGraph + LlamaIndex systems." in str(ev.get("excerpt", ""))
+        for ev in result.evidence
+    )
+    assert "Build LangGraph + LlamaIndex systems." in result.answer
+
+
+async def test_graph_partial_rag_allows_tavily_fallback_and_single_rewrite() -> None:
+    actor = _make_actor()
+    store = InMemoryChunkStore()
+    embedder = FakeSemanticEmbeddingPort()
+    indexer = RagIndexer(chunk_store=store, embedding_port=embedder)
+    article_id = uuid4()
+    news_doc = build_news_document(
+        owner_id=actor.user_id,
+        article_id=article_id,
+        title="OpenAI GPT-5 release",
+        canonical_url="https://ai.example.com/openai-gpt5",
+        summary="OpenAI GPT-5 release highlights.",
+        raw_content="OpenAI GPT-5 release brings stronger reasoning benchmarks.",
+        source_name="Lab",
+        source_type="rss",
+        published_at=datetime(2026, 12, 13, 8, 0, tzinfo=UTC),
+    )
+    await indexer.upsert_document(news_doc)
+
+    web_port = _FakeWebSearchPort()
+    model = _ScriptedChatModel(
+        [
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="c_rag",
+                        name="rag_search_knowledge",
+                        arguments={"query": "OpenAI GPT-5 release", "domains": ["news"]},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="c_web_1",
+                        name="tavily_web_search",
+                        arguments={"query": "Anthropic Claude update"},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                tool_calls=(
+                    ToolCallRequest(
+                        id="c_web_2",
+                        name="tavily_web_search",
+                        arguments={"query": "Anthropic Claude 4 benchmark 2026"},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content=(
+                    "Nguồn nội bộ có OpenAI GPT-5 release; nguồn web bổ sung cập nhật "
+                    "từ https://tavily-source.example.com/ai-update."
+                ),
+                model="fake-groq",
+            ),
+        ]
+    )
+    runtime = _build_runtime(chat_model=model, store=store, web_port=web_port)
+
+    result = await runtime.invoke_turn(
+        actor=actor,
+        session_id="sess-partial-public",
+        user_message="So sánh tin mới nhất về OpenAI GPT-5 và Anthropic Claude",
+    )
+    assert "empty or insufficient" in model.calls[0]["messages"][0]["content"]
+    assert "tavily_fallback" not in result.route_trace
+    assert len(web_port.calls) == 2
+    assert "tavily_web_search" not in model.calls[3]["tool_names"]
+    assert any(ev.get("source_id") == str(article_id) for ev in result.evidence)
+    assert any(
+        ev.get("canonical_url") == "https://tavily-source.example.com/ai-update"
+        for ev in result.evidence
+    )

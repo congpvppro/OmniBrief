@@ -25,7 +25,7 @@ class AgentSettings(BaseSettings):
         validation_alias=AliasChoices("LLM_API_KEY", "llm_api_key"),
     )
     llm_model: str = Field(
-        default="llama-3.3-70b-versatile",
+        default="openai/gpt-oss-120b",
         validation_alias=AliasChoices("LLM_MODEL", "llm_model"),
     )
     llm_timeout_seconds: float = Field(
@@ -126,12 +126,55 @@ class AgentSettings(BaseSettings):
         validation_alias=AliasChoices("AGENT_EMBEDDING_VERSION", "embedding_version_override"),
     )
 
+    eval_llm_base_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("EVAL_LLM_BASE_URL", "eval_llm_base_url"),
+    )
+    eval_llm_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("EVAL_LLM_API_KEY", "eval_llm_api_key"),
+    )
+    eval_llm_model: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("EVAL_LLM_MODEL", "eval_llm_model"),
+    )
+    eval_embedding_base_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("EVAL_EMBEDDING_BASE_URL", "eval_embedding_base_url"),
+    )
+    eval_embedding_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("EVAL_EMBEDDING_API_KEY", "eval_embedding_api_key"),
+    )
+    eval_embedding_model: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("EVAL_EMBEDDING_MODEL", "eval_embedding_model"),
+    )
+    eval_max_workers: int = Field(
+        default=2,
+        ge=1,
+        le=16,
+        validation_alias=AliasChoices("EVAL_MAX_WORKERS", "eval_max_workers"),
+    )
+    eval_max_retries: int = Field(
+        default=4,
+        ge=0,
+        le=10,
+        validation_alias=AliasChoices("EVAL_MAX_RETRIES", "eval_max_retries"),
+    )
+
     @field_validator(
         "llm_api_key",
         "embedding_api_key",
         "langsmith_api_key",
         "tavily_api_key",
         "embedding_version_override",
+        "eval_llm_base_url",
+        "eval_llm_api_key",
+        "eval_llm_model",
+        "eval_embedding_base_url",
+        "eval_embedding_api_key",
+        "eval_embedding_model",
         mode="before",
     )
     @classmethod
@@ -139,6 +182,36 @@ class AgentSettings(BaseSettings):
         if isinstance(value, str) and value.strip() == "":
             return None
         return value
+
+    @property
+    def resolved_eval_llm_base_url(self) -> str:
+        """Judge LLM OpenAI-compatible base URL, defaulting to runtime `LLM_BASE_URL`."""
+        return self.eval_llm_base_url or self.llm_base_url
+
+    @property
+    def resolved_eval_llm_api_key(self) -> SecretStr | None:
+        """Judge LLM API key, defaulting to runtime `LLM_API_KEY`."""
+        return self.eval_llm_api_key or self.llm_api_key
+
+    @property
+    def resolved_eval_llm_model(self) -> str:
+        """Judge LLM model identifier, defaulting to runtime `LLM_MODEL`."""
+        return self.eval_llm_model or self.llm_model
+
+    @property
+    def resolved_eval_embedding_base_url(self) -> str:
+        """Judge embedding base URL, defaulting to runtime `EMBEDDING_BASE_URL`."""
+        return self.eval_embedding_base_url or self.embedding_base_url
+
+    @property
+    def resolved_eval_embedding_api_key(self) -> SecretStr | None:
+        """Judge embedding API key, defaulting to runtime `EMBEDDING_API_KEY`."""
+        return self.eval_embedding_api_key or self.embedding_api_key
+
+    @property
+    def resolved_eval_embedding_model(self) -> str:
+        """Judge embedding model identifier, defaulting to runtime `EMBEDDING_MODEL`."""
+        return self.eval_embedding_model or self.embedding_model
 
     @property
     def embedding_version(self) -> str:

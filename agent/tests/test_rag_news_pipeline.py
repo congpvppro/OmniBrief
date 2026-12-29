@@ -11,7 +11,6 @@ from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
 from agent.rag.index import InMemoryChunkStore, RagIndexer
 from agent.rag.ingestion import build_news_document
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 
 
 class FakeSemanticEmbeddingPort:
@@ -91,10 +90,9 @@ async def test_news_rag_lifecycle_paraphrase_idempotent_update_delete_and_fallba
         chunk_size=40,
         chunk_overlap=8,
     )
-    retriever = HybridRagRetriever(chunk_store=store, embedding_port=embedder)
     sink = InMemoryTraceSink()
     tracer = LangSmithTracer(sink=sink)
-    engine = OmniBriefQueryEngine(retriever=retriever, tracer=tracer)
+    engine = OmniBriefQueryEngine(chunk_store=store, embedding_port=embedder, tracer=tracer)
 
     article_id = uuid4()
     body_v1 = (

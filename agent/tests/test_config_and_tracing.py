@@ -14,7 +14,6 @@ from agent.contracts.rag import ChatModelResponse, ToolCallRequest
 from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer, redact_trace_payload
 from agent.rag.index import InMemoryChunkStore
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 from agent.tests.test_assistant_graph import _ScriptedChatModel
 from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 from agent.tests.test_wave1_tools_and_crag import (
@@ -30,7 +29,7 @@ def test_agent_settings_defaults_and_privacy_flags() -> None:
     settings = AgentSettings(_env_file=None)
 
     assert settings.llm_base_url == "https://api.groq.com/openai/v1"
-    assert settings.llm_model == "llama-3.3-70b-versatile"
+    assert settings.llm_model == "openai/gpt-oss-120b"
     assert settings.embedding_model == "gemini-embedding-001"
     assert settings.embedding_dimensions == 768
     assert settings.embedding_version == "gemini-embedding-001:768"
@@ -40,6 +39,38 @@ def test_agent_settings_defaults_and_privacy_flags() -> None:
     assert settings.allow_cloud_for_cv is False
     assert settings.chunk_size == 512
     assert settings.chunk_overlap == 64
+    assert settings.eval_max_workers == 2
+    assert settings.eval_max_retries == 4
+    assert settings.resolved_eval_llm_base_url == settings.llm_base_url
+    assert settings.resolved_eval_llm_model == "openai/gpt-oss-120b"
+    assert settings.resolved_eval_llm_api_key is None
+    assert settings.resolved_eval_embedding_base_url == settings.embedding_base_url
+    assert settings.resolved_eval_embedding_model == "gemini-embedding-001"
+    assert settings.resolved_eval_embedding_api_key is None
+
+    overridden = AgentSettings(
+        _env_file=None,
+        llm_api_key=SecretStr("runtime-key"),
+        embedding_api_key=SecretStr("runtime-emb-key"),
+        eval_llm_base_url="https://judge.example.com/v1",
+        eval_llm_api_key=SecretStr("judge-key"),
+        eval_llm_model="judge-model",
+        eval_embedding_base_url="https://emb-judge.example.com/v1",
+        eval_embedding_api_key=SecretStr("emb-judge-key"),
+        eval_embedding_model="emb-judge-model",
+        eval_max_workers=4,
+        eval_max_retries=6,
+    )
+    assert overridden.resolved_eval_llm_base_url == "https://judge.example.com/v1"
+    assert overridden.resolved_eval_llm_model == "judge-model"
+    assert overridden.resolved_eval_llm_api_key is not None
+    assert overridden.resolved_eval_llm_api_key.get_secret_value() == "judge-key"
+    assert overridden.resolved_eval_embedding_base_url == "https://emb-judge.example.com/v1"
+    assert overridden.resolved_eval_embedding_model == "emb-judge-model"
+    assert overridden.resolved_eval_embedding_api_key is not None
+    assert overridden.resolved_eval_embedding_api_key.get_secret_value() == "emb-judge-key"
+    assert overridden.eval_max_workers == 4
+    assert overridden.eval_max_retries == 6
 
 
 def test_redact_trace_payload_masks_secrets_email_and_cv_fields() -> None:
@@ -262,10 +293,8 @@ async def test_assistant_runtime_emits_nested_node_llm_and_tool_waterfall() -> N
     sink = InMemoryTraceSink()
     tracer = LangSmithTracer(sink=sink)
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(
-            chunk_store=InMemoryChunkStore(),
-            embedding_port=FakeSemanticEmbeddingPort(),
-        ),
+        chunk_store=InMemoryChunkStore(),
+        embedding_port=FakeSemanticEmbeddingPort(),
         tracer=tracer,
     )
     model = _ScriptedChatModel(

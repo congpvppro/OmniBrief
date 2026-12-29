@@ -42,7 +42,6 @@ from agent.models.llm import create_chat_model
 from agent.observability.tracing import LangSmithTracer
 from agent.rag.index import InMemoryChunkStore, PostgresPgVectorChunkStore
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 from agent.tools.search.web_search import HttpTavilyClient
 from agent.workflows.graph import AssistantRuntime
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -920,12 +919,17 @@ def build_inprocess_chat_runner(
     )
     embedder = OpenAICompatibleEmbeddingAdapter(settings=resolved_settings)
     tracer = LangSmithTracer(settings=resolved_settings)
+    chat_model = create_chat_model(resolved_settings)
     query_engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(chunk_store=chunk_store, embedding_port=embedder),
+        chunk_store=chunk_store,
+        embedding_port=embedder,
+        chat_model=chat_model,
         tracer=tracer,
         max_top_k=resolved_settings.max_rag_top_k,
+        is_cloud_llm=resolved_settings.is_cloud_llm,
+        allow_cloud_for_email=resolved_settings.allow_cloud_for_email,
+        allow_cloud_for_cv=resolved_settings.allow_cloud_for_cv,
     )
-    chat_model = create_chat_model(resolved_settings)
     runtime = AssistantRuntime(
         settings=resolved_settings,
         chat_model=chat_model,

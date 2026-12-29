@@ -28,7 +28,6 @@ from agent.contracts.tools import (
 from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
 from agent.rag.index import InMemoryChunkStore
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 from agent.tests.test_assistant_graph import _ScriptedChatModel
 from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 from agent.tests.test_wave1_tools_and_crag import (
@@ -411,10 +410,8 @@ def _build_wave2_runtime(
     active_sink = sink or InMemoryTraceSink()
     tracer = LangSmithTracer(sink=active_sink)
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(
-            chunk_store=InMemoryChunkStore(),
-            embedding_port=FakeSemanticEmbeddingPort(),
-        ),
+        chunk_store=InMemoryChunkStore(),
+        embedding_port=FakeSemanticEmbeddingPort(),
         tracer=tracer,
     )
     return AssistantRuntime(

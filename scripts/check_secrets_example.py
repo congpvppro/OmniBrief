@@ -21,6 +21,8 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("google_oauth_client_secret", re.compile(r"GOCSPX-[A-Za-z0-9_-]{8,}")),
     ("vercel_ai_gateway_key", re.compile(r"\bvck_[A-Za-z0-9_-]{12,}")),
     ("groq_api_key", re.compile(r"\bgsk_[A-Za-z0-9_-]{12,}")),
+    ("langsmith_api_key", re.compile(r"\blsv2_[A-Za-z0-9_-]{12,}")),
+    ("tavily_api_key", re.compile(r"\btvly-[A-Za-z0-9_-]{12,}")),
     ("openai_or_generic_sk_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{16,}")),
     (

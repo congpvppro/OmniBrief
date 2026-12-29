@@ -241,3 +241,9 @@ CODING_STANDARDS.md
 backend/tests/
 frontend/e2e/
 **/__tests__/
+
+# Evaluation run reports (keep baseline.json versioned)
+agent/evaluation/reports/
+
+# Local personal CV PDFs at repo root
+/*.pdf

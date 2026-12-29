@@ -11,7 +11,11 @@ from pydantic import SecretStr
 
 from app.core.config import LlmSettings
 from app.core.errors import LlmNotConfiguredError, LlmUpstreamError
-from app.infrastructure.llm.client import LlmOutputError, OpenAICompatibleLlmClient
+from app.infrastructure.llm.client import (
+    LlmOutputError,
+    OpenAICompatibleLlmClient,
+    _parse_json_object,
+)
 from app.modules.news.curation import NewsCurationWorkflow, build_curation_messages
 from app.modules.news.ports import CurationInput
 
@@ -197,3 +201,12 @@ async def test_curation_workflow_rejects_malformed_llm_json() -> None:
                     raw_content="Body",
                 )
             )
+
+
+def test_parse_json_object_strips_thought_blocks_and_fences() -> None:
+    assert _parse_json_object('<thought>Plan JSON carefully.</thought>\n{"ok": true}') == {
+        "ok": True
+    }
+    assert _parse_json_object(
+        '<think>Reasoning step</think>\n```json\n{"ok": true, "score": 8}\n```'
+    ) == {"ok": True, "score": 8}

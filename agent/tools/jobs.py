@@ -284,7 +284,12 @@ def build_jobs_tools(
         StructuredTool.from_function(
             coroutine=_search_jobs,
             name="search_jobs",
-            description="Search Job Postings by keyword, Role Category, or Work Mode.",
+            description=(
+                "Filter and list Job Postings by keyword, Role Category, or Work Mode. "
+                "Returns summary metadata (`id` to pass as `posting_id`, title, company, "
+                "Work Mode, salary, skills) only — automatically chain `get_job_detail` when "
+                "full JD requirements are needed, or use to resolve `posting_id` for CV tools."
+            ),
             args_schema=SearchJobsInput,
             metadata={"risk_level": "read"},
         ),

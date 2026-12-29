@@ -4,11 +4,45 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 from typing import Any
 
 import httpx
 
 RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+_SECRET_PATTERN = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]+|\b(?:gsk|sk|lsv2|tvly|AIza)[A-Za-z0-9_\-]{6,})",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_error_detail(raw: str, *, max_len: int = 300) -> str:
+    cleaned = _SECRET_PATTERN.sub("[REDACTED_SECRET]", raw)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def _extract_provider_error(response: httpx.Response) -> tuple[str | None, str | None]:
+    """Extract sanitized `(error_code, error_message)` from OpenAI/Groq/Gemini JSON errors."""
+    try:
+        decoded = response.json()
+    except ValueError:
+        return None, None
+    if isinstance(decoded, list) and decoded and isinstance(decoded[0], dict):
+        decoded = decoded[0]
+    if not isinstance(decoded, dict):
+        return None, None
+    err_obj = decoded.get("error")
+    if not isinstance(err_obj, dict):
+        return None, None
+    raw_code = err_obj.get("code")
+    raw_msg = err_obj.get("message")
+    code = _sanitize_error_detail(str(raw_code), max_len=64) if raw_code else None
+    msg = _sanitize_error_detail(str(raw_msg), max_len=300) if raw_msg else None
+    return code, msg
 
 
 async def sleep_jittered_backoff(attempt: int, retry_after_header: str | None = None) -> None:
@@ -92,7 +126,20 @@ async def _send_loop(
             continue
 
         if response.status_code >= 400:
-            raise error_cls(f"{provider_label} provider returned HTTP {response.status_code}.")
+            error_code, error_detail = _extract_provider_error(response)
+            parts = [f"{provider_label} provider returned HTTP {response.status_code}"]
+            if error_code:
+                parts.append(f"({error_code})")
+            summary = " ".join(parts)
+            if error_detail:
+                summary = f"{summary}: {error_detail}"
+            else:
+                summary = f"{summary}."
+            http_err = error_cls(summary)
+            http_err.status_code = response.status_code  # type: ignore[attr-defined]
+            http_err.error_code = error_code  # type: ignore[attr-defined]
+            http_err.error_detail = error_detail  # type: ignore[attr-defined]
+            raise http_err
 
         decoded = response.json()
         if not isinstance(decoded, dict):

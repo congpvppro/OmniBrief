@@ -44,6 +44,37 @@ def test_email_and_provider_settings_load_cleanly_without_secrets(
     assert email.classifier_provider == "auto"
 
 
+def test_build_container_in_test_env_ignores_dotenv_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.bootstrap import build_container
+    from tests.conftest import (
+        FakeDatabaseHealthChecker,
+        InMemoryEmailRepository,
+        InMemoryJobRepository,
+        InMemoryNewsRepository,
+    )
+
+    for env_key in (
+        "LLM_API_KEY",
+        "EMBEDDING_API_KEY",
+        "GMAIL_OAUTH_CLIENT_ID",
+        "GMAIL_OAUTH_CLIENT_SECRET",
+        "JEV_API_KEY",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    container = build_container(
+        settings=make_test_settings(),
+        db_health=FakeDatabaseHealthChecker(),
+        news_repository=InMemoryNewsRepository(),
+        email_repository=InMemoryEmailRepository(),
+        job_repository=InMemoryJobRepository(),
+    )
+    assert container.jev_settings.api_key is None
+    assert container.gmail_oauth_settings.is_configured is False
+
+
 def test_gmail_oauth_settings_detects_configured_credentials() -> None:
     gmail_oauth = GmailOAuthSettings(
         _env_file=None,

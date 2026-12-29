@@ -80,7 +80,7 @@ try {
     $LogFile = Join-Path $LogDir "backend-dev.log"
     [System.IO.File]::WriteAllText($LogFile, "", (New-Object System.Text.UTF8Encoding($false)))
 
-    Write-Host "Web UI: http://localhost:5173 | API: http://${BindHost}:${Port} | Ready: http://${BindHost}:${Port}/health/ready | Log: .scratch/logs/backend-dev.log" -ForegroundColor Cyan
+    Write-Host "Web UI: http://localhost:5173 | API: http://${BindHost}:${Port} | Ready: http://${BindHost}:${Port}/api/v1/health/ready | Log: .scratch/logs/backend-dev.log" -ForegroundColor Cyan
 
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"

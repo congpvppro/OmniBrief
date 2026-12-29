@@ -24,9 +24,12 @@ class RagSearchInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(
-        min_length=1,
+        default="",
         max_length=500,
-        description="Natural-language search query in Vietnamese or English.",
+        description=(
+            "Natural-language search query in Vietnamese or English "
+            "(may be empty when filtering strictly by date/metadata)."
+        ),
     )
     domains: list[Literal["news", "jobs", "email", "cv"]] = Field(
         default_factory=_default_domains,
@@ -88,16 +91,20 @@ class RagSearchOutput(BaseModel):
     rag_empty: bool
     retrieval_mode: Literal["hybrid", "vector", "keyword", "none"]
     evidence: list[EvidenceItemOutput] = Field(default_factory=list)
+    rewritten_query: str | None = None
     error_message: str | None = None
 
 
-def _parse_iso_datetime(raw: str | None) -> datetime | None:
+def _parse_iso_datetime(raw: str | None, *, end_of_day: bool = False) -> datetime | None:
     if raw is None or not raw.strip():
         return None
     cleaned = raw.strip()
+    is_date_only = len(cleaned) == 10 and "T" not in cleaned and " " not in cleaned
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
     parsed = datetime.fromisoformat(cleaned)
+    if is_date_only and end_of_day:
+        parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
@@ -136,7 +143,7 @@ def build_rag_search_tool(
     active_tracer = tracer or LangSmithTracer()
 
     async def _run_rag_search(
-        query: str,
+        query: str = "",
         domains: list[Literal["news", "jobs", "email", "cv"]] | None = None,
         date_from: str | None = None,
         date_to: str | None = None,
@@ -165,7 +172,7 @@ def build_rag_search_tool(
             filters = RagFilters(
                 domains=tuple(target_domains),
                 date_from=_parse_iso_datetime(date_from),
-                date_to=_parse_iso_datetime(date_to),
+                date_to=_parse_iso_datetime(date_to, end_of_day=True),
                 work_mode=work_mode,
                 job_status=job_status,
                 include_expired=include_expired,
@@ -220,6 +227,7 @@ def build_rag_search_tool(
                 rag_empty=res.rag_empty,
                 retrieval_mode=res.retrieval_mode,
                 evidence=[_to_output_item(item) for item in res.evidence],
+                rewritten_query=res.rewritten_query,
                 error_message=res.error_message,
             )
             span.set_outputs(out.model_dump())
@@ -229,9 +237,11 @@ def build_rag_search_tool(
         coroutine=_run_rag_search,
         name="rag_search_knowledge",
         description=(
-            "Search indexed long-text knowledge across OmniBrief News Articles, "
-            "Job Postings, and sanitized Emails with metadata filters. Returns structured "
-            "EvidenceReferences and `rag_empty=true` when no relevant passages match."
+            "Default semantic + keyword search over indexed long-text passages across News "
+            "Articles (`news`), Job Postings (`jobs`), sanitized Emails (`email`), and "
+            "Master CV (`cv`). Use for deep content lookups, ALL Master CV lookups, and "
+            "public AI News/Tech queries (`domains=['news']`) before web fallback. Returns "
+            "EvidenceReferences and `rag_empty=true` when no passages match."
         ),
         args_schema=RagSearchInput,
         metadata={"risk_level": "read"},

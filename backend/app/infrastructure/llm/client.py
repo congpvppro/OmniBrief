@@ -232,8 +232,19 @@ class OpenAICompatibleLlmClient:
         raise LlmUpstreamError("Exhausted retries contacting configured LLM provider.")
 
 
+_THOUGHT_BLOCK_RE = re.compile(
+    r"<(?:thought|think)>.*?</(?:thought|think)>\s*",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_thought_blocks(raw_content: str) -> str:
+    """Remove leading or inline `<thought>...</thought>` / `<think>...</think>` blocks."""
+    return _THOUGHT_BLOCK_RE.sub("", raw_content).strip()
+
+
 def _parse_json_object(raw_content: str) -> dict[str, Any]:
-    cleaned = raw_content.strip()
+    cleaned = _strip_thought_blocks(raw_content)
     if cleaned.startswith("```"):
         cleaned = cleaned.strip("`").removeprefix("json").strip()
     try:

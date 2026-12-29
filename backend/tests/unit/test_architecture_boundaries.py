@@ -502,3 +502,29 @@ def test_agent_runtime_does_not_read_os_environ_directly() -> None:
     assert violations == [], (
         f"`agent/` runtime modules must inject AgentSettings, not read os env: {violations}"
     )
+
+
+def test_ci_workflow_installs_and_typechecks_agent_package() -> None:
+    """Ensure GitHub Actions installs `agent/` and runs mypy over both `backend` and `agent`."""
+    ci_path = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    text = ci_path.read_text(encoding="utf-8")
+    assert '"./agent' in text, "ci.yml must install the `agent` package for pytest/runtime imports."
+    assert "mypy backend agent" in text, "ci.yml must run mypy across both `backend` and `agent`."
+
+
+def test_secret_scanner_detects_phase4_api_key_prefixes() -> None:
+    """Ensure `.env.example` scanner catches LangSmith (`lsv2_`) and Tavily (`tvly-`) keys."""
+    script_path = _REPO_ROOT / "scripts" / "check_secrets_example.py"
+    spec = importlib.util.spec_from_file_location("check_secrets_example_lines", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    scan_lines = cast(Callable[[list[str]], list[tuple[int, str]]], module.scan_env_example_lines)
+    findings = scan_lines(
+        [
+            "LANGSMITH_API_KEY=lsv2_pt_abcdefghijklmnop",
+            "TAVILY_API_KEY=tvly-abcdefghijklmnop",
+        ]
+    )
+    rules = {rule for _, rule in findings}
+    assert {"langsmith_api_key", "tavily_api_key"}.issubset(rules)

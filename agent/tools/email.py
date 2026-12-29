@@ -183,7 +183,12 @@ def build_email_read_tools(
         StructuredTool.from_function(
             coroutine=_search_emails,
             name="search_emails",
-            description="Search Owner's synced Emails by sender, subject, or body (excludes spam).",
+            description=(
+                "Search Owner's synced Emails by sender, subject, clean body, or recent inbox "
+                "metadata (excludes spam) and obtain `thread_id`/`gmail_message_id`. "
+                "Automatically chain `get_email_thread` for full chronological context, or use "
+                "`rag_search_knowledge(domains=['email'])` for deep semantic lookups."
+            ),
             args_schema=SearchEmailsInput,
             metadata={"risk_level": "read"},
         ),

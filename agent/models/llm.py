@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -13,9 +14,32 @@ from agent.config import AgentSettings
 from agent.contracts.rag import ChatModelPort, ChatModelResponse, ToolCallRequest
 from agent.models.backoff import post_json_with_retries
 
+_THOUGHT_BLOCK_RE = re.compile(
+    r"<(?:thought|think)>.*?</(?:thought|think)>\s*",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_thought_blocks(raw_content: str) -> str:
+    """Strip Gemma/reasoning `<thought>...</thought>` and `<think>...</think>` blocks."""
+    return _THOUGHT_BLOCK_RE.sub("", raw_content).strip()
+
 
 class AgentLlmError(RuntimeError):
     """Raised when the configured LLM provider fails or returns an invalid payload."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        error_detail: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.error_detail = error_detail
 
 
 class GroqOpenAICompatibleChatModel:
@@ -33,6 +57,65 @@ class GroqOpenAICompatibleChatModel:
     @property
     def is_configured(self) -> bool:
         return self._settings.llm_api_key is not None
+
+    async def _post_with_tool_use_recovery(
+        self,
+        *,
+        endpoint: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        has_tools: bool,
+    ) -> dict[str, Any]:
+        """Execute LLM request with bounded corrective retry on Groq `tool_use_failed` HTTP 400."""
+        max_tool_retries = min(2, max(1, self._settings.llm_max_retries)) if has_tools else 0
+        current_payload = dict(payload)
+        current_messages = list(payload.get("messages", []))
+
+        for attempt in range(max_tool_retries + 1):
+            current_payload["messages"] = current_messages
+            try:
+                return await post_json_with_retries(
+                    external_client=self._external_client,
+                    endpoint=endpoint,
+                    headers=headers,
+                    payload=current_payload,
+                    timeout_seconds=self._settings.llm_timeout_seconds,
+                    max_retries=self._settings.llm_max_retries,
+                    error_cls=AgentLlmError,
+                    provider_label="LLM",
+                )
+            except AgentLlmError as exc:
+                is_tool_use_failed = (
+                    has_tools
+                    and exc.status_code == 400
+                    and exc.error_code == "tool_use_failed"
+                    and attempt < max_tool_retries
+                )
+                if not is_tool_use_failed:
+                    raise
+                detail = exc.error_detail or "Tool call arguments did not match the tool schema."
+                allowed_names = [
+                    str(item.get("function", {}).get("name", ""))
+                    for item in current_payload.get("tools", [])
+                    if isinstance(item, dict) and isinstance(item.get("function"), dict)
+                ]
+                allowed_hint = (
+                    f" Allowed tools: {', '.join(n for n in allowed_names if n)}."
+                    if allowed_names
+                    else ""
+                )
+                current_messages = [
+                    *current_messages,
+                    {
+                        "role": "system",
+                        "content": (
+                            f"Your previous tool call failed validation (`tool_use_failed`: "
+                            f"{detail}).{allowed_hint} Retry with valid tool arguments matching "
+                            "the JSON schema, or answer directly without calling an invalid tool."
+                        ),
+                    },
+                ]
+        raise AgentLlmError("Exhausted tool_use_failed recovery attempts.")
 
     async def complete(
         self,
@@ -59,15 +142,11 @@ class GroqOpenAICompatibleChatModel:
             payload["tool_choice"] = "auto"
 
         started = time.perf_counter()
-        raw = await post_json_with_retries(
-            external_client=self._external_client,
+        raw = await self._post_with_tool_use_recovery(
             endpoint=endpoint,
             headers=headers,
             payload=payload,
-            timeout_seconds=self._settings.llm_timeout_seconds,
-            max_retries=self._settings.llm_max_retries,
-            error_cls=AgentLlmError,
-            provider_label="LLM",
+            has_tools=bool(tools),
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
 
@@ -79,7 +158,7 @@ class GroqOpenAICompatibleChatModel:
             raise AgentLlmError("LLM choice missing message object.")
 
         content_raw = message.get("content")
-        content = content_raw if isinstance(content_raw, str) else ""
+        content = _strip_thought_blocks(content_raw) if isinstance(content_raw, str) else ""
 
         parsed_tool_calls: list[ToolCallRequest] = []
         raw_calls = message.get("tool_calls")
@@ -107,11 +186,14 @@ class GroqOpenAICompatibleChatModel:
                     decoded_args = {}
                 if not isinstance(decoded_args, dict):
                     decoded_args = {}
+                raw_extra = item.get("extra_content")
+                extra_content = dict(raw_extra) if isinstance(raw_extra, dict) else None
                 parsed_tool_calls.append(
                     ToolCallRequest(
                         id=str(item.get("id") or f"call_{idx}"),
                         name=name,
                         arguments=decoded_args,
+                        extra_content=extra_content,
                     )
                 )
 

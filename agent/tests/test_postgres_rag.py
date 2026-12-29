@@ -19,7 +19,6 @@ from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
 from agent.rag.index import PostgresPgVectorChunkStore, RagIndexer
 from agent.rag.ingestion import build_email_document, build_job_document, build_news_document
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 
 _TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
 _BACKEND_DIR = Path(__file__).resolve().parents[2] / "backend"
@@ -96,7 +95,8 @@ async def test_postgres_pgvector_rag_lifecycle_across_all_three_corpora() -> Non
         )
         sink = InMemoryTraceSink()
         query_engine = OmniBriefQueryEngine(
-            retriever=HybridRagRetriever(chunk_store=store, embedding_port=embedder),
+            chunk_store=store,
+            embedding_port=embedder,
             tracer=LangSmithTracer(sink=sink),
         )
 

@@ -151,15 +151,32 @@ def build_container(
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
-    resolved_llm = llm_settings if llm_settings is not None else LlmSettings()
+    is_test_env = settings.env == "test"
+    resolved_llm = (
+        llm_settings
+        if llm_settings is not None
+        else (LlmSettings(_env_file=None) if is_test_env else LlmSettings())
+    )
     resolved_embedding = (
-        embedding_settings if embedding_settings is not None else EmbeddingSettings()
+        embedding_settings
+        if embedding_settings is not None
+        else (EmbeddingSettings(_env_file=None) if is_test_env else EmbeddingSettings())
     )
     resolved_gmail_oauth = (
-        gmail_oauth_settings if gmail_oauth_settings is not None else GmailOAuthSettings()
+        gmail_oauth_settings
+        if gmail_oauth_settings is not None
+        else (GmailOAuthSettings(_env_file=None) if is_test_env else GmailOAuthSettings())
     )
-    resolved_jev = jev_settings if jev_settings is not None else JevSettings()
-    resolved_email_settings = email_settings if email_settings is not None else EmailSettings()
+    resolved_jev = (
+        jev_settings
+        if jev_settings is not None
+        else (JevSettings(_env_file=None) if is_test_env else JevSettings())
+    )
+    resolved_email_settings = (
+        email_settings
+        if email_settings is not None
+        else (EmailSettings(_env_file=None) if is_test_env else EmailSettings())
+    )
 
     db_manager: DatabaseManager | None = None
     if (

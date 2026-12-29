@@ -17,14 +17,12 @@ from agent.contracts.actor import AgentActor
 from agent.contracts.mcp import McpToolSpec
 from agent.contracts.rag import (
     ChatModelResponse,
-    EvidenceReference,
     ToolCallRequest,
 )
 from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
 from agent.rag.index import InMemoryChunkStore, RagIndexer
 from agent.rag.ingestion import build_email_document, build_job_document, build_news_document
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 from agent.tools.mcp.registry import McpToolAdapter, NullMcpClient
 from agent.tools.rag.llamaindex_tool import (
@@ -41,26 +39,6 @@ def _make_actor() -> AgentActor:
         email="owner@omnibrief.local",
         auth_mode="dev_auto_login",
     )
-
-
-class _StubLifecyclePort:
-    """Simulates backend live check rejecting purged sources or stale content hashes."""
-
-    def __init__(self, valid_versions: dict[UUID, str]) -> None:
-        self._valid_versions = valid_versions
-
-    async def filter_valid_evidence(
-        self,
-        *,
-        owner_id: UUID,
-        candidates: Sequence[EvidenceReference],
-    ) -> list[EvidenceReference]:
-        _ = owner_id
-        return [
-            item
-            for item in candidates
-            if self._valid_versions.get(item.source_id) == item.content_hash
-        ]
 
 
 async def test_rag_search_knowledge_tool_filters_lifecycle_budget_and_errors() -> None:
@@ -143,18 +121,11 @@ async def test_rag_search_knowledge_tool_filters_lifecycle_budget_and_errors() -
     for doc in (old_news, new_news, purged_news, job_doc, email_doc):
         await indexer.upsert_document(doc)
 
-    # Purged source omitted from live lifecycle registry; old/new/job/email carry valid content_hash
-    lifecycle = _StubLifecyclePort(
-        {
-            old_news_id: old_news.content_hash,
-            new_news_id: new_news.content_hash,
-            job_remote_id: job_doc.content_hash,
-            email_id: email_doc.content_hash,
-        }
-    )
+    # Simulate lifecycle purge by deleting the retracted article from the chunk store
+    await indexer.delete_source(owner_id=actor.user_id, domain="news", source_id=purged_news_id)
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(chunk_store=store, embedding_port=embedder),
-        lifecycle_port=lifecycle,
+        chunk_store=store,
+        embedding_port=embedder,
         tracer=tracer,
         max_top_k=5,
     )
@@ -222,6 +193,24 @@ async def test_rag_search_knowledge_tool_filters_lifecycle_budget_and_errors() -
     assert parsed_empty.rag_empty is True
     assert parsed_empty.evidence == []
 
+    # 4b. Date-only lookup with empty query (e.g. "ngày 13/12 có những tin gì") succeeds
+    schema = to_openai_tool_schema(tool)
+    query_prop = schema["function"]["parameters"]["properties"]["query"]
+    assert "minLength" not in query_prop
+    raw_date_only = await tool.ainvoke(
+        {
+            "query": "",
+            "domains": ["news"],
+            "date_from": "2026-12-13",
+            "date_to": "2026-12-13",
+            "top_k": 5,
+        }
+    )
+    parsed_date_only = RagSearchOutput.model_validate_json(raw_date_only)
+    assert parsed_date_only.status == "ok"
+    assert parsed_date_only.rag_empty is False
+    assert [ev.source_id for ev in parsed_date_only.evidence] == [str(new_news_id)]
+
     # 5. Invalid actor rejected at tool boundary
     bad_actor = AgentActor(
         user_id=UUID("00000000-0000-0000-0000-000000000000"),
@@ -277,7 +266,8 @@ async def test_rag_tool_end_to_end_model_invocation_and_trace_redaction() -> Non
     await indexer.upsert_document(doc)
 
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(chunk_store=store, embedding_port=embedder),
+        chunk_store=store,
+        embedding_port=embedder,
         tracer=tracer,
     )
     tool = build_rag_search_tool(query_engine=engine, actor=actor, tracer=tracer)

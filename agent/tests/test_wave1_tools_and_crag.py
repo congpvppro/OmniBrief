@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
 
 from agent.contracts.actor import AgentActor
-from agent.contracts.rag import EvidenceReference, compute_content_hash
+from agent.contracts.rag import ChatModelResponse, RagFilters
 from agent.contracts.tools import (
     EmailItem,
     EmailThreadItem,
@@ -22,10 +24,11 @@ from agent.contracts.tools import (
     WebSearchHit,
 )
 from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
-from agent.rag.document_grader import DocumentGrader
+from agent.rag.index import InMemoryChunkStore, RagIndexer
+from agent.rag.ingestion import build_email_document, build_news_document
 from agent.rag.intent import IntentRouter
-from agent.rag.query_rewriter import QueryRewriter
-from agent.rag.reranker import EvidenceReranker
+from agent.rag.query_engine import OmniBriefQueryEngine
+from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 from agent.tools.email import build_email_read_tools
 from agent.tools.jobs import build_jobs_tools
 from agent.tools.news import build_news_tools
@@ -388,49 +391,156 @@ async def test_crag_components_intent_grader_reranker_rewriter_and_tavily_guard(
     ambiguous = await router.classify("giúp tôi")
     assert ambiguous.needs_clarification is True
 
-    # DocumentGrader drops noisy chunks & EvidenceReranker prioritizes lexical + score overlap
-    good_ref = EvidenceReference(
-        domain="news",
-        source_id=uuid4(),
+    # Deep OmniBriefQueryEngine grades noisy chunks, reranks deterministically, and rewrites once
+    qe_store = InMemoryChunkStore()
+    qe_embedder = FakeSemanticEmbeddingPort()
+    qe_indexer = RagIndexer(chunk_store=qe_store, embedding_port=qe_embedder)
+    qe_actor = _make_actor()
+    good_id = uuid4()
+    noisy_id = uuid4()
+    good_doc = build_news_document(
+        owner_id=qe_actor.user_id,
+        article_id=good_id,
         title="DeepSeek MoE Architecture",
-        locator="chunk:0",
-        content_hash=compute_content_hash("DeepSeek MoE routing"),
         canonical_url="https://ai.example.com/deepseek",
-        score=0.72,
-        excerpt="DeepSeek uses sparse Mixture of Experts routing for low-cost inference.",
+        summary="DeepSeek MoE routing.",
+        raw_content="DeepSeek uses sparse Mixture of Experts routing for low-cost inference.",
+        source_name="AI Blog",
+        source_type="rss",
     )
-    noisy_ref = EvidenceReference(
-        domain="news",
-        source_id=uuid4(),
+    noisy_doc = build_news_document(
+        owner_id=qe_actor.user_id,
+        article_id=noisy_id,
         title="Weekend Coffee Recipe",
-        locator="chunk:1",
-        content_hash=compute_content_hash("Coffee beans"),
         canonical_url="https://ai.example.com/coffee",
-        score=0.49,
-        excerpt="Pour-over coffee brewing guide with water temperature 92C.",
+        summary="Pour-over coffee guide.",
+        raw_content="Pour-over coffee brewing guide with water temperature 92C.",
+        source_name="Lifestyle",
+        source_type="rss",
     )
-    grader = DocumentGrader()
-    graded = await grader.grade(
+    await qe_indexer.upsert_document(good_doc)
+    await qe_indexer.upsert_document(noisy_doc)
+
+    # 1. Deterministic grade & rerank drops noisy chunk and preserves provenance
+    det_engine = OmniBriefQueryEngine(chunk_store=qe_store, embedding_port=qe_embedder)
+    ranked = await det_engine.query(
+        actor=qe_actor,
         query="DeepSeek MoE routing inference",
-        candidates=[noisy_ref, good_ref],
+        filters=RagFilters(domains=("news",)),
+        top_k=5,
     )
-    assert [item.source_id for item in graded] == [good_ref.source_id]
+    assert ranked.status == "ok"
+    assert ranked.evidence
+    assert ranked.evidence[0].source_id == good_id
+    assert ranked.evidence[0].content_hash == good_doc.content_hash
+    assert all(ev.source_id != noisy_id for ev in ranked.evidence)
 
-    reranked = EvidenceReranker().rerank(
-        query="DeepSeek MoE inference",
-        candidates=[noisy_ref, good_ref],
-        top_k=2,
+    # 2. Metadata-only query bypasses lexical grading & rewriting
+    meta_only = await det_engine.query(
+        actor=qe_actor,
+        query="",
+        filters=RagFilters(domains=("news",), source_ids=(noisy_id,)),
+        top_k=5,
     )
-    assert reranked[0].source_id == good_ref.source_id
-    assert reranked[0].content_hash == good_ref.content_hash
+    assert meta_only.status == "ok"
+    assert meta_only.rewritten_query is None
+    assert [ev.source_id for ev in meta_only.evidence] == [noisy_id]
 
-    rewriter = QueryRewriter()
-    rewritten = await rewriter.rewrite(
-        original_query="DeepSeek MoE",
-        attempted_queries=["DeepSeek MoE"],
+    # 3. Empty retrieval triggers deterministic rewrite when no chat_model is provided
+    # ("speculative decoding" maps to orthogonal vector dim 1 in FakeSemanticEmbeddingPort)
+    det_empty = await det_engine.query(
+        actor=qe_actor,
+        query="speculative decoding latency xyz",
+        filters=RagFilters(domains=("news",)),
+        top_k=5,
     )
-    assert rewritten != "DeepSeek MoE"
-    assert len(rewritten) > 0
+    assert det_empty.rag_empty is True
+    assert det_empty.rewritten_query is not None
+    assert det_empty.rewritten_query != "speculative decoding latency xyz"
+
+    # 4. Option A: LLM rewrite runs on empty public retrieval
+    class _RewriteModel:
+        def __init__(self, output: str = "", should_fail: bool = False) -> None:
+            self.calls: list[str] = []
+            self._output = output
+            self._should_fail = should_fail
+
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def complete(
+            self,
+            *,
+            messages: Sequence[dict[str, Any]],
+            tools: Sequence[dict[str, Any]] | None = None,
+            temperature: float = 0.1,
+        ) -> ChatModelResponse:
+            _ = (tools, temperature)
+            self.calls.append(str(messages[-1]["content"]))
+            if self._should_fail:
+                raise RuntimeError("LLM timeout")
+            return ChatModelResponse(content=self._output, model="fake-llm")
+
+    rewrite_llm = _RewriteModel(output="DeepSeek sparse Mixture of Experts routing")
+    llm_engine = OmniBriefQueryEngine(
+        chunk_store=qe_store,
+        embedding_port=qe_embedder,
+        chat_model=rewrite_llm,
+        is_cloud_llm=True,
+        allow_cloud_for_email=False,
+        allow_cloud_for_cv=False,
+    )
+    llm_hit = await llm_engine.query(
+        actor=qe_actor,
+        query="speculative decoding unmatched phrase",
+        filters=RagFilters(domains=("news",)),
+        top_k=3,
+    )
+    assert len(rewrite_llm.calls) == 1
+    assert llm_hit.rewritten_query == "DeepSeek sparse Mixture of Experts routing"
+    assert llm_hit.rag_empty is False
+    assert llm_hit.evidence[0].source_id == good_id
+
+    # 5. Cloud LLM rewrite is strictly blocked for private Email/CV domains when flag is False
+    email_doc = build_email_document(
+        owner_id=qe_actor.user_id,
+        email_id=uuid4(),
+        thread_id="t-priv-rw",
+        from_name="HR",
+        from_email="hr@secret.example",
+        subject="Confidential Offer",
+        body_clean="Private compensation details.",
+        tray="needs_reply",
+        received_at=datetime(2026, 12, 13, 10, 0, tzinfo=UTC),
+    )
+    assert email_doc is not None
+    await qe_indexer.upsert_document(email_doc)
+    priv_res = await llm_engine.query(
+        actor=qe_actor,
+        query="speculative decoding private email",
+        filters=RagFilters(domains=("email",)),
+        top_k=3,
+    )
+    assert len(rewrite_llm.calls) == 1  # NOT called again for private email!
+    assert priv_res.rewritten_query is not None  # fell back to deterministic rewrite
+
+    # 6. LLM rewrite exception falls back gracefully to deterministic rewrite
+    failing_llm = _RewriteModel(should_fail=True)
+    fallback_engine = OmniBriefQueryEngine(
+        chunk_store=qe_store,
+        embedding_port=qe_embedder,
+        chat_model=failing_llm,
+    )
+    fallback_res = await fallback_engine.query(
+        actor=qe_actor,
+        query="speculative decoding failing rewrite",
+        filters=RagFilters(domains=("news",)),
+        top_k=3,
+    )
+    assert len(failing_llm.calls) == 1
+    assert fallback_res.rewritten_query is not None
+    assert "speculative decoding failing rewrite" in fallback_res.rewritten_query
 
     # Tavily web search tool enforces privacy block & public lookup
     actor = _make_actor()

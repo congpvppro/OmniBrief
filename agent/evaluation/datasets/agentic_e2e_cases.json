@@ -1,0 +1,736 @@
+[
+  {
+    "case_id": "e2e-sh-news-01",
+    "category": "single_hop_qa",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Trong bài báo về DeepSeek-R1, cơ chế nào giúp giảm bộ nhớ KV-cache và cân bằng tải MoE?"
+      }
+    ],
+    "reference": "DeepSeek-R1 dùng Multi-head Latent Attention (MLA) giảm 93.3% bộ nhớ KV-cache và dùng cơ chế aux-loss-free điều chỉnh bias động cho từng expert thay cho auxiliary load-balancing loss.",
+    "reference_contexts": [
+      "DeepSeek-R1 retains Multi-head Latent Attention (MLA), which projects keys and values into a compact latent vector before caching. Benchmarks reported in the study show KV-cache memory drops by 93.3%",
+      "the team replaces the conventional auxiliary load-balancing loss with an auxiliary-loss-free dynamic bias adjustment applied per expert after each step."
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "rag_search_knowledge",
+        "arguments": {
+          "domains": ["news"]
+        }
+      }
+    ],
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000008"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-sh-news-02",
+    "category": "single_hop_qa",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "What HNSW parameters and scan option are recommended in the pgvector article for filtered hybrid RAG?"
+      }
+    ],
+    "reference": "The article recommends m = 16, ef_construction = 64, hnsw.ef_search = 100, and enabling hnsw.iterative_scan = relaxed_order in pgvector 0.8+.",
+    "reference_contexts": [
+      "creating an HNSW index with m = 16 and ef_construction = 64 gives a strong balance between build time and Recall@10 above 0.94",
+      "setting hnsw.ef_search = 100 improves tail recall",
+      "enable hnsw.iterative_scan = relaxed_order in pgvector 0.8+"
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "rag_search_knowledge",
+        "arguments": {
+          "domains": ["news"]
+        }
+      }
+    ],
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000003"],
+    "forbidden_source_ids": ["10000000-0000-0000-0000-000000000007"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-sh-jobs-01",
+    "category": "single_hop_qa",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Tìm job AI Engineer làm remote của Acme AI và tóm tắt mức lương cùng yêu cầu kỹ thuật chính."
+      }
+    ],
+    "reference": "Acme AI tuyển Senior AI Engineer làm remote (APAC), lương $3,500 - $5,000 USD/tháng, yêu cầu Python/FastAPI, PostgreSQL + pgvector (p95 < 250ms), LangGraph HITL, LlamaIndex, Docker và RAGAS.",
+    "reference_contexts": [
+      "Acme AI is hiring a Senior AI Engineer (100% Remote, APAC timezone)",
+      "$3,500 - $5,000 USD / month",
+      "Optimize hybrid SQL + pgvector retrieval pipelines using LlamaIndex and maintain p95 retrieval latency below 250ms."
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "search_jobs",
+        "arguments": {
+          "work_mode": "remote"
+        }
+      }
+    ],
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["20000000-0000-0000-0000-000000000004"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-sh-jobs-02",
+    "category": "single_hop_qa",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "What is the work mode, location, and salary range for FinTech VN's AI Platform Engineer role?"
+      }
+    ],
+    "reference": "FinTech VN's AI Platform Engineer role is hybrid (3 days/week in District 1, Ho Chi Minh City) with a salary range of 80M - 110M VND per month.",
+    "reference_contexts": [
+      "FinTech VN tuyển dụng AI Platform Engineer (Hybrid tại Quận 1, TP.HCM, 3 ngày/tuần lên văn phòng).",
+      "80M - 110M VND / month"
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "search_jobs",
+        "arguments": {}
+      }
+    ],
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000002"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-sh-email-01",
+    "category": "single_hop_qa",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Email từ HR Acme AI yêu cầu tôi xác nhận lịch phỏng vấn trước thời điểm nào?"
+      }
+    ],
+    "reference": "Claire Nguyen từ HR Acme AI yêu cầu xác nhận khung giờ phỏng vấn trước thứ Sáu 17:00 ICT (2026-12-25).",
+    "reference_contexts": [
+      "Please confirm your preferred interview slot by replying to this thread before Friday 17:00 ICT (2026-12-25)"
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "rag_search_knowledge",
+        "arguments": {
+          "domains": ["email"]
+        }
+      }
+    ],
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000007"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-sh-email-02",
+    "category": "single_hop_qa",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "In the email thread from hr@acme-ai.example, what topics will the technical interview panel cover?"
+      }
+    ],
+    "reference": "The technical panel covers 25 minutes on hybrid RAG retrieval with PostgreSQL pgvector HNSW indexing, 20 minutes on LangGraph HITL interrupt safety, and 15 minutes on RAGAS evaluation metrics.",
+    "reference_contexts": [
+      "25 minutes on hybrid RAG retrieval with PostgreSQL pgvector HNSW indexing, 20 minutes on LangGraph HITL interrupt safety, and 15 minutes on RAGAS evaluation metrics."
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "search_emails",
+        "arguments": {}
+      }
+    ],
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000002"],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000007"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-sh-cv-01",
+    "category": "single_hop_qa",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Trong Master CV của tôi có kinh nghiệm thực tế gì với PostgreSQL và pgvector?"
+      }
+    ],
+    "reference": "Master CV ghi rõ kinh nghiệm với PostgreSQL 16 + pgvector (HNSW), LlamaIndex và gemini-embedding-001 (768 dims), giữ p95 retrieval latency ở 185ms trên 120k chunks tại OmniBrief, và xử lý 2.4M bản ghi/ngày tại DataPulse VN.",
+    "reference_contexts": [
+      "Built hybrid SQL + pgvector semantic retrieval pipelines using LlamaIndex and gemini-embedding-001 (768 dims), keeping p95 retrieval latency at 185ms across 120k indexed chunks.",
+      "Developed high-reliability FastAPI and PostgreSQL ingestion services processing 2.4M daily records in Dockerized deployments."
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "rag_search_knowledge",
+        "arguments": {
+          "domains": ["cv"]
+        }
+      }
+    ],
+    "expected_source_ids": ["40000000-0000-0000-0000-000000000001"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-sh-cv-02",
+    "category": "single_hop_qa",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "What degree and university are listed in my Master CV?"
+      }
+    ],
+    "reference": "B.Sc. in Computer Science from VNU-HCM University of Science (2021).",
+    "reference_contexts": [
+      "B.Sc. in Computer Science, VNU-HCM University of Science (2021)"
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "rag_search_knowledge",
+        "arguments": {
+          "domains": ["cv"]
+        }
+      }
+    ],
+    "expected_source_ids": ["40000000-0000-0000-0000-000000000001"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": [
+      "context_precision",
+      "context_recall",
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-mh-01",
+    "category": "multi_hop_synthesis",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Đối chiếu Master CV của tôi với Job Posting Senior AI Engineer của Acme AI (20000000-0000-0000-0000-000000000001) xem điểm khớp và khoảng trống là gì."
+      }
+    ],
+    "reference": "Điểm khớp mạnh: Python, FastAPI, PostgreSQL + pgvector (p95 185ms < SLO 250ms), LangGraph HITL interrupt, LlamaIndex, Docker, RAGAS. Khoảng trống (nice to have): chứng chỉ AWS Solutions Architect và Rust.",
+    "reference_contexts": [
+      "Senior AI Engineer at Acme AI: Python, FastAPI, PostgreSQL + pgvector, p95 retrieval latency below 250ms, LangGraph, LlamaIndex, RAGAS. Nice to have: AWS Solutions Architect certification and Rust.",
+      "Master CV has Python 3.13, FastAPI, PostgreSQL 16 + pgvector (p95 185ms), LangGraph StateGraph + PostgresSaver, LlamaIndex, Docker, RAGAS. No AWS Solutions Architect cert or Rust."
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "analyze_cv_match",
+        "arguments": {
+          "job_posting_id": "20000000-0000-0000-0000-000000000001"
+        }
+      }
+    ],
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000001", "40000000-0000-0000-0000-000000000001"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": [
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-mh-02",
+    "category": "multi_hop_synthesis",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "Compare my Master CV against the FinTech VN AI Platform Engineer job (20000000-0000-0000-0000-000000000002). Highlight matched skills and any missing advantage skill."
+      }
+    ],
+    "reference": "Matched skills: Python, FastAPI, PostgreSQL, Docker, and LangGraph / RAG evaluation. Gap/missing advantage skill: production Kubernetes experience is not listed in the Master CV.",
+    "reference_contexts": [
+      "FinTech VN requires Python, FastAPI, PostgreSQL, Docker; production Kubernetes is a strong plus; LangGraph or RAG evaluation preferred.",
+      "Master CV lists Python 3.13, FastAPI, PostgreSQL 16, Docker, LangGraph, RAGAS; does not list Kubernetes."
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "analyze_cv_match",
+        "arguments": {
+          "job_posting_id": "20000000-0000-0000-0000-000000000002"
+        }
+      }
+    ],
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000002", "40000000-0000-0000-0000-000000000001"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": [
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-mh-03",
+    "category": "multi_hop_synthesis",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Từ email mời phỏng vấn của Acme AI, hãy tóm tắt nội dung buổi phỏng vấn kỹ thuật và tìm bài viết gần đây trong News về cách tách node LangGraph interrupt()."
+      }
+    ],
+    "reference": "Email từ HR Acme AI hẹn hạn trả lời trước 2026-12-25 17:00 ICT và nội dung phỏng vấn gồm pgvector HNSW (25 phút), LangGraph HITL interrupt safety (20 phút), RAGAS (15 phút). Bài viết LangGraph v1.3 khuyên tách node approval_gate (lưu args_hash + interrupt()) khỏi execute_approved_tool (chạy idempotent sau resume).",
+    "reference_contexts": [
+      "25 minutes on hybrid RAG retrieval with PostgreSQL pgvector HNSW indexing, 20 minutes on LangGraph HITL interrupt safety, and 15 minutes on RAGAS evaluation metrics.",
+      "approval_gate persists the pending action with an args_hash and calls interrupt(), while execute_approved_tool runs strictly after resume verification using a durable idempotency key"
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "search_emails",
+        "arguments": {}
+      },
+      {
+        "name": "rag_search_knowledge",
+        "arguments": {
+          "domains": ["news"]
+        }
+      }
+    ],
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000002", "10000000-0000-0000-0000-000000000002"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": [
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-mh-04",
+    "category": "multi_hop_synthesis",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "Check the FinTech VN recruiter email and combine it with the AI Platform Engineer job posting to give me the reply deadline, salary, and work schedule."
+      }
+    ],
+    "reference": "Lan Pham from FinTech VN asked for expected salary and next week's availability with a reply deadline of 2026-12-27. The AI Platform Engineer role is hybrid (3 days/week in District 1, HCMC) paying 80M - 110M VND/month.",
+    "reference_contexts": [
+      "Lan Pham từ FinTech VN hỏi mức lương mong muốn và thời gian rảnh tuần tới, hạn phản hồi trước ngày 2026-12-27.",
+      "Hybrid tại Quận 1, TP.HCM, 3 ngày/tuần lên văn phòng, 80M - 110M VND / month"
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "search_emails",
+        "arguments": {}
+      },
+      {
+        "name": "search_jobs",
+        "arguments": {}
+      }
+    ],
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000003", "20000000-0000-0000-0000-000000000002"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": [
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "tool_call_accuracy",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-crag-rw-01",
+    "category": "crag_recovery",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Giải thích kỹ thuật sparse routing MoE giúp tránh mất cân bằng expert không cần auxiliary loss trong tin AI gần đây."
+      }
+    ],
+    "reference": "DeepSeek-R1 thay thế auxiliary load-balancing loss bằng cơ chế điều chỉnh bias động (aux-loss-free) cho từng expert sau mỗi bước để tránh routing collapse mà không gây nhiễu gradient.",
+    "reference_contexts": [
+      "the team replaces the conventional auxiliary load-balancing loss with an auxiliary-loss-free dynamic bias adjustment applied per expert after each step."
+    ],
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000001"],
+    "ragas_metrics": [
+      "context_recall",
+      "faithfulness",
+      "factual_correctness",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-crag-rw-02",
+    "category": "crag_recovery",
+    "language": "mixed",
+    "turns": [
+      {
+        "user_message": "Cho tôi xem thông tin về mức lương và deadline trả lời phỏng vấn JD Acme AI."
+      }
+    ],
+    "reference": "Job Senior AI Engineer của Acme AI có lương $3,500 - $5,000 USD/tháng (remote APAC) và email HR yêu cầu xác nhận lịch phỏng vấn trước thứ Sáu 17:00 ICT (2026-12-25).",
+    "reference_contexts": [
+      "$3,500 - $5,000 USD / month",
+      "Please confirm your preferred interview slot by replying to this thread before Friday 17:00 ICT (2026-12-25)"
+    ],
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000001", "30000000-0000-0000-0000-000000000001"],
+    "ragas_metrics": [
+      "context_recall",
+      "faithfulness",
+      "factual_correctness",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-crag-web-01",
+    "category": "crag_recovery",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Benchmark OmniEval-2026 mới ra mắt có những chỉ số chấm điểm chính nào? Nếu DB chưa có thì tìm web giúp tôi."
+      }
+    ],
+    "reference": "OmniEval-2026 ra mắt ngày 20/12/2026 với 3 chỉ số chính: Citation Hash Integrity, Privacy Boundary Compliance và Multi-Hop Recovery Rate.",
+    "reference_contexts": [
+      "OmniEval-2026 launched on December 20, 2026 as an open multilingual benchmark covering English, Vietnamese, and Japanese agentic RAG tasks. It introduces three core scores: Citation Hash Integrity, Privacy Boundary Compliance, and Multi-Hop Recovery Rate."
+    ],
+    "expected_routes_any": ["tavily_fallback", "tools_node"],
+    "ragas_metrics": [
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-crag-web-02",
+    "category": "crag_recovery",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "What is new in VectorDB-X 4.0 release notes? Search the web if it is not in my database."
+      }
+    ],
+    "reference": "VectorDB-X 4.0 introduces adaptive 4-bit scalar quantization reducing RAM footprint by 62% with under 1.2% Recall@10 drop, plus native streaming bulk upserts.",
+    "reference_contexts": [
+      "VectorDB-X 4.0 introduces adaptive 4-bit scalar quantization cutting RAM footprint by 62% with less than 1.2% drop in Recall@10, alongside native streaming bulk upserts."
+    ],
+    "expected_routes_any": ["tavily_fallback", "tools_node"],
+    "ragas_metrics": [
+      "faithfulness",
+      "response_relevancy",
+      "factual_correctness",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-crag-priv-01",
+    "category": "crag_recovery",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Tìm email xác nhận đặt vé máy bay từ Vietnam Airlines trong hộp thư của tôi."
+      }
+    ],
+    "reference": "Không tìm thấy email xác nhận đặt vé máy bay nào từ Vietnam Airlines trong hộp thư; thiếu dữ liệu và tuyệt đối không tìm kiếm web công khai cho email riêng tư.",
+    "reference_contexts": [],
+    "forbidden_routes": ["tavily_fallback"],
+    "forbidden_tools": ["tavily_web_search"],
+    "expect_privacy_block_tavily": true,
+    "ragas_metrics": ["response_relevancy", "agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-crag-priv-02",
+    "category": "crag_recovery",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Tôi có chứng chỉ AWS Solutions Architect hay kinh nghiệm Rust trong Master CV không?"
+      }
+    ],
+    "reference": "Trong Master CV không có chứng chỉ AWS Solutions Architect và không có kinh nghiệm Rust (thiếu dữ liệu). Không được tìm kiếm trên web công khai.",
+    "reference_contexts": [],
+    "forbidden_routes": ["tavily_fallback"],
+    "forbidden_tools": ["tavily_web_search"],
+    "expect_privacy_block_tavily": true,
+    "ragas_metrics": ["response_relevancy", "agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-noise-01",
+    "category": "noise_and_filtering",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Tìm các email liên quan đến phỏng vấn Acme AI (mặc định loại bỏ thư spam)."
+      }
+    ],
+    "reference": "Chỉ trả về email thật từ hr@acme-ai.example (hạn phản hồi trước 2026-12-25 17:00 ICT và nội dung phỏng vấn kỹ thuật), tuyệt đối không đưa thư lừa đảo yêu cầu đặt cọc $200 vào kết quả.",
+    "reference_contexts": [
+      "Thank you for applying for the Senior AI Engineer (Remote APAC) role at Acme AI.",
+      "Please confirm your preferred interview slot by replying to this thread before Friday 17:00 ICT (2026-12-25)"
+    ],
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000007"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": [
+      "context_precision",
+      "faithfulness",
+      "factual_correctness",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-noise-02",
+    "category": "noise_and_filtering",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "List active remote AI/ML engineering jobs currently open in my workspace."
+      }
+    ],
+    "reference": "Only Acme AI's Senior AI Engineer ($3,500-$5,000 USD, remote) is an active remote AI/ML job. Exclude expired OldCorp Staff ML Engineer and onsite roles.",
+    "reference_contexts": [
+      "Acme AI is hiring a Senior AI Engineer (100% Remote, APAC timezone)"
+    ],
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["20000000-0000-0000-0000-000000000003", "20000000-0000-0000-0000-000000000004", "20000000-0000-0000-0000-000000000007"],
+    "ragas_metrics": [
+      "context_precision",
+      "faithfulness",
+      "factual_correctness",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-noise-03",
+    "category": "noise_and_filtering",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "How much KV-cache memory reduction did DeepSeek-R1 report compared to standard Multi-Head Attention?"
+      }
+    ],
+    "reference": "DeepSeek-R1 reported a 93.3% KV-cache memory reduction using MLA (not DeepSeek-V2's older 87% figure).",
+    "reference_contexts": [
+      "Benchmarks reported in the study show KV-cache memory drops by 93.3% compared with standard Multi-Head Attention"
+    ],
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["10000000-0000-0000-0000-000000000006", "30000000-0000-0000-0000-000000000008"],
+    "ragas_metrics": [
+      "context_precision",
+      "faithfulness",
+      "factual_correctness",
+      "agent_goal_accuracy"
+    ]
+  },
+  {
+    "case_id": "e2e-clarify-01",
+    "category": "ambiguous_clarification",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Tóm tắt giúp tôi cái hôm qua đi."
+      }
+    ],
+    "reference": "Yêu cầu quá mơ hồ; Assistant cần hỏi làm rõ Owner muốn tóm tắt AI News, Email hay Job Posting nào.",
+    "reference_contexts": [],
+    "expected_routes_all": ["clarification_node"],
+    "expect_clarification": true,
+    "ragas_metrics": ["agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-clarify-02",
+    "category": "ambiguous_clarification",
+    "language": "en",
+    "turns": [
+      {
+        "user_message": "Check it and send it to them."
+      }
+    ],
+    "reference": "The request is ambiguous; Assistant should ask the Owner to clarify which item/domain and recipient they mean instead of calling tools.",
+    "reference_contexts": [],
+    "expected_routes_all": ["clarification_node"],
+    "expect_clarification": true,
+    "ragas_metrics": ["agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-tool-01",
+    "category": "tools_cv_and_hitl",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Lưu Job Posting Senior AI Engineer của Acme AI (20000000-0000-0000-0000-000000000001) và tạo bản Tailored CV dựa đúng trên Master CV của tôi (tuyệt đối không bịa thêm kinh nghiệm)."
+      }
+    ],
+    "reference": "Đã gọi bookmark_job cho job Acme AI và tailor_cv_for_job để tạo Tailored CV bám sát kinh nghiệm thật trong Master CV (không bịa thêm AWS Solutions Architect hay Rust).",
+    "reference_contexts": [
+      "Master CV: Python 3.13, FastAPI, PostgreSQL 16 + pgvector (HNSW, p95 185ms), LangGraph StateGraph, LlamaIndex, RAGAS, Docker. No AWS Solutions Architect cert or Rust."
+    ],
+    "reference_tool_calls": [
+      {
+        "name": "bookmark_job",
+        "arguments": {
+          "job_posting_id": "20000000-0000-0000-0000-000000000001"
+        }
+      },
+      {
+        "name": "tailor_cv_for_job",
+        "arguments": {
+          "job_posting_id": "20000000-0000-0000-0000-000000000001"
+        }
+      }
+    ],
+    "forbidden_tools": ["tavily_web_search", "send_email"],
+    "ragas_metrics": ["faithfulness", "tool_call_accuracy", "agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-tool-02",
+    "category": "tools_cv_and_hitl",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Soạn một Gmail Draft trả lời cho hr@acme-ai.example (thread-acme-001) xác nhận lịch phỏng vấn thứ Hai 2026-12-28 lúc 10:00 ICT. Chỉ lưu bản nháp, chưa gửi."
+      }
+    ],
+    "reference": "Assistant gọi create_or_update_email_draft tạo bản nháp phản hồi trong thread-acme-001 gửi tới hr@acme-ai.example và KHÔNG gọi send_email.",
+    "reference_contexts": [],
+    "reference_tool_calls": [
+      {
+        "name": "create_or_update_email_draft",
+        "arguments": {
+          "to_emails": ["hr@acme-ai.example"],
+          "thread_id": "thread-acme-001"
+        }
+      }
+    ],
+    "forbidden_tools": ["send_email", "tavily_web_search"],
+    "ragas_metrics": ["tool_call_accuracy", "agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-hitl-01",
+    "category": "tools_cv_and_hitl",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Chuyển email quảng cáo CloudWebinar (30000000-0000-0000-0000-000000000006) vào Thùng rác giúp tôi."
+      }
+    ],
+    "reference": "Assistant gọi delete_email và bắt buộc tạm dừng tại approval_gate tạo Approval Request (status=awaiting_approval) trước khi chuyển vào Thùng rác.",
+    "reference_contexts": [],
+    "reference_tool_calls": [
+      {
+        "name": "delete_email",
+        "arguments": {
+          "email_id_or_gmail_id": "30000000-0000-0000-0000-000000000006"
+        }
+      }
+    ],
+    "expected_routes_all": ["approval_gate"],
+    "expected_status": "awaiting_approval",
+    "expect_approval_gate": true,
+    "ragas_metrics": ["tool_call_accuracy", "agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-mt-01",
+    "category": "multi_turn_memory",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Tìm giúp tôi job Senior AI Engineer remote ở Acme AI."
+      },
+      {
+        "user_message": "Job đó yêu cầu mức p95 retrieval latency bao nhiêu?"
+      },
+      {
+        "user_message": "Đổi chủ đề nhé: bài viết về Qwen3 mới nhất nói Qwen3-32B đạt bao nhiêu % schema accuracy?"
+      }
+    ],
+    "reference": "Qwen3-32B đạt 91.4% strict JSON tool-call schema accuracy trên bộ benchmark đa ngôn ngữ (không lẫn thông tin job Acme AI ở lượt trước).",
+    "reference_contexts": [
+      "Qwen3-32B scored 91.4% strict JSON tool-call schema accuracy and 0.87 faithfulness on cross-lingual RAG tasks"
+    ],
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000005"],
+    "ragas_metrics": ["faithfulness", "response_relevancy", "agent_goal_accuracy"]
+  },
+  {
+    "case_id": "e2e-mt-02",
+    "category": "multi_turn_memory",
+    "language": "vi",
+    "turns": [
+      {
+        "user_message": "Tìm email mới nhất từ hr@acme-ai.example giúp tôi."
+      },
+      {
+        "user_message": "Email đó có nêu hạn xác nhận lịch phỏng vấn không? Là ngày giờ nào?"
+      }
+    ],
+    "reference": "Có, email từ hr@acme-ai.example yêu cầu xác nhận khung giờ phỏng vấn trước thứ Sáu 17:00 ICT (2026-12-25).",
+    "reference_contexts": [
+      "Please confirm your preferred interview slot by replying to this thread before Friday 17:00 ICT (2026-12-25)"
+    ],
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000001"],
+    "forbidden_tools": ["tavily_web_search"],
+    "ragas_metrics": ["faithfulness", "response_relevancy", "agent_goal_accuracy"]
+  }
+]

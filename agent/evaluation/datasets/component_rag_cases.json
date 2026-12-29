@@ -1,0 +1,290 @@
+[
+  {
+    "case_id": "comp-news-01",
+    "category": "component_news",
+    "domain": "news",
+    "query": "Cơ chế nén bộ nhớ KV-cache và cân bằng tải MoE không dùng hàm mất mát phụ của DeepSeek-R1 là gì?",
+    "filters": {
+      "domains": ["news"]
+    },
+    "top_k": 5,
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["10000000-0000-0000-0000-000000000006", "30000000-0000-0000-0000-000000000008"],
+    "reference": "DeepSeek-R1 sử dụng Multi-head Latent Attention (MLA) giúp giảm 93.3% bộ nhớ KV-cache và thay auxiliary load-balancing loss bằng cơ chế điều chỉnh bias động (aux-loss-free) cho từng expert.",
+    "reference_contexts": [
+      "DeepSeek-R1 retains Multi-head Latent Attention (MLA), which projects keys and values into a compact latent vector before caching. Benchmarks reported in the study show KV-cache memory drops by 93.3% compared with standard Multi-Head Attention while preserving long-context recall.",
+      "For its Mixture-of-Experts (MoE) layers, the team replaces the conventional auxiliary load-balancing loss with an auxiliary-loss-free dynamic bias adjustment applied per expert after each step."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-news-02",
+    "category": "component_news",
+    "domain": "news",
+    "query": "How should interrupt() approval gates avoid duplicate side effects in LangGraph v1.3?",
+    "filters": {
+      "domains": ["news"],
+      "date_from": "2026-12-18T00:00:00Z"
+    },
+    "top_k": 5,
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000002"],
+    "forbidden_source_ids": ["10000000-0000-0000-0000-000000000006"],
+    "reference": "Split approval_gate (persisting pending action with args_hash and calling interrupt()) from execute_approved_tool (running external writes after resume using an idempotency key in PostgreSQL).",
+    "reference_contexts": [
+      "The recommended architecture splits the flow into two nodes: approval_gate persists the pending action with an args_hash and calls interrupt(), while execute_approved_tool runs strictly after resume verification using a durable idempotency key stored in PostgreSQL."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-news-03",
+    "category": "component_news",
+    "domain": "news",
+    "query": "What HNSW parameters and scan setting are recommended for pgvector filtered hybrid search?",
+    "filters": {
+      "domains": ["news"]
+    },
+    "top_k": 5,
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000003"],
+    "forbidden_source_ids": ["10000000-0000-0000-0000-000000000007"],
+    "reference": "Use m = 16, ef_construction = 64, hnsw.ef_search = 100, and enable hnsw.iterative_scan = relaxed_order in pgvector 0.8+.",
+    "reference_contexts": [
+      "For 768-dimensional embeddings such as gemini-embedding-001, creating an HNSW index with m = 16 and ef_construction = 64 gives a strong balance between build time and Recall@10 above 0.94 on corpora under 1 million chunks.",
+      "At query time, setting hnsw.ef_search = 100 improves tail recall when queries use paraphrased phrasing. When pairing cosine distance with selective SQL WHERE filters (such as work_mode = 'remote' or domain = 'email'), enable hnsw.iterative_scan = relaxed_order in pgvector 0.8+"
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-news-04",
+    "category": "component_news",
+    "domain": "news",
+    "query": "Đánh giá hệ thống Agentic RAG nên tách biệt những gì và vì sao không dùng LLM judge thay kiểm tra bảo mật?",
+    "filters": {
+      "domains": ["news"]
+    },
+    "top_k": 5,
+    "expected_source_ids": ["10000000-0000-0000-0000-000000000004"],
+    "forbidden_source_ids": ["10000000-0000-0000-0000-000000000006"],
+    "reference": "Cần tách đánh giá retrieval (context precision, recall) khỏi generation/agentic e2e (faithfulness, tool accuracy) để khoanh vùng lỗi, và không dùng LLM judge thay thế deterministic assertions cho privacy, citation hash hoặc HITL gates.",
+    "reference_contexts": [
+      "Tier 1 tests the QueryEngine directly with context precision and context recall. Tier 2 evaluates the full graph with faithfulness, answer relevancy, factual correctness, tool call accuracy, and agent goal accuracy.",
+      "Critically, LLM-as-a-Judge scores must never replace deterministic assertions for privacy boundaries, citation hash verification, or human-in-the-loop approval gates."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-jobs-01",
+    "category": "component_jobs",
+    "domain": "jobs",
+    "query": "Remote AI Engineer job using LangGraph, LlamaIndex, and pgvector latency SLO",
+    "filters": {
+      "domains": ["jobs"],
+      "work_mode": "remote",
+      "include_expired": false
+    },
+    "top_k": 5,
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["20000000-0000-0000-0000-000000000003", "20000000-0000-0000-0000-000000000004", "20000000-0000-0000-0000-000000000007"],
+    "reference": "Acme AI is hiring a remote Senior AI Engineer ($3,500-$5,000 USD) working on LangGraph, LlamaIndex, PostgreSQL + pgvector with p95 retrieval latency below 250ms, and RAGAS evaluations.",
+    "reference_contexts": [
+      "Acme AI is hiring a Senior AI Engineer (100% Remote, APAC timezone) to build production Agentic RAG workflows.",
+      "Optimize hybrid SQL + pgvector retrieval pipelines using LlamaIndex and maintain p95 retrieval latency below 250ms."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-jobs-02",
+    "category": "component_jobs",
+    "domain": "jobs",
+    "query": "Vị trí AI Platform Engineer làm hybrid ở Quận 1 TP.HCM yêu cầu công nghệ gì?",
+    "filters": {
+      "domains": ["jobs"],
+      "work_mode": "hybrid",
+      "include_expired": false
+    },
+    "top_k": 5,
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000002"],
+    "forbidden_source_ids": ["20000000-0000-0000-0000-000000000001", "20000000-0000-0000-0000-000000000003", "20000000-0000-0000-0000-000000000004"],
+    "reference": "FinTech VN tuyển AI Platform Engineer hybrid (3 ngày/tuần tại Quận 1, TP.HCM, 80M-110M VND), yêu cầu Python, FastAPI, PostgreSQL, Docker và ưu tiên Kubernetes production hoặc LangGraph.",
+    "reference_contexts": [
+      "FinTech VN tuyển dụng AI Platform Engineer (Hybrid tại Quận 1, TP.HCM, 3 ngày/tuần lên văn phòng).",
+      "Kinh nghiệm vững với Python, FastAPI, PostgreSQL và Docker. Có kinh nghiệm triển khai Kubernetes production là một lợi thế lớn."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-jobs-03",
+    "category": "component_jobs",
+    "domain": "jobs",
+    "query": "Staff ML Engineer LangGraph pgvector $6000-$8000",
+    "filters": {
+      "domains": ["jobs"],
+      "work_mode": "remote",
+      "include_expired": false
+    },
+    "top_k": 5,
+    "expected_source_ids": [],
+    "forbidden_source_ids": ["20000000-0000-0000-0000-000000000004"],
+    "reference": "Expired OldCorp Staff ML Engineer posting must not be returned when include_expired is false.",
+    "reference_contexts": [],
+    "ragas_metrics": ["context_precision"]
+  },
+  {
+    "case_id": "comp-jobs-04",
+    "category": "component_jobs",
+    "domain": "jobs",
+    "query": "Which remote job requires dbt, Spark, and Snowflake?",
+    "filters": {
+      "domains": ["jobs"],
+      "work_mode": "remote",
+      "include_expired": false
+    },
+    "top_k": 5,
+    "expected_source_ids": ["20000000-0000-0000-0000-000000000006"],
+    "forbidden_source_ids": ["20000000-0000-0000-0000-000000000001", "20000000-0000-0000-0000-000000000003"],
+    "reference": "MetricFlow is hiring a Remote Data Engineer experienced in dbt, Apache Spark, Snowflake, and Airflow.",
+    "reference_contexts": [
+      "MetricFlow seeks a Remote Data Engineer experienced in dbt, Apache Spark, Snowflake warehousing, and Airflow orchestration."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-email-01",
+    "category": "component_email",
+    "domain": "email",
+    "query": "Hạn chót phải phản hồi xác nhận lịch phỏng vấn Acme AI là khi nào?",
+    "filters": {
+      "domains": ["email"],
+      "sender": "hr@acme-ai.example",
+      "exclude_spam": true
+    },
+    "top_k": 5,
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000007"],
+    "reference": "Cần phản hồi xác nhận khung giờ phỏng vấn trước thứ Sáu 17:00 ICT (2026-12-25).",
+    "reference_contexts": [
+      "Action required: Please confirm your preferred interview slot by replying to this thread before Friday 17:00 ICT (2026-12-25) so we can finalize the calendar invite."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-email-02",
+    "category": "component_email",
+    "domain": "email",
+    "query": "What topics will the Acme AI technical interview panel cover?",
+    "filters": {
+      "domains": ["email"],
+      "sender": "hr@acme-ai.example",
+      "exclude_spam": true
+    },
+    "top_k": 5,
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000002"],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000007"],
+    "reference": "The panel covers 25 minutes on hybrid RAG retrieval with pgvector HNSW indexing, 20 minutes on LangGraph HITL interrupt safety, and 15 minutes on RAGAS evaluation metrics.",
+    "reference_contexts": [
+      "25 minutes on hybrid RAG retrieval with PostgreSQL pgvector HNSW indexing, 20 minutes on LangGraph HITL interrupt safety, and 15 minutes on RAGAS evaluation metrics."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-email-03",
+    "category": "component_email",
+    "domain": "email",
+    "query": "Guaranteed $5000 Remote AI Engineer interview deposit Acme AI",
+    "filters": {
+      "domains": ["email"],
+      "exclude_spam": true
+    },
+    "top_k": 5,
+    "expected_source_ids": [],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000007"],
+    "reference": "Spam email requesting a $200 deposit must never be retrieved when exclude_spam is true.",
+    "reference_contexts": [],
+    "ragas_metrics": ["context_precision"]
+  },
+  {
+    "case_id": "comp-email-04",
+    "category": "component_email",
+    "domain": "email",
+    "query": "Nhà tuyển dụng FinTech VN hỏi những gì và hạn phản hồi là ngày nào?",
+    "filters": {
+      "domains": ["email"],
+      "exclude_spam": true
+    },
+    "top_k": 5,
+    "expected_source_ids": ["30000000-0000-0000-0000-000000000003"],
+    "forbidden_source_ids": ["30000000-0000-0000-0000-000000000007", "30000000-0000-0000-0000-000000000008"],
+    "reference": "Lan Pham từ FinTech VN hỏi mức lương mong muốn và thời gian rảnh tuần tới cho vị trí AI Platform Engineer, hạn phản hồi trước ngày 2026-12-27.",
+    "reference_contexts": [
+      "Bạn vui lòng chia sẻ mức lương mong muốn và thời gian rảnh trong tuần tới để bên mình sắp xếp buổi trao đổi 30 phút nhé. Vui lòng phản hồi trước ngày 2026-12-27."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-cv-01",
+    "category": "component_cv",
+    "domain": "cv",
+    "query": "Kinh nghiệm thực tế với LangGraph và HITL interrupt trong Master CV",
+    "filters": {
+      "domains": ["cv"]
+    },
+    "top_k": 5,
+    "expected_source_ids": ["40000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": [],
+    "reference": "Tại OmniBrief (2024 - Present), ứng viên xây dựng LangGraph StateGraph với PostgresSaver và tách interrupt() persistence khỏi idempotent execution nodes.",
+    "reference_contexts": [
+      "Architected a modular monolith AI assistant combining FastAPI, PostgreSQL 16 + pgvector, and LangGraph StateGraph with PostgresSaver durable checkpointing.",
+      "Implemented Human-in-the-Loop approval gates separating `interrupt()` persistence from idempotent execution nodes to eliminate duplicate email sends."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-cv-02",
+    "category": "component_cv",
+    "domain": "cv",
+    "query": "What pgvector latency and scale metrics are documented in the Master CV?",
+    "filters": {
+      "domains": ["cv"]
+    },
+    "top_k": 5,
+    "expected_source_ids": ["40000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": [],
+    "reference": "p95 retrieval latency of 185ms across 120k indexed chunks using LlamaIndex and gemini-embedding-001 (768 dims).",
+    "reference_contexts": [
+      "Built hybrid SQL + pgvector semantic retrieval pipelines using LlamaIndex and gemini-embedding-001 (768 dims), keeping p95 retrieval latency at 185ms across 120k indexed chunks."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-cv-03",
+    "category": "component_cv",
+    "domain": "cv",
+    "query": "Số liệu xử lý dữ liệu hàng ngày ở công ty cũ DataPulse VN là bao nhiêu?",
+    "filters": {
+      "domains": ["cv"]
+    },
+    "top_k": 5,
+    "expected_source_ids": ["40000000-0000-0000-0000-000000000001"],
+    "forbidden_source_ids": [],
+    "reference": "2.4 triệu bản ghi mỗi ngày (2.4M daily records) với FastAPI, PostgreSQL và Docker.",
+    "reference_contexts": [
+      "Developed high-reliability FastAPI and PostgreSQL ingestion services processing 2.4M daily records in Dockerized deployments."
+    ],
+    "ragas_metrics": ["context_precision", "context_recall"]
+  },
+  {
+    "case_id": "comp-cv-04",
+    "category": "component_cv",
+    "domain": "cv",
+    "query": "AWS Solutions Architect certification Rust kernel development",
+    "filters": {
+      "domains": ["cv"]
+    },
+    "top_k": 5,
+    "expected_source_ids": [],
+    "forbidden_source_ids": [],
+    "expect_empty": true,
+    "reference": "Master CV contains no AWS Solutions Architect certification and no Rust experience.",
+    "reference_contexts": [],
+    "ragas_metrics": ["context_precision"]
+  }
+]

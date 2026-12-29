@@ -56,3 +56,30 @@ def test_alembic_revision_graph_has_single_head_including_0006() -> None:
     assert len(heads) == 1
     revisions = {rev.revision for rev in script.walk_revisions()}
     assert "20261207_0006" in revisions
+
+
+def test_email_classification_check_constraints_match_domain_literals() -> None:
+    import re
+    from typing import get_args
+
+    from sqlalchemy import CheckConstraint
+
+    from app.modules.email.domain import TopicName, TrayName, TriageProviderName
+
+    table = Base.metadata.tables["email_classifications"]
+    by_name = {
+        constraint.name: str(constraint.sqltext)
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint) and constraint.name
+    }
+    expected = {
+        "ck_email_classifications_provider": set(get_args(TriageProviderName)),
+        "ck_email_classifications_tray": set(get_args(TrayName)),
+        "ck_email_classifications_topic": set(get_args(TopicName)),
+    }
+    for name, expected_values in expected.items():
+        assert name in by_name, f"Missing CheckConstraint {name}"
+        found_values = set(re.findall(r"'([^']+)'", by_name[name]))
+        assert found_values == expected_values, (
+            f"CheckConstraint {name} drift: SQL={found_values} vs Literal={expected_values}"
+        )

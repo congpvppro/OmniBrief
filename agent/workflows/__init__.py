@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agent.workflows.approval import ApprovalCoordinator
 from agent.workflows.graph import (
     AssistantRuntime,
     AssistantState,
@@ -10,6 +11,7 @@ from agent.workflows.graph import (
 )
 
 __all__ = [
+    "ApprovalCoordinator",
     "AssistantRuntime",
     "AssistantState",
     "AssistantStreamEvent",

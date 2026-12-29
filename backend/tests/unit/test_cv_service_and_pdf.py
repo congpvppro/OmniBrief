@@ -5,10 +5,11 @@ from __future__ import annotations
 from uuid import uuid4
 
 import pytest
+from agent.contracts.actor import AgentActor
 from agent.contracts.rag import RagFilters
 from agent.rag.index import InMemoryChunkStore
 from agent.rag.ingestion import build_master_cv_document
-from agent.rag.retriever import HybridRagRetriever
+from agent.rag.query_engine import OmniBriefQueryEngine
 from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 
 from app.core.actor import ActorContext
@@ -141,10 +142,10 @@ async def test_cv_service_indexes_and_prunes_master_cv_and_keeps_it_immutable_on
     assert not hasattr(facade, "delete_master_cv")
 
     # Hybrid RAG retrieves from domain='cv' using FakeSemanticEmbeddingPort
-    retriever = HybridRagRetriever(chunk_store=store, embedding_port=FakeSemanticEmbeddingPort())
-    outcome = await retriever.retrieve(
-        owner_id=actor.user_id,
-        query_text="LangGraph pgvector",
+    engine = OmniBriefQueryEngine(chunk_store=store, embedding_port=FakeSemanticEmbeddingPort())
+    outcome = await engine.query(
+        actor=AgentActor(user_id=actor.user_id, email=actor.email, auth_mode="cookie"),
+        query="LangGraph pgvector",
         filters=doc_filters_cv(),
         top_k=3,
     )

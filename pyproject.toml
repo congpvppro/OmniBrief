@@ -34,6 +34,10 @@ module = [
     "llama_index.*",
     "langsmith",
     "langsmith.*",
+    "ragas",
+    "ragas.*",
+    "datasets",
+    "datasets.*",
 ]
 ignore_missing_imports = true
 

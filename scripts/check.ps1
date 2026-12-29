@@ -1,6 +1,8 @@
 param(
     [switch]$Fast,
+    [switch]$Fix,
     [switch]$SkipE2E,
+    [switch]$OnlyE2E,
     [switch]$RequirePostgres
 )
 
@@ -38,6 +40,22 @@ try {
     if (-not (Test-Path $Python)) {
         Write-Error "Virtual environment not found at $Python"
         exit 1
+    }
+
+    if ($OnlyE2E) {
+        Write-Host "==> [1/1] Cumulative Playwright E2E regression (-OnlyE2E)"
+        npm --prefix frontend run test:e2e
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "E2E CHECKS PASSED."
+        exit 0
+    }
+
+    if ($Fix) {
+        Write-Host "==> [Fix] Ruff check --fix & format"
+        & $Python -m ruff check --fix .
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $Python -m ruff format .
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
     if ($Fast) {

@@ -197,6 +197,24 @@ class InMemoryChunkStore:
         filters: RagFilters,
         top_k: int,
     ) -> list[tuple[ChunkRecord, float]]:
+        cleaned = query_text.strip()
+        if not cleaned:
+            matched = [
+                chunk
+                for (row_owner, _, _), chunks in self._chunks.items()
+                if row_owner == owner_id
+                for chunk in chunks
+                if _matches_filters(chunk, filters)
+            ]
+            matched.sort(
+                key=lambda c: (
+                    c.published_at.timestamp() if c.published_at is not None else float("-inf"),
+                    -c.chunk_index,
+                ),
+                reverse=True,
+            )
+            return [(chunk, 0.75) for chunk in matched[:top_k]]
+
         scored: list[tuple[ChunkRecord, float]] = []
         for (row_owner, _, _), chunks in self._chunks.items():
             if row_owner != owner_id:
@@ -686,19 +704,24 @@ class PostgresPgVectorChunkStore:
         filters: RagFilters,
         top_k: int,
     ) -> list[tuple[ChunkRecord, float]]:
-        tokens = sorted(_tokenize(query_text))
+        cleaned = query_text.strip()
+        tokens = sorted(_tokenize(cleaned)) if cleaned else []
         keyword_patterns = [f"%{tok}%" for tok in tokens[:8]]
-        if not keyword_patterns:
+        has_keywords = bool(keyword_patterns)
+        if cleaned and not has_keywords:
             return []
         params = {
             **_build_filter_params(owner_id, filters),
-            "has_keywords": True,
+            "has_keywords": has_keywords,
             "keyword_patterns": keyword_patterns,
-            "candidate_limit": max(top_k * 20, 100),
+            "candidate_limit": max(top_k * 20, 100) if has_keywords else max(top_k, 1),
         }
         async with self._engine.connect() as conn:
             res = await conn.execute(_SEARCH_KEYWORD_SQL, params)
             rows = res.mappings().all()
+
+        if not has_keywords:
+            return [(_row_to_chunk_record(row), 0.75) for row in rows[:top_k]]
 
         scored: list[tuple[ChunkRecord, float]] = []
         for row in rows:

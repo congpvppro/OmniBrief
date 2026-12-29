@@ -16,7 +16,6 @@ from agent.contracts.rag import (
     RagFilters,
     RagQueryResult,
     SourceDocument,
-    SourceLifecyclePort,
     ToolCallRequest,
     compute_content_hash,
 )
@@ -66,7 +65,6 @@ __all__ = [
     "RagFilters",
     "RagQueryResult",
     "SourceDocument",
-    "SourceLifecyclePort",
     "TailoredCvDiffItem",
     "TailoredCvItem",
     "ToolCallRequest",

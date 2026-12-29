@@ -20,7 +20,6 @@ from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer
 from agent.rag.index import InMemoryChunkStore, RagIndexer
 from agent.rag.ingestion import build_master_cv_document
 from agent.rag.query_engine import OmniBriefQueryEngine
-from agent.rag.retriever import HybridRagRetriever
 from agent.tests.test_assistant_graph import _ScriptedChatModel
 from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
 from agent.tests.test_wave1_tools_and_crag import (
@@ -189,10 +188,8 @@ async def test_graph_enforces_cloud_cv_gate_and_blocks_tavily_for_cv() -> None:
     sink = InMemoryTraceSink()
     tracer = LangSmithTracer(sink=sink)
     engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(
-            chunk_store=InMemoryChunkStore(),
-            embedding_port=FakeSemanticEmbeddingPort(),
-        ),
+        chunk_store=InMemoryChunkStore(),
+        embedding_port=FakeSemanticEmbeddingPort(),
         tracer=tracer,
     )
 
@@ -291,10 +288,8 @@ async def test_cv_rag_split_flags_and_anti_fabrication_guard() -> None:
         )
     )
     cv_engine = OmniBriefQueryEngine(
-        retriever=HybridRagRetriever(
-            chunk_store=cv_store,
-            embedding_port=FakeSemanticEmbeddingPort(),
-        ),
+        chunk_store=cv_store,
+        embedding_port=FakeSemanticEmbeddingPort(),
         tracer=tracer,
     )
     rag_tool = build_rag_search_tool(query_engine=cv_engine, actor=actor, tracer=tracer)

@@ -392,3 +392,94 @@ async def test_provider_selection_auto_jev_llm_and_missing_keys() -> None:
 
     # Sanity check base ClassifierError inheritance
     assert issubclass(ClassifierNotConfiguredError, ClassifierError)
+
+
+@pytest.mark.asyncio
+async def test_jev_classifier_supports_gemini_decisions_endpoint_and_protocol() -> None:
+    captured_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "tray": {
+                        "type": "choice",
+                        "choice": "needs_reply",
+                        "probabilities": {
+                            "needs_reply": 0.92,
+                            "updates": 0.04,
+                            "promotional": 0.02,
+                            "sales": 0.01,
+                            "spam": 0.01,
+                        },
+                    },
+                    "topic": {"type": "choice", "choice": "career"},
+                    "urgency": {"type": "score", "score": 3.0},
+                    "is_personal": {"type": "noul", "noul": 0.78},
+                },
+                "usage": {
+                    "total_tokens": 471,
+                    "total_input_tokens": 471,
+                    "total_output_tokens": 0,
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        classifier = JevEmailClassifier(
+            settings=make_test_jev_settings(
+                base_url="https://generativelanguage.googleapis.com/v1beta/decisions",
+                api_key=SecretStr("AIza_test_key"),
+                model="gemini-decision-2",
+            ),
+            http_client=http_client,
+        )
+        result = await classifier.classify(_sample_email())
+
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req.method == "POST"
+    assert str(req.url) == "https://generativelanguage.googleapis.com/v1beta/decisions"
+    assert req.headers["x-goog-api-key"] == "AIza_test_key"
+    assert "authorization" not in req.headers
+    body = json.loads(req.content.decode("utf-8"))
+    assert body["model"] == "gemini-decision-2"
+    assert "input" in body and "state" not in body
+    assert isinstance(body["input"], str) and "From:" in body["input"]
+    assert set(body["questions"].keys()) == {"tray", "topic", "urgency", "is_personal"}
+
+    assert result.provider == "jev"
+    assert result.model == "gemini-decision-2"
+    assert result.tray == "needs_reply"
+    assert result.topic == "career"
+    assert result.urgency == 4
+    assert result.is_personal == 0.78
+    assert result.is_calibrated is True
+    assert result.low_confidence is False
+    assert result.input_tokens == 471
+
+
+@pytest.mark.asyncio
+async def test_jev_classifier_parses_gemini_array_auth_error() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                403,
+                json=[{"error": {"code": 403, "message": "API key invalid."}}],
+            )
+        )
+    ) as http_client:
+        classifier = JevEmailClassifier(
+            settings=make_test_jev_settings(
+                base_url="https://generativelanguage.googleapis.com/v1beta/decisions",
+                api_key=SecretStr("bad"),
+                model="gemini-decision-2",
+                max_retries=0,
+            ),
+            http_client=http_client,
+        )
+        with pytest.raises(ClassifierAuthError) as auth_exc:
+            await classifier.classify(_sample_email())
+        assert "API key invalid." in str(auth_exc.value)
