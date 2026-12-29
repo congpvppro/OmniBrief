@@ -7,6 +7,7 @@ from agent.rag.index import InMemoryChunkStore, PostgresPgVectorChunkStore, RagI
 from agent.rag.ingestion import (
     build_email_document,
     build_job_document,
+    build_master_cv_document,
     build_news_document,
     split_source_document,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "RagIndexer",
     "build_email_document",
     "build_job_document",
+    "build_master_cv_document",
     "build_news_document",
     "split_source_document",
 ]

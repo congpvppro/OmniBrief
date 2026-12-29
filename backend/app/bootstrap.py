@@ -30,6 +30,11 @@ from app.modules.chat.adapters import build_inprocess_chat_runner
 from app.modules.chat.ports import ChatAgentRunner, ChatRepository
 from app.modules.chat.repository import InMemoryFallbackChatRepository, SqlChatRepository
 from app.modules.chat.service import ChatService
+from app.modules.cv.ports import CvRagIndexerPort, CvRepository
+from app.modules.cv.public import CvFacade, CvPublicFacade
+from app.modules.cv.rag_indexer import RagMasterCvIndexer
+from app.modules.cv.repository import InMemoryCvRepository, SqlCvRepository
+from app.modules.cv.service import CvService
 from app.modules.email.classifier import build_email_classifier
 from app.modules.email.drainer import EmailTriageDrainer
 from app.modules.email.gmail_client import HttpGmailClient
@@ -97,9 +102,11 @@ class AppContainer:
     email_service: EmailService
     jobs_service: JobsService
     chat_service: ChatService
+    cv_service: CvService
     news_facade: NewsFacade | None = None
     email_facade: EmailFacade | None = None
     jobs_facade: JobsFacade | None = None
+    cv_facade: CvFacade | None = None
     email_drainer: EmailTriageDrainer | None = None
     news_scheduler: NewsSyncScheduler | None = None
     email_scheduler: EmailSyncScheduler | None = None
@@ -138,6 +145,8 @@ def build_container(
     jobs_scheduler: JobsSyncScheduler | None = None,
     chat_repository: ChatRepository | None = None,
     chat_agent_runner: ChatAgentRunner | None = None,
+    cv_repository: CvRepository | None = None,
+    cv_rag_indexer: CvRagIndexerPort | None = None,
 ) -> AppContainer:
     """Instantiate infrastructure adapters unless overridden for tests."""
     owner_auth = OwnerAuthService(settings)
@@ -470,6 +479,24 @@ def build_container(
     else:
         resolved_chat_repo = InMemoryFallbackChatRepository()
 
+    resolved_cv_repo: CvRepository
+    if cv_repository is not None:
+        resolved_cv_repo = cv_repository
+    elif db_manager is not None:
+        resolved_cv_repo = SqlCvRepository(db_manager.session_factory)
+    else:
+        resolved_cv_repo = InMemoryCvRepository()
+
+    resolved_cv_rag: CvRagIndexerPort | None = cv_rag_indexer
+    if resolved_cv_rag is None and db_manager is not None:
+        resolved_cv_rag = RagMasterCvIndexer(async_engine=db_manager.engine)
+
+    cv_service = CvService(
+        repository=resolved_cv_repo,
+        rag_indexer=resolved_cv_rag,
+    )
+    cv_facade = CvPublicFacade(cv_service)
+
     resolved_chat_runner: ChatAgentRunner
     if chat_agent_runner is not None:
         resolved_chat_runner = chat_agent_runner
@@ -479,6 +506,7 @@ def build_container(
             news_facade=news_facade,
             email_facade=email_facade,
             jobs_facade=jobs_facade,
+            cv_facade=cv_facade,
             async_engine=db_manager.engine if db_manager is not None else None,
         )
 
@@ -512,9 +540,11 @@ def build_container(
         email_service=email_service,
         jobs_service=jobs_service,
         chat_service=chat_service,
+        cv_service=cv_service,
         news_facade=news_facade,
         email_facade=email_facade,
         jobs_facade=jobs_facade,
+        cv_facade=cv_facade,
         email_drainer=email_drainer,
         news_scheduler=resolved_scheduler,
         email_scheduler=resolved_email_scheduler,
@@ -579,3 +609,16 @@ def get_jobs_facade(request: Request) -> JobsFacade:
 def get_chat_service(request: Request) -> ChatService:
     """Resolve ChatService from the process container."""
     return cast(AppContainer, request.app.state.container).chat_service
+
+
+def get_cv_service(request: Request) -> CvService:
+    """Resolve CvService from the process container."""
+    return cast(AppContainer, request.app.state.container).cv_service
+
+
+def get_cv_facade(request: Request) -> CvFacade:
+    """Resolve the read-only-Master-CV facade for cross-module callers."""
+    container = cast(AppContainer, request.app.state.container)
+    if container.cv_facade is not None:
+        return container.cv_facade
+    return CvPublicFacade(container.cv_service)

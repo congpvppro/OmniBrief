@@ -6,7 +6,16 @@ import type {
   ChatSession,
   ChatSessionDetail,
   ChatStreamEvent,
+  CvDiffChangeType,
+  CvGroundedSource,
+  CvMatchEvidence,
+  CvMatchGap,
+  CvMatchSummary,
+  CvSourceFormat,
   EvidenceReference,
+  MasterCv,
+  TailoredCv,
+  TailoredCvDiffItem,
 } from "./types";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -345,4 +354,237 @@ export async function streamChatMessage(options: {
       break;
     }
   }
+}
+
+function parseSourceFormat(raw: string): CvSourceFormat {
+  if (raw === "pdf" || raw === "text") {
+    return raw;
+  }
+  return "markdown";
+}
+
+function parseDiffChangeType(raw: string): CvDiffChangeType {
+  if (
+    raw === "reworded" ||
+    raw === "reordered" ||
+    raw === "emphasized" ||
+    raw === "condensed" ||
+    raw === "added_confirmed"
+  ) {
+    return raw;
+  }
+  return "reworded";
+}
+
+function parseGroundedSource(raw: string): CvGroundedSource {
+  return raw === "owner_confirmed" ? "owner_confirmed" : "master_cv";
+}
+
+function parseMasterCv(raw: unknown): MasterCv {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid Master CV payload.");
+  }
+  const id = readString(raw, "id");
+  const title = readString(raw, "title", "Master CV");
+  const contentMarkdown = readString(raw, "content_markdown");
+  const contentHash = readString(raw, "content_hash");
+  const createdAt = readString(raw, "created_at");
+  const updatedAt = readString(raw, "updated_at");
+  if (!id || !contentMarkdown || !contentHash || !createdAt || !updatedAt) {
+    throw new Error("Missing required fields in Master CV.");
+  }
+  return {
+    id,
+    title,
+    content_markdown: contentMarkdown,
+    source_format: parseSourceFormat(readString(raw, "source_format", "markdown")),
+    source_filename: readNullableString(raw, "source_filename"),
+    content_hash: contentHash,
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+}
+
+function parseMasterCvLookup(payload: unknown): MasterCv | null {
+  if (!isRecord(payload)) {
+    throw new Error("Invalid Master CV lookup payload.");
+  }
+  if (payload.master_cv === null || payload.master_cv === undefined) {
+    return null;
+  }
+  return parseMasterCv(payload.master_cv);
+}
+
+function parseDiffItem(raw: unknown): TailoredCvDiffItem | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    section: readString(raw, "section", "General"),
+    change_type: parseDiffChangeType(readString(raw, "change_type", "reworded")),
+    before: readString(raw, "before"),
+    after: readString(raw, "after"),
+    rationale: readString(raw, "rationale"),
+    grounded_in: parseGroundedSource(readString(raw, "grounded_in", "master_cv")),
+  };
+}
+
+function parseMatchSummary(raw: unknown): CvMatchSummary {
+  if (!isRecord(raw)) {
+    return { overall_score: 0, matched_requirements: [], gaps: [] };
+  }
+  const matched: CvMatchEvidence[] = [];
+  if (Array.isArray(raw.matched_requirements)) {
+    for (const item of raw.matched_requirements) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const req = readString(item, "requirement");
+      const ev = readString(item, "cv_evidence");
+      if (!req && !ev) {
+        continue;
+      }
+      matched.push({
+        requirement: req,
+        cv_evidence: ev,
+        match_strength: readString(item, "match_strength") === "partial" ? "partial" : "strong",
+      });
+    }
+  }
+  const gaps: CvMatchGap[] = [];
+  if (Array.isArray(raw.gaps)) {
+    for (const item of raw.gaps) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const req = readString(item, "requirement");
+      if (!req) {
+        continue;
+      }
+      gaps.push({
+        requirement: req,
+        reason: readString(item, "reason", "Not evidenced in Master CV."),
+        suggestion: readString(item, "suggestion"),
+      });
+    }
+  }
+  return {
+    overall_score: readNumber(raw, "overall_score", 0),
+    matched_requirements: matched,
+    gaps,
+  };
+}
+
+function parseTailoredCv(raw: unknown): TailoredCv {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid Tailored CV payload.");
+  }
+  const id = readString(raw, "id");
+  const jobPostingId = readString(raw, "job_posting_id");
+  const masterCvId = readString(raw, "master_cv_id");
+  const masterCvHash = readString(raw, "master_cv_hash");
+  const tailoredMarkdown = readString(raw, "tailored_markdown");
+  if (!id || !jobPostingId || !masterCvId || !tailoredMarkdown) {
+    throw new Error("Missing required fields in Tailored CV.");
+  }
+  const diffs: TailoredCvDiffItem[] = [];
+  if (Array.isArray(raw.diffs)) {
+    for (const entry of raw.diffs) {
+      const parsedDiff = parseDiffItem(entry);
+      if (parsedDiff !== null) {
+        diffs.push(parsedDiff);
+      }
+    }
+  }
+  return {
+    id,
+    job_posting_id: jobPostingId,
+    master_cv_id: masterCvId,
+    master_cv_hash: masterCvHash,
+    job_title: readString(raw, "job_title", "Job Posting"),
+    company: readString(raw, "company", "Company"),
+    tailored_markdown: tailoredMarkdown,
+    diffs,
+    match_summary: parseMatchSummary(raw.match_summary),
+    confirmed_facts: readStringArray(raw.confirmed_facts),
+    created_at: readNullableString(raw, "created_at"),
+    updated_at: readNullableString(raw, "updated_at"),
+  };
+}
+
+function validateTailoredCvList(payload: unknown): TailoredCv[] {
+  if (!isRecord(payload) || !Array.isArray(payload.items)) {
+    throw new Error("Invalid Tailored CV list response.");
+  }
+  return payload.items.map(parseTailoredCv);
+}
+
+export function getMasterCv(): Promise<MasterCv | null> {
+  return apiRequest<MasterCv | null>("/api/v1/cv/master", { method: "GET" }, parseMasterCvLookup);
+}
+
+export function upsertMasterCv(payload: {
+  title: string;
+  content_markdown: string;
+  source_format?: "markdown" | "text";
+  source_filename?: string | null;
+}): Promise<MasterCv> {
+  return apiRequest<MasterCv>(
+    "/api/v1/cv/master",
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        title: payload.title,
+        content_markdown: payload.content_markdown,
+        source_format: payload.source_format ?? "markdown",
+        source_filename: payload.source_filename ?? null,
+      }),
+    },
+    parseMasterCv,
+  );
+}
+
+export function uploadMasterCvPdf(options: {
+  file: File;
+  title?: string;
+}): Promise<MasterCv> {
+  const form = new FormData();
+  form.append("file", options.file);
+  if (options.title && options.title.trim()) {
+    form.append("title", options.title.trim());
+  }
+  return apiRequest<MasterCv>(
+    "/api/v1/cv/master/upload-pdf",
+    { method: "POST", body: form },
+    parseMasterCv,
+  );
+}
+
+export function deleteMasterCv(): Promise<void> {
+  return apiRequest<void>("/api/v1/cv/master", { method: "DELETE" }, () => undefined);
+}
+
+export function listTailoredCvs(jobPostingId?: string): Promise<TailoredCv[]> {
+  const query = jobPostingId ? `?job_posting_id=${encodeURIComponent(jobPostingId)}` : "";
+  return apiRequest<TailoredCv[]>(
+    `/api/v1/cv/tailored${query}`,
+    { method: "GET" },
+    validateTailoredCvList,
+  );
+}
+
+export function getTailoredCv(tailoredCvId: string): Promise<TailoredCv> {
+  return apiRequest<TailoredCv>(
+    `/api/v1/cv/tailored/${encodeURIComponent(tailoredCvId)}`,
+    { method: "GET" },
+    parseTailoredCv,
+  );
+}
+
+export function deleteTailoredCv(tailoredCvId: string): Promise<void> {
+  return apiRequest<void>(
+    `/api/v1/cv/tailored/${encodeURIComponent(tailoredCvId)}`,
+    { method: "DELETE" },
+    () => undefined,
+  );
 }

@@ -5,10 +5,25 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
+from langgraph.checkpoint.memory import MemorySaver
 from pydantic import SecretStr
 
 from agent.config import AgentSettings
+from agent.contracts.actor import AgentActor
+from agent.contracts.rag import ChatModelResponse, ToolCallRequest
 from agent.observability.tracing import InMemoryTraceSink, LangSmithTracer, redact_trace_payload
+from agent.rag.index import InMemoryChunkStore
+from agent.rag.query_engine import OmniBriefQueryEngine
+from agent.rag.retriever import HybridRagRetriever
+from agent.tests.test_assistant_graph import _ScriptedChatModel
+from agent.tests.test_rag_news_pipeline import FakeSemanticEmbeddingPort
+from agent.tests.test_wave1_tools_and_crag import (
+    _FakeEmailReadPort,
+    _FakeJobsPort,
+    _FakeNewsPort,
+    _FakeWebSearchPort,
+)
+from agent.workflows.graph import AssistantRuntime
 
 
 def test_agent_settings_defaults_and_privacy_flags() -> None:
@@ -175,3 +190,140 @@ def test_redact_trace_payload_catches_mid_string_secrets_and_mixed_domains() -> 
     assert redacted["query"] == "[REDACTED_PRIVATE]"
     assert redacted["domains"] == ["news", "email"]
     assert redacted["status"] == "ok"
+
+
+async def test_nested_trace_span_propagates_parent_trace_id_and_private_domain_hint() -> None:
+    captured_client_runs: list[dict[str, Any]] = []
+
+    class FakeLangSmithClient:
+        def create_run(self, **kwargs: Any) -> None:
+            captured_client_runs.append({"op": "create", **kwargs})
+
+        def update_run(self, run_id: Any, **kwargs: Any) -> None:
+            captured_client_runs.append({"op": "update", "id": run_id, **kwargs})
+
+    settings = AgentSettings(
+        _env_file=None,
+        langsmith_tracing=True,
+        langsmith_api_key=SecretStr("lsv2_pt_test_token_value"),
+        langsmith_project="omnibrief-test",
+    )
+    sink = InMemoryTraceSink()
+    tracer = LangSmithTracer(settings=settings, sink=sink, client=FakeLangSmithClient())
+
+    async with tracer.trace_span(
+        name="assistant.turn",
+        run_type="chain",
+        inputs={"query": "email salary summary"},
+        domain_hint="email",
+    ):
+        async with tracer.trace_span(
+            name="node.agent_node",
+            run_type="chain",
+            inputs={"step": 1, "query": "private salary text"},
+        ):
+            async with tracer.trace_span(
+                name="llm.chat",
+                run_type="llm",
+                inputs={"model": "llama-3.3-70b-versatile", "message_count": 2},
+            ) as llm_span:
+                llm_span.set_outputs({"prompt_tokens": 120, "completion_tokens": 35})
+
+    assert [ev.name for ev in sink.events] == ["llm.chat", "node.agent_node", "assistant.turn"]
+    llm_ev, node_ev, root_ev = sink.events
+
+    assert root_ev.trace_id == root_ev.run_id
+    assert root_ev.parent_run_id is None
+    assert node_ev.trace_id == root_ev.trace_id
+    assert node_ev.parent_run_id == root_ev.run_id
+    assert llm_ev.trace_id == root_ev.trace_id
+    assert llm_ev.parent_run_id == node_ev.run_id
+    assert llm_ev.dotted_order is not None and node_ev.dotted_order is not None
+    assert llm_ev.dotted_order.startswith(f"{node_ev.dotted_order}.")
+    assert "latency_ms" in llm_ev.metadata
+
+    # Child span inherits private domain_hint from parent automatically
+    assert node_ev.inputs["query"] == "[REDACTED_PRIVATE]"
+    assert llm_ev.outputs["prompt_tokens"] == 120
+    assert llm_ev.inputs["model"] == "llama-3.3-70b-versatile"
+
+    create_calls = [c for c in captured_client_runs if c["op"] == "create"]
+    assert len(create_calls) == 3
+    assert create_calls[1]["parent_run_id"] == root_ev.run_id
+    assert create_calls[2]["parent_run_id"] == node_ev.run_id
+
+
+async def test_assistant_runtime_emits_nested_node_llm_and_tool_waterfall() -> None:
+    actor = AgentActor(
+        user_id=uuid4(),
+        email="owner@omnibrief.local",
+        auth_mode="dev_auto_login",
+    )
+    sink = InMemoryTraceSink()
+    tracer = LangSmithTracer(sink=sink)
+    engine = OmniBriefQueryEngine(
+        retriever=HybridRagRetriever(
+            chunk_store=InMemoryChunkStore(),
+            embedding_port=FakeSemanticEmbeddingPort(),
+        ),
+        tracer=tracer,
+    )
+    model = _ScriptedChatModel(
+        [
+            ChatModelResponse(
+                content="",
+                model="fake-groq",
+                latency_ms=42,
+                prompt_tokens=110,
+                completion_tokens=20,
+                tool_calls=(
+                    ToolCallRequest(
+                        id="c-news-1",
+                        name="search_ai_news",
+                        arguments={"query": "LangGraph", "limit": 5},
+                    ),
+                ),
+            ),
+            ChatModelResponse(
+                content="Tin mới về LangGraph [1].",
+                model="fake-groq",
+                latency_ms=55,
+                prompt_tokens=220,
+                completion_tokens=30,
+            ),
+        ]
+    )
+    runtime = AssistantRuntime(
+        settings=AgentSettings(_env_file=None),
+        chat_model=model,
+        query_engine=engine,
+        news_port=_FakeNewsPort(uuid4()),
+        email_port=_FakeEmailReadPort(uuid4()),
+        jobs_port=_FakeJobsPort(uuid4()),
+        web_search_port=_FakeWebSearchPort(),
+        tracer=tracer,
+        checkpointer=MemorySaver(),
+    )
+
+    res = await runtime.invoke_turn(
+        actor=actor,
+        session_id="trace-tree-test",
+        user_message="Tóm tắt tin LangGraph",
+    )
+    assert "search_ai_news" in res.tool_calls
+
+    by_name = {ev.name: ev for ev in sink.events}
+    root = by_name["assistant.turn"]
+    assert all(ev.trace_id == root.trace_id for ev in sink.events)
+    assert by_name["node.intent_router"].parent_run_id == root.run_id
+    assert by_name["node.memory_node"].parent_run_id == root.run_id
+    assert by_name["node.tools_node"].parent_run_id == root.run_id
+    assert by_name["tool.search_ai_news"].parent_run_id == by_name["node.tools_node"].run_id
+    assert by_name["node.reflection_node"].parent_run_id == root.run_id
+
+    llm_events = [ev for ev in sink.events if ev.name == "llm.chat"]
+    agent_events = [ev for ev in sink.events if ev.name == "node.agent_node"]
+    assert len(llm_events) == 2
+    assert len(agent_events) == 2
+    assert llm_events[0].parent_run_id == agent_events[0].run_id
+    assert llm_events[1].parent_run_id == agent_events[1].run_id

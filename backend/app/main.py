@@ -31,6 +31,8 @@ from app.infrastructure.database.session import DatabaseHealthChecker
 from app.modules.auth.router import router as auth_router
 from app.modules.chat.ports import ChatAgentRunner, ChatRepository
 from app.modules.chat.router import router as chat_router
+from app.modules.cv.ports import CvRagIndexerPort, CvRepository
+from app.modules.cv.router import router as cv_router
 from app.modules.email.ports import (
     EmailClassifier,
     EmailRepository,
@@ -86,6 +88,8 @@ def create_app(
     jobs_scheduler: JobsSyncScheduler | None = None,
     chat_repository: ChatRepository | None = None,
     chat_agent_runner: ChatAgentRunner | None = None,
+    cv_repository: CvRepository | None = None,
+    cv_rag_indexer: CvRagIndexerPort | None = None,
 ) -> FastAPI:
     """Create and configure the OmniBrief FastAPI application."""
     configure_logging()
@@ -121,6 +125,8 @@ def create_app(
             jobs_scheduler=jobs_scheduler,
             chat_repository=chat_repository,
             chat_agent_runner=chat_agent_runner,
+            cv_repository=cv_repository,
+            cv_rag_indexer=cv_rag_indexer,
         )
         app.state.container = container
         if container.db_manager is not None and news_repository is None:
@@ -188,5 +194,6 @@ def create_app(
     api_v1.include_router(email_router)
     api_v1.include_router(jobs_router)
     api_v1.include_router(chat_router)
+    api_v1.include_router(cv_router)
     app.include_router(api_v1)
     return app

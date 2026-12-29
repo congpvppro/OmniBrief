@@ -26,6 +26,8 @@ dependencies = [
     "python-jobspy>=1.5,<2.0",
     "ats-scrapers>=0.4,<1.0",
     "beautifulsoup4>=4.12,<5.0",
+    "pypdf>=5.1,<7.0",
+    "python-multipart>=0.0.20,<1.0",
 ]
 
 [project.optional-dependencies]

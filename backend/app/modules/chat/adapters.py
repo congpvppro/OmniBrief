@@ -11,15 +11,19 @@ from agent.config import AgentSettings
 from agent.contracts.actor import AgentActor
 from agent.contracts.rag import ChunkStorePort
 from agent.contracts.tools import (
+    CvPort,
     EmailItem,
     EmailReadPort,
     EmailThreadItem,
     JobDetailItem,
     JobItem,
     JobsPort,
+    MasterCvItem,
     NewsArticleFull,
     NewsArticleItem,
     NewsPort,
+    TailoredCvDiffItem,
+    TailoredCvItem,
     TrendingRepoItem,
 )
 from agent.models.embedding import OpenAICompatibleEmbeddingAdapter
@@ -34,6 +38,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.actor import ActorContext
 from app.modules.chat.domain import ChatStreamEvent
+from app.modules.cv.public import (
+    CvFacade,
+    MasterCvNotFoundError,
+    TailoredCvDiffDTO,
+    TailoredCvDTO,
+)
 from app.modules.email.public import EmailFacade, EmailSummaryDTO
 from app.modules.jobs.public import (
     JobPostingNotFoundError,
@@ -318,6 +328,110 @@ class FacadeJobsPort(JobsPort):
         return _to_job_item(updated)
 
 
+def _to_tailored_cv_item(dto: TailoredCvDTO) -> TailoredCvItem:
+    return TailoredCvItem(
+        id=dto.id,
+        job_posting_id=dto.job_posting_id,
+        master_cv_id=dto.master_cv_id,
+        master_cv_hash=dto.master_cv_hash,
+        job_title=dto.job_title,
+        company=dto.company,
+        tailored_markdown=dto.tailored_markdown,
+        diffs=tuple(
+            TailoredCvDiffItem(
+                section=d.section,
+                change_type=d.change_type,
+                before=d.before,
+                after=d.after,
+                rationale=d.rationale,
+                grounded_in=d.grounded_in,
+            )
+            for d in dto.diffs
+        ),
+        match_summary=dict(dto.match_summary),
+        confirmed_facts=dto.confirmed_facts,
+        created_at=dto.created_at,
+        updated_at=dto.updated_at,
+    )
+
+
+class FacadeCvPort(CvPort):
+    """Bridges read-only `agent.contracts.tools.CvPort` to `CvFacade` (`ARC-04`)."""
+
+    def __init__(self, facade: CvFacade, *, owner_email: str) -> None:
+        self._facade = facade
+        self._owner_email = owner_email
+
+    async def get_master_cv(self, *, owner_id: UUID) -> MasterCvItem | None:
+        dto = await self._facade.get_master_cv(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+        )
+        if dto is None:
+            return None
+        return MasterCvItem(
+            id=dto.id,
+            title=dto.title,
+            content_markdown=dto.content_markdown,
+            source_format=dto.source_format,
+            source_filename=dto.source_filename,
+            content_hash=dto.content_hash,
+            created_at=dto.created_at,
+            updated_at=dto.updated_at,
+        )
+
+    async def save_tailored_cv(
+        self,
+        *,
+        owner_id: UUID,
+        job_posting_id: UUID,
+        job_title: str,
+        company: str,
+        tailored_markdown: str,
+        diffs: list[TailoredCvDiffItem],
+        match_summary: dict[str, object],
+        confirmed_facts: list[str] | None = None,
+    ) -> TailoredCvItem:
+        dto_diffs = [
+            TailoredCvDiffDTO(
+                section=d.section,
+                change_type=d.change_type,
+                before=d.before,
+                after=d.after,
+                rationale=d.rationale,
+                grounded_in=d.grounded_in,
+            )
+            for d in diffs
+        ]
+        try:
+            saved = await self._facade.save_tailored_cv(
+                actor=_actor_for_owner(owner_id, self._owner_email),
+                job_posting_id=job_posting_id,
+                job_title=job_title,
+                company=company,
+                tailored_markdown=tailored_markdown,
+                diffs=dto_diffs,
+                match_summary=match_summary,
+                confirmed_facts=confirmed_facts or (),
+            )
+        except MasterCvNotFoundError as exc:
+            raise LookupError("Master CV not found.") from exc
+        return _to_tailored_cv_item(saved)
+
+    async def list_tailored_cvs(
+        self,
+        *,
+        owner_id: UUID,
+        job_posting_id: UUID | None = None,
+        limit: int = 20,
+    ) -> list[TailoredCvItem]:
+        rows = await self._facade.list_tailored_cvs(
+            actor=_actor_for_owner(owner_id, self._owner_email),
+            job_posting_id=job_posting_id,
+            limit=limit,
+        )
+        return [_to_tailored_cv_item(row) for row in rows]
+
+
 class InProcessChatAgentRunner:
     """`ChatAgentRunner` executing the separated `agent.workflows.graph.AssistantRuntime`."""
 
@@ -355,6 +469,7 @@ def build_inprocess_chat_runner(
     news_facade: NewsFacade,
     email_facade: EmailFacade,
     jobs_facade: JobsFacade,
+    cv_facade: CvFacade | None = None,
     async_engine: AsyncEngine | None = None,
     agent_settings: AgentSettings | None = None,
     checkpointer: Any = None,
@@ -373,14 +488,17 @@ def build_inprocess_chat_runner(
         tracer=tracer,
         max_top_k=resolved_settings.max_rag_top_k,
     )
+    chat_model = create_chat_model(resolved_settings)
     runtime = AssistantRuntime(
         settings=resolved_settings,
-        chat_model=create_chat_model(resolved_settings),
+        chat_model=chat_model,
         query_engine=query_engine,
         news_port=FacadeNewsPort(news_facade, owner_email=owner_email),
         email_port=FacadeEmailReadPort(email_facade, owner_email=owner_email),
         jobs_port=FacadeJobsPort(jobs_facade, owner_email=owner_email),
         web_search_port=HttpTavilyClient(settings=resolved_settings),
+        cv_port=FacadeCvPort(cv_facade, owner_email=owner_email) if cv_facade is not None else None,
+        cv_llm=chat_model,
         tracer=tracer,
         checkpointer=checkpointer,
     )

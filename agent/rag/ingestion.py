@@ -158,6 +158,36 @@ def build_email_document(
     )
 
 
+def build_master_cv_document(
+    *,
+    owner_id: UUID,
+    master_cv_id: UUID,
+    title: str,
+    content_markdown: str,
+    source_format: str = "markdown",
+    source_filename: str | None = None,
+    updated_at: datetime | None = None,
+) -> SourceDocument:
+    """Normalize an Owner's Master CV into a versioned `SourceDocument` (`domain='cv'`)."""
+    clean_body = content_markdown.strip()
+    clean_title = title.strip() or "Master CV"
+    full_text = f"{clean_title}\n\n{clean_body}".strip() if clean_body else clean_title
+    return SourceDocument(
+        owner_id=owner_id,
+        domain="cv",
+        source_id=master_cv_id,
+        title=clean_title,
+        body=full_text,
+        content_hash=compute_content_hash(clean_body or full_text),
+        canonical_url=None,
+        published_at=_to_utc(updated_at),
+        metadata={
+            "source_format": source_format.strip().lower() or "markdown",
+            "source_filename": source_filename or "",
+        },
+    )
+
+
 def split_source_document(
     doc: SourceDocument,
     *,

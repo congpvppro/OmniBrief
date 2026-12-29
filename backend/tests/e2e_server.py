@@ -40,6 +40,7 @@ from app.infrastructure.browser.playwright_runner import BrowserFetchResult  # n
 from app.infrastructure.http_safety import validate_outbound_url  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.modules.chat.adapters import (  # noqa: E402
+    FacadeCvPort,
     FacadeEmailReadPort,
     FacadeJobsPort,
     FacadeNewsPort,
@@ -47,6 +48,7 @@ from app.modules.chat.adapters import (  # noqa: E402
 )
 from app.modules.chat.domain import ChatStreamEvent  # noqa: E402
 from app.modules.chat.repository import InMemoryFallbackChatRepository  # noqa: E402
+from app.modules.cv.repository import InMemoryCvRepository  # noqa: E402
 from app.modules.email.domain import GMAIL_READONLY_SCOPE, TopicName, TrayName  # noqa: E402
 from app.modules.email.errors import ClassifierRateLimitError  # noqa: E402
 from app.modules.email.ports import (  # noqa: E402
@@ -1082,6 +1084,97 @@ class _E2EAssistantChatModel:
                     str(msg.get("content", ""))
                 )
 
+        if any(k in lower for k in ("tailor", "chỉnh sửa cv", "sửa cv", "tailored cv")):
+            if "search_jobs" not in tool_outputs:
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-search-jobs-tailor",
+                            name="search_jobs",
+                            arguments={"query": "AI", "limit": 5},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            if "tailor_cv_for_job" not in tool_outputs:
+                jobs = tool_outputs["search_jobs"].get("jobs", [])
+                if not isinstance(jobs, list) or not jobs:
+                    return ChatModelResponse(
+                        content="Thiếu dữ liệu: chưa tìm thấy job để tạo Tailored CV.",
+                        model="e2e-groq-sim",
+                    )
+                first_id = str(jobs[0].get("id", ""))
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-tailor-cv",
+                            name="tailor_cv_for_job",
+                            arguments={"posting_id": first_id},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            tcv = tool_outputs["tailor_cv_for_job"].get("tailored_cv", {})
+            job_title = tcv.get("job_title", "Target Role") if isinstance(tcv, dict) else "Role"
+            diffs = tcv.get("diffs", []) if isinstance(tcv, dict) else []
+            return ChatModelResponse(
+                content=(
+                    f"Đã tạo Tailored CV cho **{job_title}** gồm {len(diffs)} điểm chỉnh sửa "
+                    "bám sát Master CV (Master CV giữ nguyên chỉ đọc) [1]."
+                ),
+                model="e2e-groq-sim",
+            )
+
+        if any(k in lower for k in ("cv match", "analyze_cv_match", "so khớp cv")) or (
+            "cv" in lower and "match" in lower
+        ):
+            if "search_jobs" not in tool_outputs:
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-search-jobs-match",
+                            name="search_jobs",
+                            arguments={"query": "AI", "limit": 5},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            if "analyze_cv_match" not in tool_outputs:
+                jobs = tool_outputs["search_jobs"].get("jobs", [])
+                if not isinstance(jobs, list) or not jobs:
+                    return ChatModelResponse(
+                        content="Thiếu dữ liệu: chưa tìm thấy job để đối chiếu CV Match.",
+                        model="e2e-groq-sim",
+                    )
+                first_id = str(jobs[0].get("id", ""))
+                return ChatModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCallRequest(
+                            id="e2e-call-cv-match",
+                            name="analyze_cv_match",
+                            arguments={"posting_id": first_id},
+                        ),
+                    ),
+                    model="e2e-groq-sim",
+                )
+            match_data = tool_outputs["analyze_cv_match"].get("match", {})
+            score = match_data.get("overall_score", 0) if isinstance(match_data, dict) else 0
+            matched = (
+                match_data.get("matched_requirements", []) if isinstance(match_data, dict) else []
+            )
+            gaps = match_data.get("gaps", []) if isinstance(match_data, dict) else []
+            return ChatModelResponse(
+                content=(
+                    f"Kết quả CV Match đạt **{score}%** với {len(matched)} yêu cầu khớp bằng chứng "
+                    f"và {len(gaps)} khoảng trống cần lưu ý (Master CV chỉ đọc) [1]."
+                ),
+                model="e2e-groq-sim",
+            )
+
         if any(k in lower for k in ("bookmark", "lưu job", "lưu việc")):
             if "search_jobs" not in tool_outputs:
                 return ChatModelResponse(
@@ -1299,6 +1392,7 @@ class _E2EAssistantRunner:
             email_port=FacadeEmailReadPort(container.email_facade, owner_email=self._owner_email),
             jobs_port=FacadeJobsPort(container.jobs_facade, owner_email=self._owner_email),
             web_search_port=_E2EWebSearchPort(),
+            cv_port=FacadeCvPort(container.cv_facade, owner_email=self._owner_email),
             tracer=tracer,
             enable_llm_subnodes=False,
         )
@@ -1326,6 +1420,7 @@ def build_e2e_app() -> object:
     email_repo = InMemoryEmailRepository()
     job_repo = InMemoryJobRepository()
     chat_repo = InMemoryFallbackChatRepository()
+    cv_repo = InMemoryCvRepository()
     email_oauth_client = FakeGmailOAuthClient()
     email_gmail_client = FakeGmailClient()
     e2e_classifier = _DeterministicE2EClassifier()
@@ -1373,6 +1468,7 @@ def build_e2e_app() -> object:
         job_repository=job_repo,
         chat_repository=chat_repo,
         chat_agent_runner=e2e_chat_runner,
+        cv_repository=cv_repo,
         job_adapters={
             "linkedin": _ScenarioJobBoardAdapter("linkedin", state),
             "indeed": _ScenarioJobBoardAdapter("indeed", state),
@@ -1474,6 +1570,8 @@ def build_e2e_app() -> object:
         job_repo.sync_runs.clear()
         chat_repo.sessions.clear()
         chat_repo.messages.clear()
+        cv_repo.master_cvs.clear()
+        cv_repo.tailored_cvs.clear()
         e2e_chat_runner.reset()
         e2e_classifier.fail_429_remaining = 0
         _seed_fake_gmail_client(email_gmail_client)
