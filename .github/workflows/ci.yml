@@ -36,7 +36,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install -e "./backend[dev]"
+          .venv/bin/pip install -e "./backend[dev]" -e "./agent"
 
       - name: Check .env.example for real secrets
         run: .venv/bin/python scripts/check_secrets_example.py
@@ -47,7 +47,7 @@ jobs:
           .venv/bin/python -m ruff format --check .
 
       - name: Mypy typecheck
-        run: .venv/bin/python -m mypy backend
+        run: .venv/bin/python -m mypy backend agent
 
       - name: Run pytest with PostgreSQL + pgvector
         env:
@@ -73,7 +73,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install -e "./backend[dev]"
+          .venv/bin/pip install -e "./backend[dev]" -e "./agent"
           npm --prefix frontend ci
 
       - name: Frontend typecheck, unit tests, and build

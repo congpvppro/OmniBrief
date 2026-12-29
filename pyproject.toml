@@ -1,7 +1,7 @@
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-src = ["backend"]
+src = ["backend", "agent"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "DTZ", "N", "T20", "S110", "S112", "S608"]
@@ -9,20 +9,35 @@ select = ["E", "F", "I", "B", "UP", "ASYNC", "DTZ", "N", "T20", "S110", "S112", 
 [tool.ruff.lint.per-file-ignores]
 "scripts/*.py" = ["T20"]
 "backend/tests/**/*.py" = ["T20"]
+"agent/tests/**/*.py" = ["T20"]
+"agent/evaluation/**/*.py" = ["T20"]
 
 [tool.mypy]
 python_version = "3.13"
 strict = true
-mypy_path = "backend"
+mypy_path = ["backend", "."]
 explicit_package_bases = true
 plugins = ["pydantic.mypy"]
 exclude = "^backend/migrations/"
 
 [[tool.mypy.overrides]]
-module = ["jobspy", "jobspy.*", "ats_scrapers", "ats_scrapers.*", "pandas", "pandas.*", "bs4", "bs4.*"]
+module = [
+    "jobspy",
+    "jobspy.*",
+    "ats_scrapers",
+    "ats_scrapers.*",
+    "pandas",
+    "pandas.*",
+    "bs4",
+    "bs4.*",
+    "llama_index",
+    "llama_index.*",
+    "langsmith",
+    "langsmith.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-testpaths = ["backend/tests"]
-pythonpath = ["backend"]
+testpaths = ["backend/tests", "agent/tests"]
+pythonpath = ["backend", "."]
 asyncio_mode = "auto"

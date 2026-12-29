@@ -10,6 +10,7 @@ from typing import cast
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _BACKEND_APP = Path(__file__).resolve().parents[2] / "app"
+_AGENT_ROOT = _REPO_ROOT / "agent"
 _INFRA_MODULES = {"auth", "health"}
 
 
@@ -436,4 +437,68 @@ def test_httpx_clients_specify_explicit_timeout() -> None:
                 violations.append(f"{path.relative_to(_BACKEND_APP)}:{node.lineno}")
     assert violations == [], (
         f"httpx client instantiations must declare explicit timeout= (IO-01): {violations}"
+    )
+
+
+def test_agent_package_never_imports_backend_internals() -> None:
+    """Enforce ADR-0010 / ARC-04 / ARC-08: `agent/` must never import backend `app.*`."""
+    assert _AGENT_ROOT.exists(), "Expected top-level `agent/` package directory."
+    violations: list[str] = []
+    for path in sorted(_AGENT_ROOT.rglob("*.py")):
+        if "tests" in path.relative_to(_AGENT_ROOT).parts:
+            continue
+        for imported in _imported_modules(path):
+            if imported == "app" or imported.startswith("app."):
+                violations.append(f"{path.relative_to(_AGENT_ROOT)}:{imported}")
+    assert violations == [], (
+        f"`agent/` must communicate via contracts, never importing backend `app.*`: {violations}"
+    )
+
+
+def test_agent_httpx_clients_specify_explicit_timeout() -> None:
+    """Enforce IO-01 across `agent/` HTTP adapters."""
+    assert _AGENT_ROOT.exists(), "Expected top-level `agent/` package directory."
+    violations: list[str] = []
+    for path in sorted(_AGENT_ROOT.rglob("*.py")):
+        if "tests" in path.relative_to(_AGENT_ROOT).parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "httpx"
+                and node.func.attr in {"AsyncClient", "Client"}
+                and not any(kw.arg == "timeout" for kw in node.keywords)
+            ):
+                violations.append(f"{path.relative_to(_AGENT_ROOT)}:{node.lineno}")
+    assert violations == [], (
+        f"`agent/` httpx client instantiations must declare explicit timeout=: {violations}"
+    )
+
+
+def test_agent_runtime_does_not_read_os_environ_directly() -> None:
+    """Enforce CONF-01: only `agent/config.py`, evaluation, and tests may read env vars."""
+    assert _AGENT_ROOT.exists(), "Expected top-level `agent/` package directory."
+    violations: list[str] = []
+    for path in sorted(_AGENT_ROOT.rglob("*.py")):
+        rel_parts = path.relative_to(_AGENT_ROOT).parts
+        if rel_parts == ("config.py",) or rel_parts[0] in {"tests", "evaluation"}:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "os"
+                and node.attr in {"environ", "getenv"}
+            ):
+                violations.append(f"{path.relative_to(_AGENT_ROOT)}:{node.lineno}")
+            elif isinstance(node, ast.ImportFrom) and node.module == "os":
+                for alias in node.names:
+                    if alias.name in {"environ", "getenv"}:
+                        violations.append(f"{path.relative_to(_AGENT_ROOT)}:{node.lineno}")
+    assert violations == [], (
+        f"`agent/` runtime modules must inject AgentSettings, not read os env: {violations}"
     )

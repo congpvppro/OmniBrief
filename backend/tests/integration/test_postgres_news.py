@@ -358,12 +358,12 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
 
     def transport_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if url == "https://openai.com/news/rss.xml":
+        if url == "https://www.anthropic.com/news/rss.xml":
             return httpx.Response(
                 200,
                 text=fallback_openai_rss if rss_state["fallback_phase"] else openai_rss,
             )
-        if url == "https://www.anthropic.com/news/rss.xml":
+        if url == "https://openai.com/news/rss.xml":
             return httpx.Response(
                 200,
                 text="<rss version='2.0'><channel></channel></rss>"
@@ -508,7 +508,7 @@ async def test_pgvector_hnsw_stage2_semantic_dedup_and_missing_key_fallback() ->
                     a for a in brief["articles"] if a["title"] == "PGVector Primary Release"
                 )
                 assert primary["signal_heat_count"] == 2
-                assert primary["related_sources"][0]["source_name"] == "Anthropic News"
+                assert primary["related_sources"][0]["source_name"] == "OpenAI News"
 
                 old_anchor = next(
                     a for a in brief["articles"] if a["title"] == "PGVector Older Anchor"

@@ -13,6 +13,7 @@ import { ResizeHandle } from "../../shared/layout/ResizeHandle";
 import { useElementWidth, useResizableWidth } from "../../shared/layout/useResizableWidth";
 import { ThemeToggleButton } from "../../shared/theme/ThemeToggleButton";
 import type { ThemeMode } from "../../shared/theme/useTheme";
+import { AssistantWorkspace } from "../assistant/AssistantWorkspace";
 import { EmailWorkspace } from "../email/EmailWorkspace";
 import { JobsWorkspace } from "../jobs/JobsWorkspace";
 import { ArticleList } from "../news/ArticleList";
@@ -31,7 +32,7 @@ interface WorkspaceShellProps {
   errorMessage?: string | null;
 }
 
-type ActiveModuleTab = "news" | "emails" | "jobs";
+type ActiveModuleTab = "news" | "emails" | "jobs" | "assistant";
 
 const PRIMARY_MODULES: ReadonlyArray<{
   id: ActiveModuleTab;
@@ -41,11 +42,8 @@ const PRIMARY_MODULES: ReadonlyArray<{
   { id: "news", label: "Daily Brief", Icon: Newspaper },
   { id: "emails", label: "Emails", Icon: Mail },
   { id: "jobs", label: "Jobs", Icon: Briefcase },
+  { id: "assistant", label: "Assistant", Icon: MessageSquare },
 ];
-
-const RESERVED_PHASES = [
-  { label: "Assistant", phase: "Phase 4", Icon: MessageSquare },
-] as const;
 
 function readInitialTab(): ActiveModuleTab {
   if (typeof window === "undefined") {
@@ -53,7 +51,7 @@ function readInitialTab(): ActiveModuleTab {
   }
   const params = new URLSearchParams(window.location.search);
   const tab = params.get("tab");
-  if (tab === "emails" || tab === "jobs") {
+  if (tab === "emails" || tab === "jobs" || tab === "assistant") {
     return tab;
   }
   return "news";
@@ -479,7 +477,7 @@ export function WorkspaceShell({
     setActiveTab(tab);
     if (typeof window !== "undefined") {
       const url = new URL(window.location.href);
-      if (tab === "emails" || tab === "jobs") {
+      if (tab === "emails" || tab === "jobs" || tab === "assistant") {
         url.searchParams.set("tab", tab);
       } else {
         url.searchParams.delete("tab");
@@ -529,7 +527,7 @@ export function WorkspaceShell({
                 color: "var(--ink-muted)",
               }}
             >
-              Phase 3
+              Phase 4
             </span>
           </div>
 
@@ -577,33 +575,6 @@ export function WorkspaceShell({
               })}
             </div>
 
-            <div>
-              <p
-                className="text-[12px] font-medium uppercase tracking-wider px-2.5 mb-2"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                Reserved
-              </p>
-              <ul className="space-y-1 list-none p-0 m-0">
-                {RESERVED_PHASES.map(({ label, phase, Icon }) => (
-                  <li key={label}>
-                    <button
-                      type="button"
-                      disabled
-                      aria-disabled="true"
-                      className="w-full flex items-center justify-between px-2.5 py-2 rounded-md text-[14px] text-left opacity-50 cursor-not-allowed"
-                      style={{ color: "var(--ink-muted)" }}
-                    >
-                      <span className="flex items-center gap-2.5">
-                        <Icon size={15} aria-hidden="true" />
-                        <span>{label}</span>
-                      </span>
-                      <span className="font-mono-tech text-[12px]">{phase}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
           </nav>
         </div>
 
@@ -649,7 +620,9 @@ export function WorkspaceShell({
         testId="rail-resize-handle"
       />
 
-      {activeTab === "jobs" ? (
+      {activeTab === "assistant" ? (
+        <AssistantWorkspace errorMessage={errorMessage} onNavigateTab={selectTab} />
+      ) : activeTab === "jobs" ? (
         <JobsWorkspace errorMessage={errorMessage} />
       ) : activeTab === "emails" ? (
         <EmailWorkspace errorMessage={errorMessage} />
