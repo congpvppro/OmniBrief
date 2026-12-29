@@ -269,6 +269,10 @@ class ChatService:
                 reason=reason.strip(),
                 now=now,
             )
+            if updated is None:
+                raise ApprovalAlreadyDecidedError(
+                    "Approval Request was already decided or expired concurrently."
+                )
             answer = "Yêu cầu thao tác Email đã bị hủy theo quyết định của Owner."
             route_trace: object = []
             if isinstance(self._runner, ResumableChatAgentRunner):
@@ -305,7 +309,7 @@ class ChatService:
                 },
                 now=datetime.now(UTC),
             )
-            return (updated or record), saved_msg, False
+            return updated, saved_msg, False
 
         if not isinstance(self._runner, ResumableChatAgentRunner):
             raise RuntimeError("Configured chat runner does not support HITL approval resume.")

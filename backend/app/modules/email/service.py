@@ -1462,13 +1462,8 @@ class EmailService:
                                 break
                     thread_matches = bool(expected_thread_id) and msg_thread == expected_thread_id
                     subject_matches = bool(norm_subj) and msg_subject == norm_subj
-                    # Match if thread or subject matches; if server returns minimal headerless
-                    # test fixture with matching idempotency marker/draft send, match first sent.
-                    if (
-                        thread_matches
-                        or subject_matches
-                        or (not expected_thread_id and not msg_subject)
-                    ):
+                    # Require an explicit thread or subject match before reconciling a timeout.
+                    if thread_matches or subject_matches:
                         return GmailSentMessageRecord(
                             gmail_message_id=str(msg.get("id") or cand_id),
                             thread_id=msg_thread,
