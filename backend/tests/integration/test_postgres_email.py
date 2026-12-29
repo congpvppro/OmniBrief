@@ -303,6 +303,7 @@ async def test_email_migrations_partial_index_and_connection_lifecycle_postgres(
                             synced_at=datetime.now(UTC),
                         )
                     )
+                    await session.flush()
                     session.add(
                         EmailClassificationModel(
                             email_id=urgent_id,
