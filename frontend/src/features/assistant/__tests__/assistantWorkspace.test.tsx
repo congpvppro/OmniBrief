@@ -213,4 +213,79 @@ describe("AssistantWorkspace", () => {
       expect(screen.getByText(/no conversations yet/i)).toBeInTheDocument();
     });
   });
+
+  it("drops unsafe javascript: URLs from Evidence source links", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/v1/chat/sessions" && method === "GET") {
+        return jsonResponse({
+          sessions: [
+            {
+              id: "sess-xss",
+              title: "Safety Check",
+              created_at: "2026-12-14T09:00:00Z",
+              updated_at: "2026-12-14T09:05:00Z",
+            },
+          ],
+        });
+      }
+
+      if (url === "/api/v1/chat/sessions/sess-xss" && method === "GET") {
+        return jsonResponse({
+          session: {
+            id: "sess-xss",
+            title: "Safety Check",
+            created_at: "2026-12-14T09:00:00Z",
+            updated_at: "2026-12-14T09:05:00Z",
+          },
+          messages: [
+            {
+              id: "m1",
+              session_id: "sess-xss",
+              role: "assistant",
+              content: "Checked links [1][2].",
+              evidence: [
+                {
+                  domain: "news",
+                  source_id: "art-safe",
+                  title: "Safe Article",
+                  locator: "web:1",
+                  content_hash: "h-safe",
+                  canonical_url: "https://example.com/safe",
+                  score: 0.9,
+                  excerpt: "Valid link.",
+                  published_at: null,
+                },
+                {
+                  domain: "news",
+                  source_id: "art-bad",
+                  title: "Unsafe Article",
+                  locator: "web:2",
+                  content_hash: "h-bad",
+                  canonical_url: "javascript:alert(1)",
+                  score: 0.8,
+                  excerpt: "Should not link.",
+                  published_at: null,
+                },
+              ],
+              metadata: { tool_calls: [], route_trace: [], missing_info: [] },
+              created_at: "2026-12-14T09:02:00Z",
+            },
+          ],
+        });
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<AssistantWorkspace onNavigateTab={vi.fn()} />);
+
+    expect(await screen.findByText("Unsafe Article")).toBeInTheDocument();
+    const links = screen.getAllByRole("link", { name: /open source/i });
+    expect(links).toHaveLength(1);
+    expect(links[0]).toHaveAttribute("href", "https://example.com/safe");
+  });
 });

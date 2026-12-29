@@ -20,6 +20,21 @@ interface AssistantWorkspaceProps {
   onNavigateTab: (tab: WorkspaceTabTarget) => void;
 }
 
+function toSafeExternalUrl(raw: string | null | undefined): string | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 const STARTER_PROMPTS = [
   "Tóm tắt tin AI nổi bật hôm nay",
   "Tìm job AI Engineering và bookmark job phù hợp nhất",
@@ -472,6 +487,7 @@ export function AssistantWorkspace({
               {selectedEvidence.map((item, idx) => {
                 const targetTab = resolveTargetTab(item);
                 const badgeLabel = getDomainBadgeLabel(item);
+                const safeExternalUrl = toSafeExternalUrl(item.canonical_url);
                 return (
                   <li
                     key={`${item.content_hash || item.source_id}-${idx}`}
@@ -523,9 +539,9 @@ export function AssistantWorkspace({
                           <ArrowUpRight size={13} aria-hidden="true" />
                         </button>
                       )}
-                      {item.canonical_url && (
+                      {safeExternalUrl && (
                         <a
-                          href={item.canonical_url}
+                          href={safeExternalUrl}
                           target="_blank"
                           rel="noreferrer noopener"
                           className="inline-flex items-center gap-1 text-[12px] font-medium"

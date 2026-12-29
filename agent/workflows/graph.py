@@ -143,11 +143,14 @@ def _merge_evidence(
 def _build_conversation_window_messages(
     *, existing_messages: Sequence[dict[str, Any]], current_question: str, existing_summary: str
 ) -> tuple[list[dict[str, Any]], str]:
-    # Strip previous-turn tool-call scaffolding before trimming sliding window
+    # Strip previous-turn tool-call scaffolding and untrusted tool evidence before sliding window
     clean_history = [
         {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
         for m in existing_messages
-        if m.get("role") in {"user", "assistant"} and str(m.get("content", "")).strip()
+        if m.get("role") in {"user", "assistant"}
+        and not bool(m.get("ephemeral_tool_evidence"))
+        and not str(m.get("content", "")).lstrip().startswith("<untrusted_source_data")
+        and str(m.get("content", "")).strip()
     ]
     cleaned_q = current_question.strip()
     if cleaned_q and (
@@ -718,6 +721,7 @@ class AssistantRuntime:
                 messages.append(
                     {
                         "role": "user",
+                        "ephemeral_tool_evidence": True,
                         "content": wrap_untrusted_tool_output(
                             tool_name="query_rewrite",
                             payload_json=json.dumps(
@@ -731,6 +735,7 @@ class AssistantRuntime:
                 messages.append(
                     {
                         "role": "user",
+                        "ephemeral_tool_evidence": True,
                         "content": (
                             f"Query rewrite `{rewritten}` returned no internal Email/CV results. "
                             "Public web search is strictly forbidden; report missing evidence."
@@ -806,6 +811,7 @@ class AssistantRuntime:
             messages.append(
                 {
                     "role": "user",
+                    "ephemeral_tool_evidence": True,
                     "content": wrap_untrusted_tool_output(
                         tool_name="tavily_web_search",
                         payload_json=json.dumps(

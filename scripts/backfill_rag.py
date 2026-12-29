@@ -9,6 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -33,6 +34,12 @@ from agent.rag.ingestion import (  # noqa: E402
 from app.core.config import Settings, normalize_asyncpg_database_url  # noqa: E402
 
 BackfillDomain = Literal["news", "jobs", "email", "all"]
+
+
+def _is_cloud_url(base_url: str) -> bool:
+    host = (urlparse(base_url.strip()).hostname or "").lower()
+    return host not in {"localhost", "127.0.0.1", "::1"}
+
 
 _FETCH_NEWS_SQL = sa.text(
     """
@@ -185,6 +192,20 @@ async def run_backfill(
                 "pruned": 0,
             }
             if dry_run:
+                report[dom] = counts
+                continue
+
+            if (
+                dom == "email"
+                and _is_cloud_url(agent_settings.embedding_base_url)
+                and not agent_settings.allow_cloud_for_email
+            ):
+                print(
+                    "Skipping email RAG backfill: cloud embedding blocked while "
+                    "AGENT_ALLOW_CLOUD_FOR_EMAIL=false.",
+                    file=sys.stderr,
+                )
+                counts["skipped_privacy_policy"] = len(docs)
                 report[dom] = counts
                 continue
 
